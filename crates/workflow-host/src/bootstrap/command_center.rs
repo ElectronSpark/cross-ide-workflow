@@ -1,13 +1,32 @@
 //! Ticket-scoped conversation. Only an explicit conversion may enqueue work.
 use super::*;
+mod audit;
 mod ballot;
 mod needs;
 mod notices;
 mod permits;
 pub(super) fn before_dispatch(tx: &mut dyn Tx, epoch: &str) -> Result<bool, Error> {
+    if !audit::valid(tx, &load(tx)?)? {
+        let mut s = Office::get(tx)?;
+        let gate = s.native.view(epoch, s.paused, None);
+        s.native
+            .apply(
+                &json!({"op":"codex_stop","version":gate["version"]}),
+                epoch,
+                now(),
+                &[],
+            )
+            .map_err(|_| Error::InvalidData)?;
+        s.log("审批审计不一致，已停止启动并保留原件");
+        s.put(tx)?;
+        return Ok(false);
+    }
     permits::before_dispatch(tx, epoch)
 }
 mod routing;
+pub(super) fn operation(tx: &mut dyn Tx, j: &Job, event: &str, facts: Value) -> Result<(), Error> {
+    audit::append(tx, j, event, facts)
+}
 
 fn query_kind(text: &str) -> &'static str {
     if ["阻塞", "为什么", "卡", "权限", "授权"]
@@ -50,6 +69,10 @@ struct Center {
     notices: Vec<Value>,
     #[serde(default)]
     seen: Vec<u64>,
+    #[serde(default)]
+    operations: Vec<Value>,
+    #[serde(default)]
+    trail: Option<Vec<audit::Entry>>,
     #[serde(flatten)]
     extra: std::collections::BTreeMap<String, Value>,
 }
@@ -130,10 +153,11 @@ fn load(tx: &dyn Tx) -> Result<Center, Error> {
 
 pub(super) fn view(tx: &dyn Tx, _s: &Office, _epoch: &str) -> Result<Value, Error> {
     let center = load(tx)?;
+    let audit = audit::project(tx, &center, _s)?;
     let (notices, unread) = notices::project(&center);
     let (requests, bundles) = routing::project(&center, &team::decisions(tx)?);
     Ok(
-        json!({"turns":center.turns,"requests":requests,"bundles":bundles,"answers":center.answers,"permits":center.permits,"notices":notices,"unread":unread}),
+        json!({"turns":center.turns,"requests":requests,"bundles":bundles,"answers":center.answers,"permits":center.permits,"notices":notices,"unread":unread,"audit":audit}),
     )
 }
 
@@ -141,13 +165,15 @@ pub(super) fn observe(db: &SqliteLedger, epoch: &str) -> R<()> {
     db.transact(|tx| {
         let mut s = Office::get(tx)?;
         let mut c = load(tx)?;
-        let changed = needs::refresh(&mut c, &s, epoch);
+        if !audit::valid(tx, &c)? {
+            return Ok(());
+        }
+        let initial = c.trail.is_none()
+            && !(c.turns.is_empty() && c.requests.is_empty() && c.permits.is_empty());
+        audit::begin(&mut c);
+        let changed = needs::refresh(&mut c, &s, epoch) || initial;
         if notices::sync(&mut c, &s) || changed {
-            tx.put(
-                "office",
-                "command_center",
-                serde_json::to_vec(&c).map_err(|_| Error::InvalidData)?,
-            )?;
+            save(tx, &mut c)?;
             s.put(tx)?;
         }
         Ok(())
@@ -270,6 +296,23 @@ pub(super) fn apply(
     epoch: &str,
 ) -> Result<R<Value>, Error> {
     let mut c = load(tx)?;
+    if !audit::valid(tx, &c)? {
+        let op = b["op"].as_str();
+        if matches!(op, Some("withdraw" | "codex_stop")) {
+            let gate = s.native.view(epoch, s.paused, None);
+            if op == Some("codex_stop") && b["version"] != gate["version"] {
+                return Ok(Err("请先核对通道版本".into()));
+            }
+            return Ok(s.native.apply(
+                &json!({"op":"codex_stop","version":gate["version"]}),
+                epoch,
+                now(),
+                &[],
+            ));
+        }
+        return Ok(Err("审批历史不一致，保留原件并停止核准，仅可撤销".into()));
+    }
+    audit::begin(&mut c);
     needs::refresh(&mut c, s, epoch);
     let reply = match b["op"].as_str() {
         Some("activate" | "narrow" | "withdraw" | "codex_budget" | "codex_stop") => {
@@ -282,12 +325,13 @@ pub(super) fn apply(
     };
     if reply.as_ref().is_ok_and(|v| v["unchanged"] != true) {
         notices::sync(&mut c, s);
-        save(tx, &c)?;
+        save(tx, &mut c)?;
     }
     Ok(reply)
 }
 
-fn save(tx: &mut dyn Tx, c: &Center) -> Result<(), Error> {
+fn save(tx: &mut dyn Tx, c: &mut Center) -> Result<(), Error> {
+    audit::seal(tx, c)?;
     tx.put(
         "office",
         "command_center",

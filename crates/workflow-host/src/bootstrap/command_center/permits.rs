@@ -204,7 +204,7 @@ pub(super) fn before_dispatch(tx: &mut dyn Tx, epoch: &str) -> Result<bool, Erro
     )
     .map_err(|_| Error::InvalidData)?;
     s.log("关联依据已变化，沿原号等待核对");
-    save(tx, &c)?;
+    save(tx, &mut c)?;
     s.put(tx)?;
     Ok(false)
 }

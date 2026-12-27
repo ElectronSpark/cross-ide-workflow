@@ -81,6 +81,10 @@ def check(p):
     version=p.status()['team']['version']
     assert post(p,'read',ids=[1,2])['unchanged']
     assert p.status()['team']['version']==version and center(p)['unread']==7
+    trace=center(p)['audit']
+    assert trace['ok'] and trace['count']>=13 and len(trace['head'])==64
+    assert not trace['operations'] and trace['imported']==0
+    assert center(p)['audit']==trace
     old=center(p)['turns']
     p.action('stop')
     assert p.p.wait(15)==0
@@ -94,6 +98,8 @@ def check(p):
     post(p,'read',ids=[n['id'] for n in notices])
     assert center(p)['unread']==5
     print('F: offline backlog, duplicate reads, restart, stale selection, no extra dispatch')
+    assert center(p)['audit']['ok'] and center(p)['audit']['count']==trace['count']+5
+    print('G: verified history retained, cold restart has only five new requests')
     print('B: stable requests, pause, separate scopes, no dispatch, restart invalidates old applications')
     print('A: rights, scoped history, read-only answer, replay, command, analysis, restart')
     p.action('stop')

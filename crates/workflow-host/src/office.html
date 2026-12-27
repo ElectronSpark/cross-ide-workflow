@@ -178,6 +178,10 @@ body:has(dialog[open]){overflow:hidden}
 #commandTurns .answer{background:var(--canvas);padding:12px 14px;border-radius:9px}
 #commandTurns pre{max-height:18rem}
 #commandContext{background:var(--canvas);padding:12px 14px;border-radius:9px;max-height:13rem;overflow:auto}
+#auditPanel{scroll-margin-top:12px}
+#auditPanel .audit-query{display:grid;grid-template-columns:140px minmax(0,1fr) auto auto;align-items:end;gap:10px}
+#auditResults .team-record{gap:9px}
+#auditResults button{overflow-wrap:anywhere}
 #designCompare{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,255px),1fr));gap:12px}
 .design-option{padding:14px;border:1px solid var(--line);border-radius:10px;align-items:start}
 .design-option h4{margin:0;color:var(--secondary);font-size:13px}
@@ -223,6 +227,7 @@ body:has(dialog[open]){overflow:hidden}
   .tabs{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:4px}
 }
 @media(max-width:680px){
+  #auditPanel .audit-query{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
   .team-columns{grid-template-columns:repeat(2,minmax(0,1fr))}
   .team-head input[type=search]{max-width:none}
   .team-fields{grid-template-columns:1fr}
@@ -386,8 +391,9 @@ body:has(dialog[open]){overflow:hidden}
   </section>
   <section id="commandCenter" aria-labelledby="commandTitle" hidden>
     <div class="heading">
-      <h1 id="commandTitle">指挥与审批</h1>
+      <div class="between"><h1 id="commandTitle">指挥与审批</h1><button id="auditOpen" hidden>按原号查审计</button></div>
       <p>选定原工单，按当前记录提问或追问。提交分析或任务前，先核对同一事项是否已有在办单。</p>
+      <div id="auditWarning" class="notice bad" role="alert" hidden>审计校验未通过。请立即停止派发，保留原件并核对操作、预扣和回件。请勿补派。</div>
     </div>
     <div class="stack">
       <div class="panel padded between" id="commandEmpty" hidden>
@@ -425,6 +431,22 @@ body:has(dialog[open]){overflow:hidden}
           <div id="commandTurns" class="stack"></div>
         </article>
       </div>
+      <section class="panel padded stack" id="auditPanel" aria-labelledby="auditTitle" tabindex="-1" hidden>
+        <div class="between"><h2 id="auditTitle">原件审计</h2><span id="auditStatus" class="tag"></span></div>
+        <p>从工单查执行历史，或按操作号反查授权。点结果中的编号可继续追溯。查询仅在本页进行。</p>
+        <div class="audit-query">
+          <div class="field"><label for="auditType">按什么查</label><select id="auditType">
+            <option value="job">工单号</option><option value="run">操作号</option><option value="permit">授权号</option>
+          </select></div>
+          <div class="field"><label for="auditQuery">编号</label>
+            <input id="auditQuery" type="search" inputmode="numeric" placeholder="如 23 或 #23">
+          </div>
+          <button id="auditSearch" class="primary">查历史</button>
+          <button id="auditCurrent">查当前工单</button>
+        </div>
+        <p id="auditSummary" class="small mono"></p>
+        <div id="auditResults" class="stack" tabindex="-1"></div>
+      </section>
       <section class="panel padded stack" id="noticePanel" aria-label="通知与补读" hidden></section>
       <div id="approvalCenter" class="stack" hidden></div>
     </div>
@@ -2146,6 +2168,169 @@ function renderNotices(model) {
     el("p","重连后自动补读离线期间的通知。查看不会标记已读。已读状态由同一主体的已配对客户端共享。","small"),
     ...(unread.length ? unread.map(noticeRow) : [el("p","暂无未读通知。","small")]),history);
 }
+// Follow explicit IDs only. Legacy snapshots cannot supply missing dispatch events.
+let auditFilter = null;
+const auditTypes = {job:"工单",run:"操作",permit:"授权"};
+function auditSelect(type,id) {
+  const model = state?.team?.command_center;
+  if (!model?.audit) return;
+  auditFilter = {type,id};
+  $("auditType").value = type;
+  $("auditQuery").value = String(id);
+  renderAudit(model);
+  $("auditPanel").focus({preventScroll:true});
+  $("auditPanel").scrollIntoView({block:"start"});
+}
+function auditLink(type,id,label=auditTypes[type]) {
+  if (!Number.isSafeInteger(id) || id < 1) return el("small","未记录"+label+"号");
+  const link = el("button",label+" #"+id);
+  link.dataset.auditTarget = type+"-"+id;
+  link.onclick = () => auditSelect(type,id);
+  return link;
+}
+function auditTrace(model,type,id) {
+  const {audit,requests=[],answers=[],permits=[],turns=[]} = model;
+  const stages = {work:"制作",check:"自检",review:"独验"};
+  const events = {reserved:"预扣与领票",launched:"包装进程交接",receipt:"回件",uncertain:"待核",
+    sealed:"封存",replacement:"替换操作",accepted:"签收"};
+  const grants = {...permitActions,codex_budget:"通道独立新批",codex_stop:"通道撤销",invalidate:"授权失效"};
+  const kinds = {dispatch:"派发核准",external:"原平台确认",reconcile:"原操作待核",revise:"修订与补证"};
+  const name = (map,key) => Object.hasOwn(map,key) ? map[key] : "待核";
+  const ops = audit.operations.filter(op => type === "job" ? op.job === id :
+    type === "run" ? op.run === id || op.facts?.replacement === id : op.permit === id);
+  const legacy = audit.legacy.filter(row => type === "job" ? row.job === id : type === "run" && row.run === id);
+  const jobs = new Set([...ops,...legacy].map(row => row.job));
+  if (type === "job") jobs.add(id);
+  const conversations = turns.filter(t => jobs.has(t.job) || jobs.has(t.linked));
+  const grantIds = new Set(ops.map(op => op.permit).filter(Number.isSafeInteger));
+  if (type === "permit") grantIds.add(id);
+  const direct = requests.filter(r => type === "job" && (r.job === id || r.affected?.includes(id)));
+  const keys = new Set(direct.map(r => r.key));
+  const answerIds = new Set(answers.filter(a => keys.has(a.key)).map(a => a.id));
+  const linked = permits.filter(p => grantIds.has(p.id) || p.answers?.some(n => answerIds.has(n)));
+  for (const permit of linked) for (const n of permit.answers || []) answerIds.add(n);
+  for (const answer of answers) if (answerIds.has(answer.id)) keys.add(answer.key);
+  const groups = new Set([...ops,...legacy].map(row => row.group));
+  for (const permit of linked) for (const group of permit.groups) groups.add(group);
+  const changes = permits.filter(p => linked.includes(p) ||
+    (["withdraw","invalidate","codex_stop"].includes(p.op) && p.groups.some(g => groups.has(g))));
+  const items = [];
+  function add(title,rows) {
+    if (rows.length) items.push(group("fragment stack",el("h3",title),...rows));
+  }
+  add("工单索引",state.items.filter(job => jobs.has(job.id)).map(job => {
+    const row = record(toolsRow(auditLink("job",job.id),badge("目标 #"+job.group),badge(statusOf(job)[0])));
+    row.dataset.auditJob = job.id;
+    return row;
+  }));
+  add("旧库留存 · 仅列原单可核实的事实",legacy.map(old => {
+    const row = record(toolsRow(auditLink("job",old.job),auditLink("run",old.run)),
+      el("p","目标 #"+old.group+" · "+statusOf(old)[0]+" · "+name(stages,old.phase)+" · 第 "+old.attempt+" 次 · 历史退回 "+old.prior+" 次"),
+      el("small","旧库缺少的操作、授权或启动证据不作推断。"));
+    row.dataset.auditLegacy = old.job;
+    return row;
+  }));
+  add("操作记录",ops.map(op => {
+    const details = op.facts || {};
+    const row = record(group("between",el("strong","事件 #"+op.id+" · "+name(events,op.event)),el("time",format(op.time))),
+      toolsRow(auditLink("job",op.job),auditLink("run",op.run),auditLink("permit",op.permit)),
+      el("p","目标 #"+op.group+" · "+name(stages,op.phase)+" · 第 "+op.attempt+" 次","small"));
+    const fields = [];
+    for (const [key,label] of [["fence","席位序号"],["used","累计预扣"],["version","通道版本"],["remaining","剩余次数"]]) {
+      if (Number.isSafeInteger(details[key])) fields.push([label,String(details[key])]);
+    }
+    if (typeof details.valid === "boolean") fields.push(["回件校验",details.valid ? "通过" : "未通过"]);
+    if (Object.hasOwn(states,details.next_state)) fields.push(["收件后",states[details.next_state][0]]);
+    if (typeof details.same_epoch === "boolean") fields.push(["入口代次",details.same_epoch ? "相同" : "已变化"]);
+    if (typeof details.owns_ticket === "boolean") fields.push(["原票持有",details.owns_ticket ? "是" : "否"]);
+    if (typeof details.retry === "boolean") fields.push(["允许重试",details.retry ? "是" : "否"]);
+    if (fields.length) row.append(fieldList(...fields));
+    if (details.replacement) row.append(toolsRow(auditLink("run",details.replacement,"替换操作")));
+    if (op.event === "launched") row.append(el("small","仅记录包装进程交接，无法据此确认模型实际启动。"));
+    row.dataset.auditEvent = op.id;
+    return row;
+  }));
+  add("同单提问与转单",conversations.map(turn => {
+    const links = toolsRow(auditLink("job",turn.job,"原工单"));
+    if (turn.linked != null) links.append(auditLink("job",turn.linked,"后续工单"));
+    const row = record(group("between",el("strong","记录 #"+turn.id+" · "+name(commandKinds,turn.kind)),el("time",format(turn.time))),links);
+    row.dataset.auditTurn = turn.id;
+    return row;
+  }));
+  add("原申请与历次答复",requests.filter(r => keys.has(r.key)).map(request => {
+    const row = record(group("between",el("strong","申请 #"+request.id+" · "+name(kinds,request.kind)),
+      badge(request.active ? "当前" : "历史")),toolsRow(auditLink("job",request.job,"原工单"),auditLink("run",request.run)),
+      fieldList(["依据版本",request.version == null ? "" : "v"+request.version],["影响工单",ids(request.affected)]));
+    row.dataset.auditRequest = request.id;
+    for (const ref of request.references || []) row.append(el("p","决定 #"+ref.decision+" · 第 "+ref.revision+" 版 · "+(ref.valid ? "有效" : "已失效")));
+    const replies = answers.filter(a => a.key === request.key);
+    if (!replies.length) row.append(el("small","未答复"));
+    for (const a of replies) {
+      const response = group("stack tight",
+        el("p","答复 #"+a.id+" · 岗位 "+a.actor+" · "+name(ballotChoices,a.choice)+" · "+format(a.time)));
+      if (a.choice === "approve") response.append(el("small","上限 "+a.limit+" 次 · 截止 "+format(a.until)+" · 批准不等于已启用"));
+      response.dataset.auditAnswer = a.id;
+      row.append(response);
+    }
+    return row;
+  }));
+  add("授权与撤销",changes.map(p => {
+    const relation = grantIds.has(p.id) ? "原授权记录" : linked.includes(p) ? "关联答复" : "同目标撤销或失效";
+    const row = record(group("between",el("strong",name(grants,p.op)),el("time",format(p.time))),
+      toolsRow(auditLink("permit",p.id),badge(relation)),
+      fieldList(["来源",(p.actor ? "岗位 "+p.actor : "宿主")+" · 通道 v"+p.version],["目标",ids(p.groups)],
+        ["引用答复",ids(p.answers)],["次数",String(p.limit)],["截止",format(p.until)]));
+    if (p.pending) row.append(toolsRow(auditLink("run",p.pending,"当时在途操作")));
+    row.dataset.auditPermit = p.id;
+    return row;
+  }));
+  if (!items.length) return [el("p","没有找到对应记录，请核对编号类型和原号。","small")];
+  if (!ops.length) items.push(el("p","未查到直接关联的审计事件。仅有关联记录不能证明已领票、启动或交付。","small"));
+  return items;
+}
+function renderAudit(model) {
+  const audit = model?.audit;
+  show("auditOpen",!!audit);
+  show("auditPanel",!!audit);
+  show("auditWarning",!!audit && !audit.ok);
+  const results = $("auditResults");
+  if (!audit) {
+    auditFilter = null;
+    $("auditQuery").value = "";
+    text("auditSummary","");
+    text("auditStatus","");
+    results.replaceChildren();
+    return;
+  }
+  text("auditStatus",audit.ok ? "校验通过" : "校验异常 · 停派核查");
+  $("auditStatus").className = "tag "+(audit.ok ? "good" : "bad");
+  text("auditSummary","记录 "+audit.count+" 条 · 导入 "+audit.imported+" 条 · 最新摘要 "+(audit.head || "暂无"));
+  show("auditCurrent",commandJob != null);
+  text("auditCurrent",commandJob ? "查当前单 #"+commandJob : "查当前工单");
+  if (!auditFilter) {
+    results.replaceChildren(el("p","可先在上方选定工单，再点「查当前单」查看旧库留存及后续转单。","small"));
+    return;
+  }
+  const {type,id} = auditFilter;
+  results.replaceChildren(el("h3",auditTypes[type]+" #"+id+" · 查询结果"),...auditTrace(model,type,id));
+}
+$("auditSearch").onclick = () => {
+  const raw = $("auditQuery").value.trim().replace(/^#/,"");
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(+raw) || +raw < 1) {
+    auditFilter = null;
+    $("auditResults").replaceChildren(el("p","请输入有效的正整数编号。","notice warn"));
+    $("auditQuery").focus();
+    return;
+  }
+  auditSelect($("auditType").value,+raw);
+};
+$("auditQuery").onkeydown = event => {
+  if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); $("auditSearch").click(); }
+};
+$("auditCurrent").onclick = $("auditOpen").onclick = () => {
+  if (commandJob) auditSelect("job",commandJob);
+  else $("auditQuery").focus();
+};
 function renderCommandCenter(model) {
   show("commandTab",!!model);
   renderNotices(model);
@@ -2154,6 +2339,7 @@ function renderCommandCenter(model) {
   show("commandDesk",!!model && state.items.length > 0);
   if (!model || !state.items.length) {
     commandJob = null;
+    renderAudit(model);
     queryBox.value = "";
     select.replaceChildren();
     $("commandFacts").replaceChildren();
@@ -2175,6 +2361,7 @@ function renderCommandCenter(model) {
     .sort((a,b) => b.id-a.id);
   const active = rows.find(item => item.id === commandJob) || (!term || rows.length === 1 ? rows[0] : null);
   commandJob = active?.id ?? null;
+  renderAudit(model);
   const options = rows.map(item => [String(item.id),"#"+item.id+(item.group ? " · 目标 "+item.group : "")+" · "+item.title]);
   if (!active) options.unshift(["",rows.length ? "请选择原工单" : "没有匹配的工单"]);
   if (select.options.length !== options.length || options.some(([id,title],i) =>

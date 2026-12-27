@@ -70,7 +70,8 @@ pub(super) fn owns(tx: &dyn Tx, office: &Office, run: u64) -> E<bool> {
     Ok(seat.run == Some(run) && matches!(seat.state, "held" | "uncertain") && seat.last.is_some())
 }
 
-pub(super) fn reserve(tx: &mut dyn Tx, office: &Office, job: &Job) -> E<()> {
+// Return the confirmed fence from this reservation, before another run can replace it.
+pub(super) fn reserve(tx: &mut dyn Tx, office: &Office, job: &Job) -> E<u64> {
     let seat = inspect(tx, office)?;
     if seat.run.is_some() {
         return Err(Error::Pending);
@@ -92,7 +93,8 @@ pub(super) fn reserve(tx: &mut dyn Tx, office: &Office, job: &Job) -> E<()> {
         {
             return Err("执行席未确认".into());
         }
-        pool.gate(ticket, Gate::PendingEffect)
+        pool.gate(ticket, Gate::PendingEffect)?;
+        Ok(ticket.fence)
     })
     .map_err(|_| Error::Pending)
 }

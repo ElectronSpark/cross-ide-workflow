@@ -1,4 +1,5 @@
 //! Web 命令、进度、S3 命令与回执共用一次外层事务。模型进程只在提交之后启动。
+use super::command_center::operation;
 use super::*;
 use codex::{Request, ResultFile};
 use std::cell::RefCell;
@@ -167,8 +168,18 @@ fn dispatch_checked(tx: &mut dyn Tx, idx: usize, gate: Option<&str>) -> E<Reques
     }
     j.run = next(&mut s).0;
     if let Some(epoch) = gate {
-        seat::reserve(tx, &s, &j)?;
+        let fence = seat::reserve(tx, &s, &j)?;
         s.native.reserve_for(j.run, epoch, j.group)?;
+        let budget = s.native.view(epoch, s.paused, Some(j.group));
+        operation(
+            tx,
+            &j,
+            "reserved",
+            json!({
+                "fence":fence,"epoch":epoch,"version":budget["version"],
+                "used":budget["used"],"remaining":budget["remaining"]
+            }),
+        )?;
     }
     let request = make_request(&j)?;
     let event = format!("{} · 操作 {}", j.owner, j.run);
@@ -219,14 +230,22 @@ fn case_label(note: &str) -> String {
         .to_lowercase();
     format!("case-{:x}", Sha256::digest(normalized.as_bytes()))
 }
+enum Delivery<'a> {
+    OnTime,
+    Late,
+    Manual(&'a str),
+    Sealed,
+}
+
 fn receive(tx: &mut dyn Tx, idx: usize, f: &ResultFile) -> E<()> {
-    receive_classified(tx, idx, f, case_label)
+    receive_classified(tx, idx, f, case_label, Delivery::OnTime)
 }
 fn receive_classified(
     tx: &mut dyn Tx,
     idx: usize,
     f: &ResultFile,
     classify: fn(&str) -> String,
+    delivery: Delivery<'_>,
 ) -> E<()> {
     let mut s = Office::get(tx)?;
     let mut j = s.items[idx].clone();
@@ -371,6 +390,30 @@ fn receive_classified(
             _ => return Err(Error::InvalidData),
         }
     };
+    // Keep the original phase and run. A locally sealed failure is not a worker receipt.
+    let source = match delivery {
+        Delivery::OnTime => Some(("on_time", None)),
+        Delivery::Late => Some(("late", None)),
+        Delivery::Manual(request) => Some(("manual", Some(request))),
+        Delivery::Sealed => None,
+    };
+    if let Some((source, request)) = source {
+        let payload = if f.fault.is_empty() {
+            &f.text
+        } else {
+            &f.fault
+        };
+        operation(
+            tx,
+            &s.items[idx],
+            "receipt",
+            json!({
+                "source":source, "request":request, "transport_ok":valid,
+                "valid":valid && j.state != "blocked", "next_state":j.state,
+                "digest":format!("{:x}", Sha256::digest(payload.as_bytes()))
+            }),
+        )?;
+    }
     persist(&mut s, idx, j, event);
     if s.items[idx].state != "blocked" {
         super::scheduler::progress(tx, &s.items[idx])?;
@@ -426,7 +469,17 @@ pub(super) fn pump_epoch(home: &Path, cfg: &Config, db: &SqliteLedger, epoch: &s
     // Only committed reservations reach the launcher. One optional retry per authorization.
     while let Some(req) = pending {
         if codex::launch(home, cfg, &req).is_ok() {
-            break;
+            // Only the wrapper was spawned. An audit error here must never trigger a retry.
+            return db
+                .transact(|tx| {
+                    let current = Office::get(tx)?;
+                    let job = current.items.get(idx).ok_or(Error::UnknownTask)?;
+                    if job.run != req.run || current.native.pending() != Some(req.run) {
+                        return Err(Error::StaleVersion);
+                    }
+                    operation(tx, job, "launched", json!({"wrapper":true}))
+                })
+                .map_err(err);
         }
         let original = Office::snapshot(db)?;
         let job = &original.items[idx];
@@ -747,11 +800,19 @@ pub(super) fn command(home: &Path, cfg: &Config, db: &SqliteLedger, bytes: &[u8]
                     })
                     .ok_or(Error::StaleVersion)?;
                 let file = recovery::receipt(home, &s.items[idx]).ok_or(Error::Pending)?;
-                receive(tx, idx, &file)?;
+                receive_classified(tx, idx, &file, case_label, Delivery::Manual(&d.request))?;
                 s = Office::get(tx)?;
             }
             "accept" | "return" | "retry" | "split" => {
-                user_action(&Service::new(Borrow(RefCell::new(tx))), &mut s, &d)?
+                user_action(&Service::new(Borrow(RefCell::new(tx))), &mut s, &d)?;
+                if d.op == "accept" {
+                    let job = s
+                        .items
+                        .iter()
+                        .find(|j| j.id == d.id)
+                        .ok_or(Error::UnknownTask)?;
+                    operation(tx, job, "accepted", json!({"request":d.request}))?;
+                }
             }
             _ => return Err(Error::Pending),
         }

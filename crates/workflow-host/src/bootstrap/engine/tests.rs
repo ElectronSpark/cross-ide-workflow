@@ -43,6 +43,10 @@ fn dispatch_interrupted_before_spawn_seals_old_operation() {
     .unwrap();
     pump(&home, &c, &db).unwrap();
     assert_eq!(Office::snapshot(&db).unwrap().items[0].state, "blocked");
+    let events = audit_run(&db, work.run);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1]["event"], "sealed");
+    assert_eq!(events[1]["facts"]["retry"], false);
     assert!(codex::launch(&home, &c, &work).is_err());
     send(&db, &c, 2, "retry", 1, 1).unwrap();
     cycle(&db, 0, "PASS\n依据");
@@ -152,7 +156,7 @@ fn legacy_misgroup_requires_explicit_split_then_separate_retry() {
             text: format!("RETURN\n反例 {n}"),
             fault: String::new(),
         };
-        db.transact(|tx| receive_classified(tx, 0, &old, |_| "REVIEW".into()))
+        db.transact(|tx| receive_classified(tx, 0, &old, |_| "REVIEW".into(), Delivery::OnTime))
             .unwrap();
         if (2..5).contains(&n) {
             send(&db, &c, n, "retry", 1, n).unwrap();
@@ -287,6 +291,71 @@ fn late_reply(run: u64) -> Vec<u8> {
     serde_json::to_vec(&json!({"run":run,"text":"late","thread":"00000000-0000-4000-8000-000000000aaa","fault":""})).unwrap()
 }
 
+fn audit_run(db: &SqliteLedger, run: u64) -> Vec<Value> {
+    db.transact(|tx| {
+        let office = Office::get(tx)?;
+        let model = command_center::view(tx, &office, "test")?;
+        let mut rows: Vec<_> = model["audit"]["operations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["run"] == run)
+            .cloned()
+            .collect();
+        rows.sort_by_key(|row| row["id"].as_u64().unwrap());
+        Ok(rows)
+    })
+    .unwrap()
+}
+
+#[test]
+fn audit_rolls_back_with_reservation_and_receipt_and_keeps_the_original_phase() {
+    let (_temp, c, db) = setup();
+    send(&db, &c, 1, "new", 0, 0).unwrap();
+    grant_calls(&db, "test");
+    let before = db.head().unwrap();
+    let cancelled = db.transact(|tx| {
+        dispatch_checked(tx, 0, Some("test"))?;
+        Err::<(), _>(Error::Pending)
+    });
+    assert!(cancelled.is_err());
+    assert_eq!(db.head().unwrap(), before);
+    let work = db
+        .transact(|tx| dispatch_checked(tx, 0, Some("test")))
+        .unwrap();
+    let reserved = audit_run(&db, work.run);
+    assert_eq!(reserved.len(), 1);
+    assert_eq!(reserved[0]["event"], "reserved");
+    assert_eq!(reserved[0]["facts"]["fence"], 1);
+    assert_eq!(reserved[0]["facts"]["used"], 1);
+    assert_eq!(reserved[0]["facts"]["remaining"], 3);
+    let file = ResultFile {
+        run: work.run,
+        thread: "synthetic-identity".into(),
+        text: "synthetic-private-result".into(),
+        fault: String::new(),
+    };
+    let cancelled = db.transact(|tx| {
+        receive(tx, 0, &file)?;
+        Err::<(), _>(Error::Pending)
+    });
+    assert!(cancelled.is_err());
+    assert_eq!(audit_run(&db, work.run), reserved);
+    assert_eq!(executor_seat(&db).unwrap()["state"], "held");
+    db.transact(|tx| receive(tx, 0, &file)).unwrap();
+    let events = audit_run(&db, work.run);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1]["event"], "receipt");
+    assert_eq!(events[1]["phase"], "work");
+    assert_eq!(events[1]["facts"]["valid"], true);
+    assert_eq!(
+        events[1]["facts"]["digest"],
+        format!("{:x}", Sha256::digest(file.text.as_bytes()))
+    );
+    assert!(!events[1].to_string().contains("synthetic-"));
+    assert_eq!(Office::snapshot(&db).unwrap().items[0].phase, "check");
+}
+
 #[test]
 fn sealed_retry_needs_consent_and_charges_a_distinct_original_exactly_once() {
     let (temp, c, db) = setup();
@@ -325,6 +394,12 @@ fn sealed_retry_needs_consent_and_charges_a_distinct_original_exactly_once() {
     assert!(recovery::reconcile(&home, &db, 0, "test", &before.items[0], false).is_err());
     assert_eq!(s, Office::snapshot(&db).unwrap());
     assert_ne!(r.run, new.run);
+    let events = audit_run(&db, r.run);
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[1]["event"], "sealed");
+    assert_eq!(events[2]["event"], "replacement");
+    assert_eq!(events[2]["facts"]["replacement"], new.run);
+    assert_eq!(audit_run(&db, new.run)[0]["facts"]["fence"], 2);
     assert_eq!(executor_seat(&db).unwrap()["fence"], 2);
     assert_eq!(Office::snapshot(&db).unwrap().items[0].attempt, 2);
     expire_operation(&db);
@@ -386,6 +461,10 @@ fn late_original_collected_once_even_while_paused() {
     let s = Office::snapshot(&db).unwrap();
     assert!(s.paused);
     assert_eq!(s.items[0].candidate, "late");
+    let events = audit_run(&db, r.run);
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[1]["event"], "uncertain");
+    assert_eq!(events[2]["facts"]["source"], "late");
     assert_eq!(s.items[0].phase, "check");
     assert_eq!(s.native.pending(), None);
     assert_eq!(executor_seat(&db).unwrap()["state"], "free");
@@ -533,6 +612,10 @@ fn seat_is_atomic_with_budget_and_each_real_dispatch_phase() {
     assert_eq!(executor_seat(&db).unwrap()["fence"], 3);
     finish(&db, 0, &review, "PASS\n依据", "blind");
     send(&db, &c, 2, "accept", 1, 1).unwrap();
+    assert_eq!(
+        audit_run(&db, review.run).last().unwrap()["event"],
+        "accepted"
+    );
     let next = dispatch(1).unwrap();
     assert_eq!(executor_seat(&db).unwrap()["fence"], 4);
     let failure = ResultFile {
@@ -590,6 +673,10 @@ fn stale_epoch_keeps_seat_until_original_receipt_even_when_paused() {
     assert_eq!(free["state"], "free");
     assert_eq!(free["fence"], 1);
     assert_eq!(Office::snapshot(&db).unwrap().items[0].phase, "check");
+    let events = audit_run(&db, request.run);
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[1]["facts"]["same_epoch"], false);
+    assert_eq!(events[2]["facts"]["source"], "manual");
 }
 
 #[test]
@@ -607,6 +694,10 @@ fn legacy_run_can_settle_but_orphaned_new_seat_blocks_dispatch() {
     .unwrap();
     assert_eq!(executor_seat(&db).unwrap()["state"], "legacy");
     finish(&db, 0, &old, "候选", "worker");
+    let events = audit_run(&db, old.run);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["event"], "receipt");
+    assert!(events[0]["permit"].is_null());
     let check = db
         .transact(|tx| dispatch_checked(tx, 0, Some("one")))
         .unwrap();

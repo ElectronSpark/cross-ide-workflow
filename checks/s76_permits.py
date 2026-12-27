@@ -1,9 +1,10 @@
-"""S7.6e 本机隔离验收。真实宿主，仅让 checks/s7_fixture.rs 生成合成回件。
+"""S7.6e、S7.6g 本机隔离验收。真实宿主，仅让 checks/s7_fixture.rs 生成合成回件。
 
 python -I -B -X utf8 checks/s76_permits.py EXE FIXTURE_EXE
 """
 import argparse
 from hashlib import sha256
+import json
 from pathlib import Path
 import sys
 import time
@@ -41,6 +42,67 @@ def refuse(p, op, **fields):
         assert before['team']['command_center'][name] == after['team']['command_center'][name], op
 
 
+def audit_snapshot(p, state):
+    """仅在等待核准或签收时核对连续读取，排除合法的在途变化。"""
+    before = state['team']['command_center']
+    audit = before['audit']
+    assert audit['ok'] is True and audit['imported'] == 0 and audit['legacy'] == []
+    # 此试验没有额外签认引用。已读与通知不是新的审批或操作。
+    sources = sum(len(before[key]) for key in ('turns', 'requests', 'answers', 'permits'))
+    assert type(audit['count']) is int and audit['count'] == sources + len(audit['operations'])
+    assert len(audit['head']) == 64 and len(bytes.fromhex(audit['head'])) == 32
+    records = calls(p)
+    assert center(p)['audit'] == audit
+    after = p.status()
+    assert after['team']['command_center'] == before
+    assert after['team']['version'] == state['team']['version']
+    for field in ('revision', 'serial', 'items', 'executor_seat'):
+        assert after[field] == state[field], field
+    assert native(after) == native(state) and calls(p) == records
+
+    # 检查序列化结果，失败时不回显凭据、会话、原文或本机路径。
+    private = [p.access, p.token, str(p.work), p.work.as_posix(), 'S7-A1', 'S7-A2',
+               'CLEAN', '试验队首', '试验后继', '仅试验夹具']
+    private.extend(row['evidence'] for row in before['permits'])
+    private.extend(thread for _, _, thread in records)
+    encoded = json.dumps(audit, ensure_ascii=False)
+    assert not any(json.dumps(value, ensure_ascii=False)[1:-1] in encoded for value in private if value)
+    return audit
+
+
+def check_trace(p, state, permits, initial):
+    audit = audit_snapshot(p, state)
+    rows = audit['operations']
+    assert audit['count'] > initial['count'] and audit['head'] != initial['head']
+    assert rows[:len(initial['operations'])] == initial['operations']
+    assert [row['id'] for row in rows] == list(range(1, len(rows) + 1))
+    job = state['items'][0]
+    records = calls(p)
+    assert [phase for _, phase, _ in records] == ['work', 'check', 'review']
+    assert {row['run'] for row in rows} == {run for run, _, _ in records}
+    assert permits[1]['pending'] == records[0][0]
+    for used, (run, phase, _) in enumerate(records, 1):
+        steps = [row for row in rows if row['run'] == run]
+        events = ['reserved', 'launched', 'receipt']
+        if phase == 'review':
+            events.append('accepted')
+        assert [row['event'] for row in steps] == events, phase
+        permit = permits[0] if phase == 'work' else permits[2]
+        for row in steps:
+            assert (row['job'], row['group'], row['attempt']) == (job['id'], job['group'], job['attempt'])
+            assert row['phase'] == phase and row['permit'] == permit['id'], phase
+            assert row['time'] >= permit['time']
+        reserved, launched, receipt = (row['facts'] for row in steps[:3])
+        assert reserved['fence'] == reserved['used'] == used
+        assert reserved['remaining'] == permit['limit'] - (used - permit['used'])
+        assert reserved['version'] > permit['version'] and reserved['epoch'] == permit['epoch']
+        assert launched['wrapper'] is True and receipt['valid'] is True
+        assert receipt['next_state'] == ('acceptance' if phase == 'review' else 'queued')
+        result = json.loads((p.path / 'runs' / str(run) / 'result.json').read_text(encoding='utf8'))
+        assert result['run'] == run
+        assert receipt['digest'] == sha256(result['text'].encode('utf8')).hexdigest()
+
+
 def exercise(p):
     p.action('new', title='试验队首', detail='S7-A1')
     p.action('new', title='试验后继', detail='S7-A2')
@@ -64,6 +126,9 @@ def exercise(p):
     assert run == seat['run'] == native(state)['pending'] and native(state)['used'] == 1
     assert native(state)['remaining'] == 2 and native(state)['groups'] == [1]
     permit, = center(p)['permits']
+    reserved, = [row for row in center(p)['audit']['operations'] if row['event'] == 'reserved']
+    assert (reserved['run'], reserved['phase'], reserved['permit']) == (run, 'work', permit['id'])
+    assert reserved['facts']['version'] == native(state)['version']
     assert permit['op'] == 'activate' and permit['answers'] == original
     assert permit['actor'] == 1 and permit['epoch'] == state['team']['gateway']['epoch']
     assert permit['groups'] == [1] and permit['limit'] == 3 and permit['until'] == head['until']
@@ -77,11 +142,16 @@ def exercise(p):
     assert withdrawn['executor_seat'] == seat and native(withdrawn)['pending'] == run
     assert native(withdrawn)['remaining'] == 0 and native(withdrawn)['used'] == 1
     assert center(p)['permits'][-1]['op'] == 'withdraw'
+    pending = withdrawn['team']['command_center']['audit']['operations']
+    assert reserved in pending and all(row['event'] != 'receipt' for row in pending)
     (p.work / 'release-first').touch()
     wait_for(p, lambda s: s['items'][0]['phase'] == 'check', '撤销后收回原件')
     received = approval(p, 1, 1)
     assert received['items'][0]['run'] == run and received['items'][0]['candidate'] == 'candidate-S7-A1'
     assert len(calls(p)) == 1 and calls(p)[0][:2] == (run, 'work')
+    initial = audit_snapshot(p, received)
+    assert [row['event'] for row in initial['operations']] == ['reserved', 'launched', 'receipt']
+    assert all(row['run'] == run and row['permit'] == permit['id'] for row in initial['operations'])
 
     # 原单产生新的申请版本。旧批准和旧撤销回执都不能再次改变权限。
     a, b = current(p)
@@ -130,9 +200,11 @@ def exercise(p):
     assert final['items'][0]['state'] == 'done' and final['items'][1]['run'] == 0
     assert native(final)['remaining'] == 2 and native(final)['groups'] == [1]
     check_runs(p, final, 1)
+    check_trace(p, final, permits, initial)
     p.action('stop')
     assert p.p.wait(15) == 0
     print('S76E pilot passed. Original receipt retained, 3 calls and tickets, successor out of scope.')
+    print('S76G pilot passed. Original permits, 3 launches and receipt digests, acceptance, read-only audit.')
 
 
 def main():

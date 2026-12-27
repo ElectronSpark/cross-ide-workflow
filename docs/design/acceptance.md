@@ -2,7 +2,7 @@
 
 [总览](README.md) · [工单](work-items.md) · [资源](scheduling.md) · [消息](communications.md) · [切换](continuity.md) · [自治](autonomy.md) · [运行与恢复](operations.md) · [测试与维护](maintenance.md) · [Rust 模块](rust-modules.md)
 
-**本轮增量为 [S7.6a–g 指挥与审批](s76.md)。** [七段判据](#s76-checks)描述待验行为。下表区分已记录的正式接入和隔离演练。页面演示、代码测试、隔离演练和真实端验收分别统计。实际运行版本、原单、停令和在途从工作台核对。
+**本轮增量为 [S7.6a–g 指挥与审批](s76.md)。** [七段判据](#s76-checks)对应[分段实测记录](s76-validation.md)。下表区分已记录的正式接入和隔离演练。页面演示、代码测试、隔离演练和真实端验收分别统计。实际运行版本、原单、停令和在途从工作台核对。
 
 | 记录 | 核验范围 |
 | --- | --- |

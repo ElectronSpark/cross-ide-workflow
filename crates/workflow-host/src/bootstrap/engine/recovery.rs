@@ -141,7 +141,7 @@ pub(super) fn collect(home: &Path, db: &SqliteLedger, idx: usize, epoch: &str) -
         {
             s.log(format!("#{} · 原操作 {} 迟到回件核对通过", j.id, j.run));
             s.put(tx)?;
-            return receive(tx, idx, &f);
+            return receive_classified(tx, idx, &f, case_label, Delivery::Late);
         }
         // A subsequent replacement is never auto-consumed.
         tx.put("schedule", &key(&j), b"[0,0]".to_vec())?;
@@ -183,7 +183,14 @@ pub(super) fn reconcile(
                 && !j.plan.held
                 && !j.plan.cancelled
                 && grant.retry_sealed(j.run, epoch, j.group);
-            if recovery_action(same, owns, "sealed_unstarted", allowed) == "retry_once" {
+            let retry = recovery_action(same, owns, "sealed_unstarted", allowed) == "retry_once";
+            operation(
+                tx,
+                j,
+                "sealed",
+                json!({"same_epoch":same, "owns_ticket":owns, "retry":retry}),
+            )?;
+            if retry {
                 seat::release(tx, &s, j.run, false)?;
                 s.native = grant;
                 old.state = "queued".into();
@@ -194,6 +201,7 @@ pub(super) fn reconcile(
                 s.put(tx)?;
                 // No observable queued state between retirement and the replacement reservation.
                 let new = dispatch_checked(tx, idx, Some(epoch))?;
+                operation(tx, j, "replacement", json!({"replacement":new.run}))?;
                 let record = json!({"id":j.id, "attempt":j.attempt, "group":j.group, "run":j.run,
                      "replacement":new.run, "time":now(), "phase":j.phase});
                 tx.put(
@@ -212,7 +220,7 @@ pub(super) fn reconcile(
                     j.run
                 ),
             };
-            receive(tx, idx, &failed)?;
+            receive_classified(tx, idx, &failed, case_label, Delivery::Sealed)?;
             return Ok(None);
         }
         if let Some(pid) = pid
@@ -233,6 +241,14 @@ pub(super) fn reconcile(
         }
         .into();
         old.owner = "指挥者 · 核对".into();
+        operation(
+            tx,
+            j,
+            "uncertain",
+            json!({
+                "same_epoch":same, "owns_ticket":owns, "present":present, "marker":pid.is_some()
+            }),
+        )?;
         persist(&mut s, idx, old, "超时待核");
         s.put(tx)?;
         Ok(None)
