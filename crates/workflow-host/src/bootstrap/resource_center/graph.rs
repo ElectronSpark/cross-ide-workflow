@@ -266,8 +266,7 @@ impl Center {
         pending
     }
 
-    fn wait_graph(&self, s: &Office) -> Edges {
-        let at = now();
+    fn wait_graph(&self, s: &Office, at: u64) -> Edges {
         let mut holders = BTreeMap::<&str, Vec<u64>>::new();
         let mut epoch = None;
         for lease in self.leases.iter().filter(|l| l.state == "held") {
@@ -310,15 +309,19 @@ impl Center {
         edges
     }
 
-    pub(super) fn inherited(&self, s: &Office, ranks: &mut BTreeMap<u64, u8>) {
-        let edges = self.wait_graph(s);
+    pub(super) fn inherited(&self, s: &Office, ranks: &mut BTreeMap<u64, u8>, at: u64) {
+        let mut edges = self.wait_graph(s, at);
+        edges.retain(|from, _| {
+            find_job(s, *from).is_some_and(|j| !j.plan.held && !j.plan.cancelled)
+        });
         let mut pending = edges.keys().copied().collect::<Vec<_>>();
         while let Some(from) = pending.pop() {
             if let Some(&rank) = ranks.get(&from)
                 && let Some(next) = edges.get(&from)
             {
                 for &id in next {
-                    if ranks.get(&id).is_none_or(|&prior| rank < prior) {
+                    // Never bring a blocked or expired P0 back through inheritance.
+                    if ranks.get(&id).is_some_and(|&prior| rank < prior) {
                         ranks.insert(id, rank);
                         pending.push(id);
                     }
@@ -328,7 +331,7 @@ impl Center {
     }
 
     pub(super) fn cycle(&self, s: &Office) -> Vec<u64> {
-        closed_path(&self.wait_graph(s))
+        closed_path(&self.wait_graph(s, now()))
     }
 }
 
@@ -587,7 +590,7 @@ mod tests {
         );
         let base = BTreeMap::from([(1, 3), (2, 4), (3, 1), (4, 4)]);
         let mut ranks = base.clone();
-        c.inherited(&s, &mut ranks);
+        c.inherited(&s, &mut ranks, now());
         assert_eq!(ranks.values().copied().collect::<Vec<_>>(), [1, 1, 1, 1]);
         // A conflicting restored edge closes a run-time cycle through the holder.
         c.links.insert(4, vec![3]);
@@ -596,7 +599,7 @@ mod tests {
         c.leases[0].state = "released".into();
         assert!(c.cycle(&s).is_empty());
         let mut ranks = base;
-        c.inherited(&s, &mut ranks);
+        c.inherited(&s, &mut ranks, now());
         assert_eq!(ranks[&1], 1);
         assert_eq!(ranks[&4], 4);
     }

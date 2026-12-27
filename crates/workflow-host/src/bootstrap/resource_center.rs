@@ -1,5 +1,6 @@
 //! Resource declarations. Real execution still requires the bound gateway and its seat.
 use super::*;
+mod actions;
 mod admission;
 pub(super) use admission::{ready, release, reserve};
 mod discovery;
@@ -79,6 +80,8 @@ struct Center {
     incidents: Vec<maintenance::Incident>,
     links: BTreeMap<u64, Vec<u64>>,
     priority: BTreeMap<u64, u8>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    priority_receipts: BTreeMap<u64, usize>,
     clocks: BTreeMap<u64, fair::Clock>,
     sequence: u64,
     resumes: BTreeMap<String, (u64, u64)>,
@@ -124,6 +127,7 @@ enum Change {
         job: u64,
         priority: u8,
         urgent: bool,
+        until: Option<u64>,
         reason: String,
     },
     Depend {
@@ -150,6 +154,13 @@ enum Change {
     },
     Grant {
         scope: grants::Scope,
+    },
+    GrantNeed {
+        job: u64,
+        key: String,
+        pool: String,
+        until: u64,
+        evidence: String,
     },
     Revoke {
         id: u64,
@@ -215,10 +226,20 @@ fn validate(pool: &Pool, pilot: bool) -> R<()> {
 
 impl Center {
     fn load(tx: &dyn Tx) -> Result<Self, Error> {
-        tx.get("office", KEY)?
+        let center: Self = tx
+            .get("office", KEY)?
             .map(|data| serde_json::from_slice(&data).map_err(|_| Error::InvalidData))
             .transpose()
-            .map(Option::unwrap_or_default)
+            .map(Option::unwrap_or_default)?;
+        let version = tx.get("office", "priority_version")?;
+        if !matches!(
+            (version.as_deref(), center.priority_receipts.is_empty()),
+            (None, true) | (Some(b"1"), false)
+        ) || !center.ranks_consistent()
+        {
+            return Err(Error::InvalidData);
+        }
+        Ok(center)
     }
     fn save(&self, tx: &mut dyn Tx) -> Result<(), Error> {
         tx.put(
@@ -271,8 +292,9 @@ impl Center {
                 job,
                 priority,
                 urgent,
+                until,
                 reason,
-            } => self.rank(s, job, priority, urgent, reason),
+            } => self.rank(s, job, priority, urgent, until, reason),
             Change::Depend { job, after, reason } => self.depend(s, job, after, reason, epoch),
             Change::Renew { run, fences, until } => self.renew(s, epoch, run, fences, until),
             Change::ResumeAt {
@@ -288,6 +310,13 @@ impl Center {
                 needs,
             } => self.require(s, job, phase, version, needs),
             Change::Grant { scope } => self.grant(s, scope, epoch),
+            Change::GrantNeed {
+                job,
+                key,
+                pool,
+                until,
+                evidence,
+            } => self.grant_need(s, epoch, job, (&key, &pool), until, evidence),
             Change::Revoke { id, reason } => self.revoke(id, reason),
             Change::Register {
                 name,
@@ -349,19 +378,27 @@ impl Center {
         self.events
             .push(json!({"id":id,"time":now(),"op":op,"detail":detail}));
     }
-    fn project(&self, s: &Office, epoch: &str) -> Value {
+    fn project(&self, s: &Office, epoch: &str, audit_ok: bool) -> Value {
         let at = now();
         let pools: Vec<_> = self.pools.values().map(|p| self.usage(p, at)).collect();
-        let (queue, totals) = self.panel(s, epoch, at);
-        let head = self.choose(s, epoch).map(|i| s.items[i].group);
+        let (mut queue, totals) = self.panel(s, epoch, at);
+        let actions = self.actions(s, epoch, at, audit_ok);
+        actions::align(&mut queue, &actions);
+        let head = queue
+            .iter()
+            .find(|row| row["selected"] == true)
+            .and_then(|row| row["group"].as_u64());
         let gate = s.native.view(epoch, s.paused, head);
         json!({"schema":1,"project":PROJECT,"seat":{"name":SEAT,"capacity":1,"pending":gate["pending"]},
+          "actions":actions,
           "incidents":self.incidents,"proposals":self.proposals,"queue":queue,"totals":totals,"cycle":self.cycle(s),"consumed":self.cursor["event"],"resumes":self.resumes,"recovery":self.recovery(s,epoch,at),"leases":self.leases,"budget":{"remaining":gate["remaining"],"used":gate["used"],"until":gate["until"]},"pools":pools,"dependencies":self.dependencies(s,epoch,at),"grants":self.grant_rows(epoch,at),"events":self.events,"version":self.events.len()})
     }
 }
 
 pub(super) fn view(tx: &dyn Tx, s: &Office, epoch: &str) -> Result<Value, Error> {
-    Ok(Center::load(tx)?.project(s, epoch))
+    let c = Center::load(tx)?;
+    let audit_ok = c.contracts.is_empty() || command_center::order_audit_ok(tx)?;
+    Ok(c.project(s, epoch, audit_ok))
 }
 
 pub(super) fn apply(
@@ -397,12 +434,18 @@ pub(super) fn apply(
             &team::reviewer(tx, actor, epoch)?,
             epoch,
         ),
+        Change::GrantNeed { .. } if !command_center::order_audit_ok(tx)? => {
+            Err("审批审计不一致，请先核对原件".into())
+        }
         change if actor == 1 => c.edit(change, s, pilot, epoch),
         _ => Err("仅限指定岗位".into()),
     };
     if let Ok(detail) = &result
         && detail["unchanged"] != true
     {
+        if b["op"] == "rank" {
+            tx.put("office", "priority_version", b"1".to_vec())?;
+        }
         c.event(b["op"].as_str().ok_or(Error::InvalidData)?, detail);
         c.save(tx)?;
     }

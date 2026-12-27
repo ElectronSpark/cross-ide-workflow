@@ -25,7 +25,7 @@ mod team;
 mod web;
 
 const PROJECT: &str = "workflow-35";
-const BUILD: &str = "5.33.0";
+const BUILD: &str = "5.34.0";
 const ORDER_FLOOR: &[u8] = b"1+order";
 // Resource layout 1 with a reader requirement. A 5.25 reader would silently
 // discard a seat withdrawal and could permit an obsolete decision to pass.
@@ -135,7 +135,8 @@ struct Office {
         alias = "serial_s77",
         alias = "serial_s79",
         alias = "serial_s79_delivery",
-        alias = "serial_s79_stages"
+        alias = "serial_s79_stages",
+        alias = "serial_features"
     )]
     serial: u64,
     issue: String,
@@ -167,6 +168,23 @@ fn delivery_floor(tx: &dyn Tx) -> Result<(bool, bool), Error> {
     Ok((decisions, evidence))
 }
 
+// One mandatory serial for additive features. A reader must prove that its
+// own list of understood features is identical, including on a partial restore.
+fn reader_features(tx: &dyn Tx, trust: bool, delivery: bool, stages: bool) -> Result<Value, Error> {
+    let mut features = Vec::new();
+    if let Some(version) = tx.get("office", "priority_version")? {
+        if version != b"1" {
+            return Err(Error::InvalidData);
+        }
+        features.push("rank-v1");
+    }
+    Ok(if features.is_empty() {
+        Value::Null
+    } else {
+        json!({"features":features,"trust":trust,"delivery":delivery,"stages":stages})
+    })
+}
+
 impl Office {
     fn log(&mut self, m: impl Into<String>) {
         self.history.insert(
@@ -184,11 +202,15 @@ impl Office {
         let floor = tx.get("office", "resource_schema")?;
         let trust = needs_trust_reader(tx)?;
         let (delivery, stages) = delivery_floor(tx)?;
-        if raw.get("serial_s79_stages").is_some() != stages
-            || raw.get("serial_s79_delivery").is_some() != (delivery && !stages)
-            || raw.get("serial_s79").is_some() != (trust && !delivery)
-            || raw.get("serial_s77").is_some() != (floor.is_some() && !trust && !delivery)
-            || ((trust || delivery) && floor.is_none())
+        let features = reader_features(tx, trust, delivery, stages)?;
+        let legacy = features.is_null();
+        if raw["reader_features"] != features
+            || raw.get("serial_features").is_some() == legacy
+            || raw.get("serial_s79_stages").is_some() != (legacy && stages)
+            || raw.get("serial_s79_delivery").is_some() != (legacy && delivery && !stages)
+            || raw.get("serial_s79").is_some() != (legacy && trust && !delivery)
+            || raw.get("serial_s77").is_some() != (legacy && floor.is_some() && !trust && !delivery)
+            || ((!legacy || trust || delivery) && floor.is_none())
             || floor
                 .as_deref()
                 .is_some_and(|f| f != b"1" && f != ROSTER_FLOOR && f != ORDER_FLOOR)
@@ -220,7 +242,10 @@ impl Office {
         let mut data = serde_json::to_value(&*self).map_err(|_| Error::InvalidData)?;
         let trust = needs_trust_reader(tx)?;
         let (delivery, stages) = delivery_floor(tx)?;
+        let features = reader_features(tx, trust, delivery, stages)?;
+        let advanced = !features.is_null();
         if tagged
+            || advanced
             || delivery
             || trust
             || tx.get("office", "resource_center")?.is_some()
@@ -231,8 +256,13 @@ impl Office {
             }
             let fields = data.as_object_mut().ok_or(Error::InvalidData)?;
             let serial = fields.remove("serial").ok_or(Error::InvalidData)?;
+            if advanced {
+                fields.insert("reader_features".into(), features);
+            }
             fields.insert(
-                if stages {
+                if advanced {
+                    "serial_features"
+                } else if stages {
                     "serial_s79_stages"
                 } else if delivery {
                     "serial_s79_delivery"
@@ -461,6 +491,29 @@ mod delivery_reader_tests {
     use super::*;
     use workflow_store::MemoryLedger;
 
+    #[test]
+    fn incompatible_rank_capability_cannot_be_dropped_or_forged() {
+        let db = MemoryLedger::default();
+        db.transact(|tx| {
+            let mut s = Office::default();
+            s.put(tx)?;
+            tx.put("office", "priority_version", b"1".to_vec())?;
+            assert!(Office::get(tx).is_err());
+            s.put(tx)?;
+            assert_eq!(Office::get(tx)?, s);
+            let raw = tx.get("office", "v1")?.unwrap();
+            let mut doc: Value = serde_json::from_slice(&raw).unwrap();
+            assert!(doc.get("serial").is_none());
+            doc["reader_features"]["features"] = json!(["unknown"]);
+            tx.put("office", "v1", serde_json::to_vec(&doc).unwrap())?;
+            assert!(Office::get(tx).is_err());
+            tx.put("office", "v1", raw)?;
+            tx.put("office", "priority_version", b"2".to_vec())?;
+            assert!(Office::get(tx).is_err());
+            Ok(())
+        })
+        .unwrap()
+    }
     #[test]
     fn partial_delivery_restore_is_never_legacy() {
         let original = MemoryLedger::default();

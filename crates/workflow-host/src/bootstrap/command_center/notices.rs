@@ -2,6 +2,10 @@
 use super::*;
 use std::collections::BTreeSet;
 
+mod ack;
+mod classification;
+pub(in crate::bootstrap) use classification::project_notices;
+
 fn unread_count(ids: &[u64], seen: &[u64]) -> usize {
     let mut remaining = ids;
     let mut count = 0;
@@ -16,31 +20,34 @@ fn unread_count(ids: &[u64], seen: &[u64]) -> usize {
     count
 }
 
-pub(super) fn project(c: &Center) -> (Vec<Value>, usize) {
-    let mut rows = c.notices.clone();
-    let ids: Vec<_> = rows.iter().filter_map(|r| r["id"].as_u64()).collect();
-    let seen: BTreeSet<_> = c.seen.iter().copied().collect();
-    for r in &mut rows {
-        r["read"] = json!(r["id"].as_u64().is_some_and(|id| seen.contains(&id)));
+fn latest_notices(records: &[(u64, u64, String)]) -> Vec<usize> {
+    let mut latest = std::collections::HashMap::<(u64, &str), usize>::new();
+    let mut result = Vec::new();
+    for (index, (sequence, ticket, reason)) in records.iter().enumerate() {
+        if *ticket == 0 || reason.trim().is_empty() {
+            result.push(index);
+            continue;
+        }
+        latest
+            .entry((*ticket, reason.as_str()))
+            .and_modify(|previous| {
+                if *sequence > records[*previous].0 {
+                    *previous = index;
+                }
+            })
+            .or_insert(index);
     }
-    let unread = if ids.len() <= 256 {
-        unread_count(&ids, &c.seen)
-    } else {
-        ids.iter().filter(|id| !seen.contains(id)).count()
-    };
-    (rows, unread)
+    result.extend(latest.into_values());
+    result.sort_unstable_by(|&a, &b| records[b].0.cmp(&records[a].0).then_with(|| a.cmp(&b)));
+    result
+}
+
+pub(super) fn project(c: &Center) -> (Vec<Value>, usize) {
+    ack::project(c)
 }
 
 pub(super) fn confirm(c: &mut Center, b: &Value) -> R<Value> {
-    let ids: Vec<u64> = serde_json::from_value(b["ids"].clone()).map_err(|_| "请明确选择通知")?;
-    if ids.is_empty() || ids.iter().any(|&id| id == 0 || id > c.notices.len() as u64) {
-        return Err("只能确认已收到的通知".into());
-    }
-    let prior = c.seen.len();
-    c.seen.extend(ids);
-    c.seen.sort_unstable();
-    c.seen.dedup();
-    Ok(json!({"unchanged":prior==c.seen.len(),"marked":c.seen.len()-prior}))
+    ack::confirm(c, b)
 }
 
 pub(super) fn sync(c: &mut Center, s: &Office) -> bool {
@@ -50,11 +57,13 @@ pub(super) fn sync(c: &mut Center, s: &Office) -> bool {
         .iter()
         .filter_map(|n| n["event"].as_str().map(str::to_owned))
         .collect();
+    let mut next = ack::next_id(c);
     let notices = &mut c.notices;
     let mut add = |kind: &str, row: &Value, text: String, key: String| {
         let event = format!("{kind}:{}:{key}", row["id"]);
         if emitted.insert(event.clone()) {
-            let id = notices.len() + 1;
+            let Some(id) = next else { return };
+            next = id.checked_add(1);
             let time = row["time"]
                 .as_u64()
                 .or_else(|| row["created"].as_u64())

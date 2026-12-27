@@ -129,12 +129,17 @@ pub(in crate::bootstrap) fn delay(db: &SqliteLedger, fallback: Option<u64>) -> R
     db.transact(|tx| {
         let c = Center::load(tx)?;
         let at = now();
-        let times = c.resumes.values().map(|(_, t)| *t).collect::<Vec<_>>();
+        let mut times = c.resumes.values().map(|(_, t)| *t).collect::<Vec<_>>();
         if times.iter().any(|t| *t <= at) {
             return Ok(Some(0));
         }
+        times.extend(
+            c.priority_receipts
+                .keys()
+                .filter_map(|&id| c.urgent_until(id)),
+        );
         Ok(wake_at(at, &times)
-            .map(|t| (t - at) * 1000)
+            .map(|t| (t - at).saturating_mul(1000))
             .into_iter()
             .chain(fallback)
             .min())

@@ -1,0 +1,20 @@
+'use strict';
+const assert=require('node:assert/strict');
+module.exports=async({ui})=>{
+  await ui('nav [data-page=work]').click();
+  await ui('[data-filter=all]').click();
+  const search=ui('#workSearch'),detail=ui('#workDetail');
+  await search.fill('#1');
+  const first=ui('#jobRequirements [data-queue-barrier="2"]');
+  await first.waitFor();
+  assert.match(await detail.innerText(),/待签收|等待签收|待验收|等待验收|接受结果/);
+  await first.click();
+  assert.equal(await search.inputValue(),'#2');
+  await detail.getByRole('button',{name:'接受结果'}).waitFor();
+  await search.fill('#1');
+  await detail.locator('[data-job-resources="1"]').click();
+  const row=ui('#resourceQueue [data-rank-job="1"]');
+  await row.locator('[data-queue-barrier="2"]').click();
+  assert.equal(await search.inputValue(),'#2');
+  await detail.getByRole('button',{name:'接受结果'}).waitFor();
+};

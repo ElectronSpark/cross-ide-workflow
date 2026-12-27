@@ -4,6 +4,7 @@ mod audit;
 mod ballot;
 mod needs;
 mod notices;
+pub(super) use notices::project_notices;
 mod permits;
 mod progress;
 pub(super) fn before_dispatch(tx: &mut dyn Tx, epoch: &str) -> Result<bool, Error> {
@@ -222,7 +223,8 @@ pub(super) fn project(
         board,
     );
     Ok(
-        json!({"turns":center.turns,"requests":requests,"bundles":bundles,"answers":center.answers,"permits":center.permits,"notices":notices,"unread":unread,"audit":audit,"next":next}),
+        json!({"turns":center.turns,"requests":requests,"bundles":bundles,"answers":center.answers,"permits":center.permits,"notices":notices,"unread":unread,"audit":audit,"next":next,
+            "resource_actions":resources["actions"]}),
     )
 }
 
@@ -399,13 +401,20 @@ pub(super) fn apply(
         }
         return Ok(Err("审批历史不一致，保留原件并停止核准，仅可撤销".into()));
     }
+    if b["op"] == "read" {
+        let reply = notices::confirm(&mut c, b);
+        if reply.as_ref().is_ok_and(|v| v["unchanged"] == false) {
+            // Only seen changed. Do not refresh requests, generate notices or change the audit chain.
+            store(tx, &c)?;
+        }
+        return Ok(reply);
+    }
     audit::begin(&mut c);
     needs::refresh(&mut c, s, epoch);
     let reply = match b["op"].as_str() {
         Some("activate" | "narrow" | "withdraw" | "codex_budget" | "codex_stop") => {
             permits::change(tx, &mut c, s, &team::decisions(tx)?, b, epoch)
         }
-        Some("read") => notices::confirm(&mut c, b),
         Some("ballot") => ballot::record(&mut c, &team::decisions(tx)?, b, epoch),
         Some("reference") => routing::bind(&mut c, &team::decisions(tx)?, b),
         Some("ask") => {
@@ -426,6 +435,10 @@ pub(super) fn apply(
 
 fn save(tx: &mut dyn Tx, c: &mut Center) -> Result<(), Error> {
     audit::seal(tx, c)?;
+    store(tx, c)
+}
+
+fn store(tx: &mut dyn Tx, c: &Center) -> Result<(), Error> {
     tx.put(
         "office",
         "command_center",

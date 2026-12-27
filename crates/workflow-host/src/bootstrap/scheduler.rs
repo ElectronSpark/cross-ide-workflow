@@ -9,7 +9,7 @@ fn next_wake(status: &str, elapsed: u64) -> (Option<u64>, bool) {
         "uncertain" | "conflict" => (None, true),
         "fault" => (Some(15_000), true),
         "idle" | "approval" | "paused" | "held" | "cancelled" | "acceptance" | "returned"
-        | "blocked" => (None, false),
+        | "blocked" | "resource" => (None, false),
         _ => (None, true),
     }
 }
@@ -87,11 +87,19 @@ pub(super) fn view(
     db: &SqliteLedger,
     s: &Office,
     epoch: &str,
-    gate: &Value,
+    team: &Value,
     seat: &Value,
     fault: bool,
 ) -> R<Value> {
-    let j = resource_center::position(db, s, epoch)?.map(|i| &s.items[i]);
+    // Use the selection already projected for this response. The writer still
+    // rechecks admission and resources in the claim transaction.
+    let selected = team["resource_center"]["queue"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| r["selected"] == true)
+        .unwrap_or(&Value::Null);
+    let j = s.items.iter().find(|j| selected["job"] == j.id);
     let todo = s
         .items
         .iter()
@@ -99,11 +107,15 @@ pub(super) fn view(
     let code = classify(
         j,
         s.paused,
-        gate["enabled"] == true,
+        team["gateway"]["codex"]["enabled"] == true,
         seat["state"] == "conflict",
         fault,
     );
-    let code = resource_state(db, j, epoch, code)?;
+    let code = if code == "ready" && selected["eligible"] != true {
+        "resource"
+    } else {
+        code
+    };
     let age = j.map_or(0, |j| now().saturating_sub(j.updated));
     let (mut delay, alarm) = next_wake(code, age);
     let until = if code == "uncertain" {
@@ -117,6 +129,16 @@ pub(super) fn view(
             "限时核对迟到回件",
             "调度器",
             "每 2 秒只查原操作，120 秒内核对一次有效回件，禁止补发",
+        )
+    } else if matches!(code, "resource" | "approval")
+        && let Some(job) = j
+    {
+        let hint = &team["command_center"]["next"][job.id.to_string()];
+        let fallback = advice(code, alarm);
+        (
+            hint["reason"].as_str().unwrap_or(fallback.0),
+            hint["owner"].as_str().unwrap_or(fallback.1),
+            hint["action"].as_str().unwrap_or(fallback.2),
         )
     } else {
         advice(code, alarm)

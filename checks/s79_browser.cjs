@@ -3,6 +3,9 @@ const assert=require('node:assert/strict');
 const {chromium}=require('playwright');
 
 const scenarios={
+  notices:require('./s79_notices_ui.cjs'),
+  queue_links:require('./s79_queue_ui.cjs'),
+  priority:require('./s79_priority_ui.cjs'),
   async registration({ui,submit}) {
     await ui('#commandTab').click();
     await ui('#commandQuery').fill('#1');
@@ -150,6 +153,46 @@ const scenarios={
     assert.equal(await box.locator('button').count(),0);
   },
 
+  async resource_need({ui,submit}){
+    await ui('nav [data-page=work]').click();
+    await ui('[data-filter=all]').click();
+    const target=ui('#workSearch'), actions=ui('#jobRequirements');
+    await target.fill('#2');
+    assert.equal(await actions.locator('[data-need]').count(),1);
+    assert.equal(await actions.getByRole('button',{name:/核准使用/}).count(),0);
+    assert.match(await actions.innerText(),/前置 #1/);
+    await target.fill('#1');
+    await actions.getByRole('button',{name:/核准使用 · worker/}).click();
+    assert.match(await ui('#teamIntro').innerText(),/工单 #1.*目标 #1/);
+    await ui('#team-evidence').fill('Bound to first need');
+    await submit('resource_center','grant_need');
+    await actions.locator('[data-need]').waitFor({state:'detached'});
+    const approval=ui('#workDetail').getByRole('button',{name:/核对申请 #/}).first();
+    const id=(await approval.innerText()).match(/#(\d+)/)[1];
+    await approval.click();
+    await ui('#approvalActive [data-request="'+id+'"] [data-reply]').click();
+    assert.equal(await ui('#teamFields [data-ballot]').count(),1);
+    assert(await ui('#ballot-select-'+id).isChecked());
+    await ui('#teamCancel').click();
+  },
+  async rank_dimensions({ui}){
+    await ui('nav [data-page=work]').click();
+    await ui('button[data-filter=all]').click();
+    const select=ui('#rankFilter'), list=ui('#workList button');
+    for(const [key,count] of [['suggested:P0',3],['base:P1',1],['effective:P1',1],['base:P2',63],['diff',3],['blocked',0]]){
+      await select.selectOption(key);
+      assert.equal(await list.count(),count,key);
+    }
+    await ui('#workSearch').fill('#48');
+    const detail=ui('#workPriority');
+    await detail.getByText('计划建议 P0',{exact:true}).waitFor();
+    assert.match(await detail.innerText(),/核定基准 P1/);
+    assert.match(await detail.innerText(),/当前有效 P1/);
+    await ui('#workSearch').fill('#64');
+    assert.match(await detail.innerText(),/计划建议 无/);
+    await ui('#workSearch').fill('');
+    assert.equal(await list.count(),0);
+  },
   async catalog({ui, submit}) {
     await ui('nav [data-page=plan]').click();
     const box=ui('#registrationPreview');
@@ -180,7 +223,7 @@ async function main(){
     const ui=selector=>page.locator(selector), errors=[];
     let expected=null,count=0;
     page.on('pageerror',e=>errors.push(e.message));
-    page.setDefaultTimeout(scenario==='registration'?45000:15000);
+    page.setDefaultTimeout(['registration','notices'].includes(scenario)?45000:15000);
     await page.route('**/*',route=>{
       const req=route.request(),url=new URL(req.url());
       if(url.origin===origin){

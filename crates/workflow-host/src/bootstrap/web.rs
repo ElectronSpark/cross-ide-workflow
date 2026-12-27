@@ -418,10 +418,11 @@ impl Runtime {
             db,
             &state,
             &hash(token)[..24],
-            &value["team"]["gateway"]["codex"],
+            &value["team"],
             &value["executor_seat"],
             !self.issue.is_empty(),
         )?;
+        super::command_center::project_notices(&state, &mut value);
         Ok(value)
     }
 }
@@ -484,6 +485,15 @@ fn receive(mut req: Request, access: &Access, queue: &mpsc::Sender<Call>) {
     let _ = req.respond(reply);
 }
 
+fn wakes_scheduler(route: &Route) -> bool {
+    match route {
+        Route::Team(_, bytes) => !serde_json::from_slice::<Value>(bytes)
+            .is_ok_and(|v| v["area"] == "command_center" && v["body"]["op"] == "read"),
+        Route::Command(_) | Route::Seat(_) => true,
+        _ => false,
+    }
+}
+
 pub(super) fn serve(home: &Path, cfg: Config, db: SqliteLedger) -> R<bool> {
     let access = Arc::new(Access {
         host: format!("127.0.0.1:{}", cfg.port),
@@ -541,13 +551,10 @@ pub(super) fn serve(home: &Path, cfg: Config, db: SqliteLedger) -> R<bool> {
             incoming.recv().map_err(|_| "本机入口不可用，停止服务")?
         };
         let mut exit = None;
-        let before = matches!(
-            call.route,
-            Route::Team(..) | Route::Command(_) | Route::Seat(_)
-        )
-        .then(|| db.head())
-        .transpose()
-        .map_err(err)?;
+        let before = wakes_scheduler(&call.route)
+            .then(|| db.head())
+            .transpose()
+            .map_err(err)?;
         let reply = match call.route {
             Route::Seat(bytes) => match seats.change(&bytes, &mut link, &db, home, &cfg, epoch) {
                 Ok(v) => json_reply(200, v),
@@ -621,6 +628,22 @@ mod tests {
     use super::super::{Job, Ledger, backup};
     use super::*;
     use tiny_http::TestRequest;
+
+    #[test]
+    fn reading_notices_does_not_wake_dispatch() {
+        let call = |op| {
+            Route::Team(
+                None,
+                json!({"area":"command_center","body":{"op":op}})
+                    .to_string()
+                    .into_bytes(),
+            )
+        };
+        assert!(!wakes_scheduler(&call("read")));
+        assert!(wakes_scheduler(&call("ballot")));
+        assert!(wakes_scheduler(&call("activate")));
+        assert!(wakes_scheduler(&Route::Command(vec![])));
+    }
 
     fn access() -> Access {
         Access {

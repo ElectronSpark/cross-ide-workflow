@@ -1,0 +1,28 @@
+'use strict';
+const assert=require('node:assert/strict');
+module.exports=async function notices({ui,submit}) {
+    await ui('#commandTab').click();
+    await ui('#jumpNotices').click();
+    const summary=ui('#noticeSummary');
+    await summary.getByText('待办 1',{exact:true}).waitFor();
+    assert.match(await summary.innerText(),/阻塞 1/);
+    assert.match(await summary.innerText(),/知会 1/);
+    assert.match(await summary.innerText(),/历史 2/);
+    assert.equal((await ui('#noticeUnread').textContent()).trim(),'5');
+    await ui('#noticeCurrent-todo > summary').click();
+    await ui('#noticeCurrent-blocked > summary').click();
+    assert.match(await ui('[data-notice-lane=todo]').innerText(),/工单 #2/);
+    assert.match(await ui('[data-notice-lane=blocked]').innerText(),/工单 #1/);
+    await ui('#noticeRead').click();
+    await ui('#teamCancel').click();
+    assert.equal((await ui('#noticeUnread').textContent()).trim(),'5');
+    await ui('#noticeRead').click();
+    await submit('command_center','read');
+    await ui('#noticeUnread').filter({hasText:/^0$/}).waitFor();
+    assert.match(await summary.innerText(),/待办 1/);
+    assert.match(await summary.innerText(),/阻塞 1/);
+    await ui('#noticeHistory > summary').click();
+    assert.equal(await ui('#noticeHistory [data-read=true]').count(),5);
+    await ui('[data-notice-lane=todo]').getByRole('button',{name:'查看工单 #2'}).click();
+    await ui('#workDetail h2').filter({hasText:'第二项'}).waitFor();
+  };

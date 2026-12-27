@@ -83,6 +83,7 @@ pub(in crate::bootstrap) fn reserve(
     epoch: &str,
 ) -> Result<(), Error> {
     let mut c = Center::load(tx)?;
+    let office = Office::get(tx)?;
     let at = now();
     let a = c.assess(original, &j.phase, epoch, at);
     if original.state != "queued"
@@ -92,12 +93,15 @@ pub(in crate::bootstrap) fn reserve(
         || a["attempt"] != j.attempt
         || a["ready"] != true
         // choose() also returns the queue head for guidance when nobody can run.
-        || !c.eligible(&Office::get(tx)?, original, epoch, at)
+        || !c.eligible(&office, original, epoch, at)
         || c.leases.iter().any(|l| l.run == j.run || l.state == "held")
     {
         return Err(Error::Pending);
     }
     let mut rows = a["selected"].as_array().ok_or(Error::InvalidData)?.clone();
+    if !c.priority.is_empty() || !c.links.is_empty() {
+        c.ranked_claim(&office, j, epoch, at);
+    }
     c.charged(j.id);
     if rows.is_empty() {
         if !c.priority.is_empty() || !c.links.is_empty() {

@@ -421,6 +421,11 @@ body:has(dialog[open]){overflow:hidden}
             <button data-filter="live" aria-pressed="false">进行中</button>
             <button data-filter="done" aria-pressed="false">已接受</button>
           </div>
+          <select id="rankFilter" aria-label="按优先级维度筛选">
+            <option value="">全部优先级</option>
+            <option value="diff">等级有差异</option>
+            <option value="blocked">紧急核准待复核</option>
+          </select>
           <small id="workMatches"></small>
         </div>
         <div id="workList" class="list"></div>
@@ -864,7 +869,7 @@ function viewState() {
     filter,selected,chosen,commandJob,designId,selectedResource,auditFilter,y:scrollY,
     // A return link restores the version actually read, even if a new one arrives meanwhile.
     designRevision:designRevision ?? (Number($("designRevision").value) || null),
-    fields:Object.fromEntries(["workSearch","planSearch","phase","commandQuery","designQuery",
+    fields:Object.fromEntries(["workSearch","rankFilter","planSearch","phase","commandQuery","designQuery",
       "boardQuery","iteration","resourceQuery","auditType","auditQuery"].map(id=>[id,$(id).value]))};
 }
 function navigate(name,prepare) {
@@ -1058,13 +1063,49 @@ function registrationReceipt(receipt) {
   if(ids.length) row.append(el("small",ids.join(" · ")));
   return row;
 }
+function priorityOf(id) {
+  const model=state.team?.resource_center;
+  const q=model?.queue?.find(r=>r.job===id);
+  const label=level=>Number.isInteger(level)?"P"+level:null;
+  const rank={suggested:model?.suggestions?.[id]||null,base:label(q?.base),effective:label(q?.effective),
+    reason:q?.rank_reason,blocked:q?.priority_blocked,until:q?.approval?.detail?.until};
+  rank.diff=!!rank.base&&((!!rank.suggested&&rank.suggested!==rank.base)||rank.base!==rank.effective);
+  return rank;
+}
+function priorityFilter(id) {
+  const [kind,level]=$("rankFilter").value.split(":");
+  if(!kind)return true;
+  const r=priorityOf(id);
+  if(kind==="diff"||kind==="blocked")return !!r[kind];
+  return r[kind]===level;
+}
+function priorityView(rank) {
+  const box=group("fragment stack tight",group("between",el("h3","调度优先级"),
+      badge(rank.blocked?"需重新核定":rank.diff?"等级有差异":rank.base?"当前队列":"已离队",rank.blocked?"warn":"info")),
+    group("row",badge("计划建议 "+(rank.suggested||"无")),badge("核定基准 "+(rank.base||"—")),
+      badge("当前有效 "+(rank.effective||"—"),rank.blocked?"warn":"good")));
+  box.id="workPriority";
+  if(rank.suggested&&rank.base&&rank.suggested!==rank.base)
+    box.append(el("small","原登记建议与核定值不同。优先级由主控核定，标题和清单不会自动调级。"));
+  if(!rank.base)box.append(el("small","已离开队列，当前等级留空。实领时的等级以当次记录为准。"));
+  else if(rank.reason)box.append(el("small",rank.reason));
+  if(rank.until)box.append(el("small","紧急核准截止 "+format(rank.until)));
+  return box;
+}
+for(const [part,label] of Object.entries({suggested:"计划建议",base:"核定基准",effective:"当前有效"})){
+  const set=el("optgroup");set.label=label;
+  for(let n=0;n<=4;n++)set.append(new Option(label+" P"+n,part+":P"+n));
+  $("rankFilter").append(set);
+}
+$("rankFilter").onchange=()=>{selected=null;renderQueue()};
 let detailKey = null;
 function renderWorkDetail(item) {
   const detail = $("workDetail");
   const hint = state.team?.command_center?.next?.[item?.id];
   const guidance = hint?.text || queueGuidance(item);
   const receipt = state.registration?.jobs?.[item?.id];
-  const key = JSON.stringify([item,receipt,!!state.team?.resource_center,guidance,state.team?.portfolio?.rows.filter(r=>r.groups.includes(item?.group)).map(r=>r.id)]);
+  const rank=priorityOf(item?.id);
+  const key = JSON.stringify([item,receipt,rank,hint,state.team?.command_center?.requests?.filter(r=>r.active&&r.job===item?.id),!!state.team?.resource_center,guidance,state.team?.portfolio?.rows.filter(r=>r.groups.includes(item?.group)).map(r=>r.id)]);
   if (detailKey === key) return;
   detailKey = key;
   if (!item) {
@@ -1098,7 +1139,10 @@ function renderWorkDetail(item) {
   if (siblings.length > 1) detail.append(el("small","同一目标的第 "+(position+1)+" / "+siblings.length+" 项　"+
     siblings.map(row => "#"+row.id).join(" → ")));
   detail.append(next);
+  const needs=jobRequirements(item,hint);
+  if(needs)detail.append(needs);
   if(receipt) detail.append(registrationReceipt(receipt));
+  if(rank.base||rank.suggested)detail.append(priorityView(rank));
   const related=toolsRow();
   if(state.team?.command_center) {
     const button=viewButton("就此单提问与审批",()=>commandFor(item));
@@ -1149,7 +1193,75 @@ function revealCommand(id) {
   node.focus({preventScroll:true});
   node.scrollIntoView({block:"start"});
 }
+function exactRequest(ref) {
+  const req=state.team?.command_center?.requests?.find(row=>row.active&&row.id===ref?.id);
+  return req&&["key","kind","job","group","approval"].every(k=>req[k]===ref[k])?req:null;
+}
+function resourceAction(a, job) {
+  const row=record(group("between",el("strong","工单 #"+a.job+" · 第 "+a.part+" 组"),
+    badge(a.can_grant?"可核准使用":"待处理","warn")),el("p",a.reason,"prose"),
+    el("small","需求 v"+a.version+" · "+a.phase+" · 尚缺 "+a.missing+" / "+a.required+
+      " · 前置 "+ids(a.after)+" · "+(a.next||a.blocked||"核对需求")));
+  row.dataset.need=a.key;
+  const methods=toolsRow();
+  for(const issue of a.issues)row.append(el("small",issue.name+" · "+issue.action+" · "+issue.units+" "+issue.unit+" · "+
+    ({busy:"占用中",offline:"需恢复",unregistered:"未登记",incompatible:"规格不符",alias_conflict:"别名冲突",permission:"缺使用许可"})[issue.status]));
+  if(a.can_grant)for(const c of a.candidates)methods.append(teamButton("核准使用 · "+c.name,()=>{
+    const fresh=state.team.resource_center.actions.find(n=>n.key===a.key&&n.job===job.id&&n.can_grant);
+    if(!fresh||!fresh.candidates.some(p=>p.pool===c.pool&&p.generation===c.generation))
+      return result("此项需求已变化，请从原工单重新核对。","warn");
+    teamForm("resource_center","限本单本阶段的使用许可",
+      "工单 #"+job.id+" · 目标 #"+job.group+" · "+a.phase+" · 需求 v"+a.version+"\n"+
+      c.name+"（"+c.pool+" 第 "+c.generation+" 代） · "+c.action+" · "+c.units+" "+c.unit+
+      (c.exclusive?" · 独占":"")+"\n不允许转授。派发授权另办；若已有通道许可，补齐最后一项后可能立即领取。",
+      {op:"grant_need",job:a.job,key:a.key,pool:c.pool},
+      [field("until","截止时间","date",{value:Date.now()/1000+3600,horizon:86400}),
+       field("evidence","使用依据","long",{limit:200})],"确认使用范围");
+  }));
+  if(a.blocked)row.append(el("small",a.blocked));
+  methods.append(resourceJobLink(job,false));
+  row.append(methods);
+  return row;
+}
+function queueLinks(row,job){
+  if(!row)return null;
+  const links=new Set([row.queue_barrier,row.scope_conflict?.barrier,...(row.after||[])]);
+  const box=group("row");
+  for(const id of links){
+    const other=id&&id!==job.id&&state.items.find(j=>j.id===id);
+    if(other) {
+      const button=viewButton("查看阻挡原单 #"+id,()=>jumpToOrder(other));
+      button.dataset.queueBarrier=id;
+      box.append(button);
+    }
+  }
+  return box.childElementCount?box:null;
+}
+function jobRequirements(item,hint){
+  const model=state.team?.command_center;
+  const reqs=model?.requests.filter(r=>r.active&&r.job===item.id&&r.group===item.group)||[];
+  const actions=hint?.resource_actions||[];
+  const links=queueLinks(hint,item);
+  if(!links&&!actions.length&&!hint?.blocker&&(!reqs.length||["approval","activate"].includes(hint?.kind)))return null;
+  const section=group("fragment stack",group("between",el("h3","当前办理项"),badge("工单 #"+item.id)));
+  section.id="jobRequirements";
+  const gateway=state.team.gateway.codex;
+  section.append(el("small","负责人　"+(hint?.owner||"主控")+" · 资源使用、通道和平台许可分别核对。"+
+    (gateway.groups?.includes(item.group)&&gateway.enabled?"已启用本组通道。":"原通道许可见指挥与审批。")));
+  if(links)section.append(links);
+  for(const a of actions)section.append(resourceAction(a,item));
+  for(const r of reqs.filter(r=>r.id!==hint?.request||!["approval","activate"].includes(hint?.kind))){
+    const btn=viewButton((r.approval==="activate"?"核对已批范围":"核对申请")+" #"+r.id,()=>focusApproval(r,r.approval==="activate"));
+    section.append(toolsRow(btn,el("span",r.title,"small")));
+  }
+  return section;
+}
 function focusApproval(request,activate=false) {
+  const current=exactRequest(request);
+  if(!current||activate&&!permitScope().ranges.some(range=>range.keys.includes(current.key))) {
+    result("申请 #"+(request?.id||"—")+" 或允许范围已变化，请重新核对原单。","warn");
+    return;
+  }
   const item=state.items.find(j=>j.id===request?.job);
   if(item) commandFor(item);
   else navigate("commandCenter");
@@ -1226,6 +1338,8 @@ function workSummary(model) {
     button("待验收",state.items.filter(j=>j.state==="acceptance"),jumpToOrder),
     button("待关目标",closed,g=>navigate("board",()=>$("plan-target-board-"+g.group)?.scrollIntoView({block:"center"}))));
   implementationSummary(box);
+  const gaps=model.resource_actions||[];
+  if(gaps.length) box.append(button("资源缺口",gaps,a=>jumpToOrder(state.items.find(i=>i.id===a.job))));
   const others=active.filter(r=>!["approval","activate"].includes(r.approval));
   if(others.length) box.append(button("其他申请",others,r=>focusApproval(r)));
 }
@@ -1245,11 +1359,11 @@ function renderQueue() {
   const query = $("workSearch").value.trim().toLowerCase(), number=ticketNumber(query);
   const accept = {all:()=>true,mine,live,done:finished}[filter];
   const rank = item => mine(item) ? 0 : finished(item) ? 3 : item.state === "queued" ? 2 : 1;
-  const rows = items.filter(item => accept(item) && (number!==null ? item.id===number : !query || statusOf(item)[0].includes(query) ||
+  const rows = items.filter(item => accept(item) && (number!==null || priorityFilter(item.id)) && (number!==null ? item.id===number : !query || statusOf(item)[0].includes(query) ||
     matches({...item,owner:workOwner(item)},query)));
   const planned = byPlan(j=>j.group);
   rows.sort((a,b) => rank(a)-rank(b) || (!finished(a) ? planned(a,b) : 0));
-  text("workMatches","显示 "+rows.length+" / "+items.length+" 项 · 待处理优先");
+  text("workMatches","显示 "+rows.length+" / "+items.length+" 项 · "+(number!==null&&$("rankFilter").value?"按原号定位，暂不应用优先级条件":"待处理优先"));
   const item = rows.find(row => row.id === selected) || (!query || rows.length===1 ? rows[0] : null);
   selected = item?.id;
   replaceList("work",rows.map(row => {
@@ -1872,7 +1986,7 @@ $("command").onsubmit = async event => {
     }
     $("modal").close();
     if (op === "new") {
-      $("workSearch").value = "";
+      $("workSearch").value = $("rankFilter").value = "";
       setFilter("all");
     }
     if (op === "stop" || op === "restart") {
@@ -1893,8 +2007,7 @@ $("command").onsubmit = async event => {
     clearTimeout(timeout);
     sending = false;
     text("confirm",operations[op][2]);
-    connection();
-    if (stopped || restarting || denied) schedule();
+    if (stopped || restarting || denied) { connection(); schedule(); }
     else {
       await readStatus();
       if (op === "new" && online) {
@@ -2162,8 +2275,9 @@ $("teamForm").onsubmit = async event => {
   } finally {
     clearTimeout(timeout);
     sending = false;
-    connection();
+    // Keep the old controls disabled until the post-command snapshot is read.
     await readStatus();
+    connection();
   }
 };
 
@@ -2415,6 +2529,12 @@ function ballotSummary(answers) {
 }
 function openBallot(requests,kinds,byKey,selectedId) {
   if (!online || sending || $("teamDialog").open || !state.team?.command_center) return;
+  if(selectedId!=null) {
+    const match=exactRequest(requests.find(r=>r.id===selectedId));
+    if(!match)return result("该申请已变化，请按原编号刷新。","warn");
+    requests=[match];
+  }
+  if(!requests.length)return;
   teamForm("command_center","逐题答复申请",
     "只提交已勾选的题目，未选项保持原状。补充说明不改变已有裁定。批准只记录次数与期限，不自动启用派发，也不能替代原平台授权。",
     {op:"ballot"},[],"提交已选答复");
@@ -2457,7 +2577,7 @@ function openBallot(requests,kinds,byKey,selectedId) {
     pick.onchange = choice.input.onchange = toggle;
     toggle();
   }
-  (questions.find(q => q.pick.checked) || questions[0]).pick.focus();
+  questions[0].pick.focus();
 }
 function collectBallot(questions) {
   const selected = questions.filter(question => question.pick.checked);
@@ -2467,7 +2587,7 @@ function collectBallot(questions) {
   return selected.map(({request,pick,choice,reason,limit,minutes}) => {
     const row = current.get(request.key);
     const prefix = "申请 #"+request.id+" ";
-    if (!row || row.id !== request.id || canApprove(row) !== canApprove(request)) {
+    if (!row || !exactRequest(request) || row.id !== request.id || canApprove(row) !== canApprove(request)) {
       edit.locked = true;
       throw Error(prefix+"或其复核前置已变化。请保留填写内容，关闭问卷后核对原件。");
     }
@@ -2507,7 +2627,7 @@ function permitScope() {
     const job = unfinished.get(group)?.[0];
     if (!job) break;
     if (!live) {
-      const request = model.requests.find(r => r.active && r.group === group && r.job === job.id);
+      const request = model.requests.find(r => r.active && r.kind === "dispatch" && r.group === group && r.job === job.id);
       if (!request || !canApprove(request)) break;
       const answer = model.answers.findLast(a => a.key === request.key && a.choice !== "explain");
       if (answer?.choice !== "approve" || !(answer.until > now) || !(answer.limit > 0) ||
@@ -2782,6 +2902,62 @@ function renderCommandExtras(model) {
   }
   center.append(history);
 }
+function noticeSummary(model,orders) {
+  const summary=model.notice_summary;
+  const panel=group("stack tight");
+  panel.id="noticeSummary";
+  if(!summary) return panel;
+  const counts=summary.counts;
+  panel.append(group("row",badge("待办 "+counts.todo,"info"),badge("阻塞 "+counts.blocked,"warn"),
+      badge("其中升级 "+counts.escalated,counts.escalated?"bad":""),
+      badge("知会 "+counts.info),badge("历史 "+counts.history)),
+    el("p","待办与阻塞按当前原单统计，标为已读不会消除事项。知会和历史按原通知统计。","small"));
+  for(const [lane,title] of [["todo","当前待办"],["blocked","阻塞与升级"]]) {
+    const items=summary.open.filter(r=>r.lane===lane);
+    if(!items.length) continue;
+    const detail=el("details",null,"revision");
+    detail.id="noticeCurrent-"+lane;
+    detail.open=$(detail.id)?.open ?? (lane==="blocked"&&counts.escalated>0);
+    detail.append(el("summary",title+" · "+items.length+" 项"));
+    for(const item of items) {
+      const refs=[],job=orders.get(item.job);
+      if(item.notice) refs.push("通知 #"+item.notice);
+      if(item.request) refs.push("申请 #"+item.request);
+      if(item.run) refs.push("操作 #"+item.run);
+      if(item.waiting?.length) refs.push("后续受阻工单 "+ids(item.waiting));
+      const row=record(group("row",el("strong",item.reason || "请核对原件"),
+        badge(item.level==="escalated"?"需人工核查":item.level==="watch"?"限时核对":title,
+          item.level==="escalated"?"bad":"info")),
+        el("p",[item.owner,item.action].filter(Boolean).join(" · ")));
+      row.dataset.noticeLane=lane;
+      if(refs.length) row.append(el("small",refs.join(" · ")));
+      const tools=toolsRow();
+      if(job) tools.append(viewButton("查看工单 #"+job.id,()=>jumpToOrder(job)));
+      const request=model.requests.find(r=>r.id===item.request&&r.active&&r.job===item.job);
+      if(request&&["approval","activate"].includes(request.approval))
+        tools.append(viewButton("核对申请 #"+request.id,()=>focusApproval(request,request.approval==="activate")));
+      if(tools.childElementCount) row.append(tools);
+      detail.append(row);
+    }
+    panel.append(detail);
+  }
+  if(summary.recoveries.length) {
+    const history=el("details",null,"revision");
+    history.id="noticeRecoveries";
+    history.open=!!$("noticeRecoveries")?.open;
+    history.append(el("summary","自动收回迟到回件 · "+summary.recoveries.length+" 次"));
+    for(const item of summary.recoveries.slice().reverse()) {
+      const row=record(el("p","工单 #"+item.job+" · 操作 #"+item.run+" · 收件记录 #"+item.operation));
+      const job=orders.get(item.job);
+      if(job) row.append(viewButton("查看工单 #"+job.id,()=>jumpToOrder(job)));
+      history.append(row);
+    }
+    panel.append(history);
+  }
+  const conflicts=model.notices.filter(n=>n.conflict);
+  if(conflicts.length) panel.append(el("p","有 "+conflicts.length+" 条通知编号异常，保留原件，暂停确认这些通知。","notice warn"));
+  return panel;
+}
 function renderNotices(model) {
   const panel = $("noticePanel");
   panel.hidden = !Array.isArray(model?.notices);
@@ -2792,7 +2968,8 @@ function renderNotices(model) {
   const version = state.team.version;
   const kinds = {request:"申请",answer:"答复",permit:"派发授权",progress:"工单进度"};
   const orders = new Map(state.items.map(order => [order.id,order]));
-  const unread = model.notices.filter(item => !item.read).reverse();
+  const summary = noticeSummary(model,orders);
+  const unread = model.notices.filter(item => !item.read && !item.conflict).reverse();
   const past = model.notices.filter(item => item.read).reverse();
   function confirmRead(numbers) {
     if (!numbers.length || state.team?.version !== version)
@@ -2807,6 +2984,7 @@ function renderNotices(model) {
       el("strong","通知 #"+item.id)),el("time",format(item.time))),el("p",item.text,"prose"));
     row.dataset.notice = item.id;
     row.dataset.read = String(item.read);
+    if(item.lane) row.append(badge(({todo:"待办",blocked:"阻塞",info:"知会",history:"历史"})[item.lane]||"待核对"));
     const refs = ["来源 "+item.source];
     if (item.group != null) refs.push("目标 #"+item.group);
     if (item.job != null) refs.push("工单 #"+item.job);
@@ -2880,6 +3058,7 @@ function renderNotices(model) {
   history.append(group("fragment",noticeList(past,"noticePast","已读")));
   panel.replaceChildren(
     group("row",el("h2","通知与补读"),el("span","未读"),count),
+    summary,
     el("p","按工单汇总，最新通知在前。重连后自动补读。查看不会标记已读，同一主体的已配对客户端共享已读状态。","small"),
     noticeList(unread,"noticeInbox","未读"),history);
 }
@@ -3165,6 +3344,7 @@ function cardCommand(card,op) {
 }
 function jumpToOrder(item) {
   navigate("work",()=>{
+  $("rankFilter").value="";
   $("workSearch").value = "#"+item.id;
   selected = item.id;
   setFilter("all");
@@ -4428,14 +4608,17 @@ function jobResourceActions(container,job) {
     };
   }
   function priority() {
-    if (!open("rank","优先级","调整本单排队顺序。P0 须逐单批准，所有等级仍须满足前置、资源和通道条件。",
+    if (!open("rank","优先级","计划建议 "+(row?.suggested||"未核实")+" · 当前基准 P"+(row?.base??2)+
+      "。标题不改变顺序。P0 须逐单批准，到期待重新核定。调级不改变前置、资源或通道许可。",
       [field("priority","基准优先级","number",{value:row?.base ?? 2,
         choices:[[0,"P0 紧急"],[1,"P1 高"],[2,"P2 常规"],[3,"P3 低"],[4,"P4 后台"]]}),
       field("urgent","本单紧急批准","boolean",{when:["priority","0"],
-        choices:[["false","尚未批准"],["true","已核实并批准本单 P0"]]}),reason()],"确认调整优先级")) return;
+        choices:[["false","尚未批准"],["true","已核实并批准本单 P0"]]}),
+      field("until","本单紧急批准截止时间","date",{when:["priority","0"]}),reason()],"确认调整优先级")) return;
     edit.resourceBody = raw => {
       if (raw.priority === 0 && !raw.urgent) throw Error("请明确批准本单紧急优先级。");
-      return {op:"rank",job:id,priority:raw.priority,urgent:raw.priority === 0,reason:raw.reason};
+      return {op:"rank",job:id,priority:raw.priority,urgent:raw.priority === 0,reason:raw.reason,
+        ...(raw.priority===0?{until:raw.until}:{})};
     };
   }
   function predecessors() {
@@ -4595,22 +4778,39 @@ function renderResources() {
   if (focus) $("resourcePools").querySelector('[aria-pressed="true"]')?.focus({preventScroll:true});
   resourcePoolPanel(model,active,orders);
   notice("resourceCycle",model.cycle.length ? "等待成环 · "+model.cycle.map(id=>"#"+id).join(" → ") : "");
+  const grade=p=>Number.isInteger(p)?"P"+p:"待核";
+  const rankChange=d=>[
+    grade(d.before)+" → "+grade(d.priority), d.actor===1?"主控逐单核定":"旧记录",
+    d.urgent && (d.until?"紧急批准至 "+format(d.until):"旧紧急批准缺少期限"),d.reason
+  ].filter(Boolean).join(" · ");
   entries("resourceQueue",queue.map(row=>{
     const job = orders.get(row.job);
     const head = group("row",el("strong","#"+row.job+" · "+job.title),badge(resourcePhase(row.phase)),badge(row.reason,"info"));
-    return record(group("between",head,toolsRow(resourceJobLink(job,false),resourceOrder(job))),
+    const card=record(group("between",head,toolsRow(resourceJobLink(job,false),resourceOrder(job))),
       el("p","责任方 · "+row.owner+"　下一步 · "+row.next),
-      el("small","基准 P"+row.base+" → 有效 P"+row.effective+" · 就绪 "+row.ready_seconds+" 秒 · 被越过 "+row.passed+" 次 · 前置 "+ids(row.after)));
+      el("strong","计划建议 "+(row.suggested||"未核实")+" · 基准 "+grade(row.base)+" → 有效 "+grade(row.effective)),
+      el("small",row.rank_reason+" · 就绪 "+row.ready_seconds+" 秒 · 序号 "+(row.order??"尚未入队")+
+        " · 被越过 "+row.passed+" 次 · 前置 "+ids(row.after)));
+    const links=queueLinks(row,job);
+    if(links)card.append(links);
+    if(row.selected)head.append(badge("当前核对项","info"));
+    if(row.approval) card.append(el("small","核定事件 "+row.approval.id+" · "+format(row.approval.time)+" · "+rankChange(row.approval.detail)));
+    if(row.priority_blocked) card.append(el("small","新领取暂停，须重新核定本单。在途操作保留原票。","warn"));
+    card.dataset.rankJob=row.job;
+    return card;
   }),"没有匹配的在办工单");
   entries("resourceProposals",model.proposals.map(p=>record(group("row",el("strong","发现 "+p.id+" · "+p.name),
     badge(({adopted:"已登记",pending:"待核",conflict:"冲突",superseded:"已替代"})[p.state] || p.state)),
     el("small",p.capacity+" "+p.unit+" · "+p.source+" v"+p.revision+" · "+p.evidence))),"暂无发现记录");
   const operations = {discover:"发现",adopt:"采用",grant:"资源许可",revoke:"撤销资源许可",require:"阶段需求",register:"登记",
-    status:"状态",fault:"记录故障",repair:"修复",verify_repair:"复验",rank:"调整优先级",depend:"前置变更",
+    status:"状态",fault:"记录故障",repair:"修复",verify_repair:"复验",rank:"调整优先级",ranked_claim:"实际领取",depend:"前置变更",
     reserve:"预留",release:"归还",renew:"续期",resume_at:"预约恢复",resumed:"已恢复",superseded:"已替代"};
   entries("resourceEvents",model.events.slice().reverse().map(({id,time,op,detail:d})=>
     el("small",["事件 "+id,format(time),operations[op] || op,["grant","revoke"].includes(op)&&d.id&&"#"+d.id,d.pool || d.name,d.job && "#"+d.job,
       op==="revoke"&&(d.reason||"理由待核"),
+      op==="rank" && rankChange(d),
+      op==="ranked_claim" && ["基准 "+grade(d.base),"有效 "+grade(d.effective),
+        d.approval_event?"核定事件 "+d.approval_event:"原基准",d.rank_reason,"就绪序号 "+(d.order??"无")].join(" · "),
       d.phase && resourcePhase(d.phase),d.run && "操作 "+d.run].filter(Boolean).join(" · "))),"暂无资源事件");
 }
 $("resourceQuery").oninput = renderResources;
@@ -4684,12 +4884,17 @@ function renderGateway({epoch,codex,surfaces,routes,antigravity}) {
   const {active,approve,activate}=actionCounts(center);
   const front=state.items.find(j=>j.id===state.scheduler?.item) || unfinishedGroups().values().next().value?.[0];
   const hint=center?.next?.[front?.id];
-  const r=active.find(r=>r.job===front?.id) || activate[0] || approve[0] || active[0];
+  const r=active.find(r=>r.job===front?.id&&r.group===front?.group&&r.id===hint?.request);
   const enable=r?.approval==="activate";
   text("dispatchReason",hint?.text || "Codex 派发受限。"+(codex.reason || "请核对本机通道。"));
   const target=$("dispatchNext");
   target.textContent=hint?.kind==="resource"?"核对阶段需求":r ? (enable?"核对待启用范围":"核对当前申请 #"+r.id) : "核对通道";
-  target.onclick=()=>hint?.kind==="resource"?resourceJobLink(front).click():r?focusApproval(r,enable):navigate("gateway");
+  target.onclick=()=>hint?.kind==="resource"?
+    (hint.resource_actions?.length?jumpToOrder(front):resourceJobLink(front).click()):r?focusApproval(r,enable):navigate("gateway");
+  if(front&&!r&&hint?.kind!=="resource"&&(hint?.queue_barrier||hint?.scope_conflict||hint?.after?.length||hint?.kind==="waiting"||front.state==="acceptance")){
+    target.textContent="核对原单 #"+front.id;
+    target.onclick=()=>jumpToOrder(front);
+  }
   const note = $("codexPending");
   note.replaceChildren();
   show("codexPending",pendingRun != null);

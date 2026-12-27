@@ -299,6 +299,40 @@ pub(super) fn decisions(tx: &dyn Tx) -> Result<Value, Error> {
     Ok(Team::load(tx)?.decisions.view(1, now()))
 }
 
+// Join only authenticated registration metadata. Titles and tags grant no rank.
+// This projection includes completed tickets but never invents a last effective rank.
+fn attach_advice(v: &mut Value) -> Result<(), Error> {
+    let mut hints = serde_json::Map::new();
+    for plan in v["portfolio"]["rows"]
+        .as_array()
+        .ok_or(Error::InvalidData)?
+    {
+        let Some(items) = plan["registration"]["items"].as_array() else {
+            continue;
+        };
+        for item in items {
+            if !matches!(item["status"].as_str(), Some("linked" | "ready"))
+                || item["turn"].as_u64().is_none()
+            {
+                continue;
+            }
+            let job = item["id"].as_u64().ok_or(Error::InvalidData)?.to_string();
+            if hints.insert(job, item["suggested"].clone()).is_some() {
+                return Err(Error::InvalidData);
+            }
+        }
+    }
+    for row in v["resource_center"]["queue"]
+        .as_array_mut()
+        .ok_or(Error::InvalidData)?
+    {
+        let id = row["job"].as_u64().ok_or(Error::InvalidData)?.to_string();
+        row["suggested"] = hints.get(&id).cloned().unwrap_or(Value::Null);
+    }
+    v["resource_center"]["suggestions"] = Value::Object(hints);
+    Ok(())
+}
+
 pub(super) fn view(db: &SqliteLedger, s: &Office, epoch: &str, cfg: &Config) -> R<Value> {
     db.transact(|tx| {
         let team=Team::load(tx)?;
@@ -309,8 +343,10 @@ pub(super) fn view(db: &SqliteLedger, s: &Office, epoch: &str, cfg: &Config) -> 
         v["board"]=project(tx,s,&v["design"])?;
         v["portfolio"]=portfolio::view(tx,s,&v["board"],&v["design"],&cfg.mode)?;
         v["resource_center"]=resource_center::view(tx,s,epoch)?;
+        attach_advice(&mut v)?;
         v["command_center"]=command_center::project(tx,s,epoch,&v["resource_center"], &v["board"])?;
-        let head=resource_center::select(tx,s,epoch)?.map(|i|s.items[i].group);
+        let head=v["resource_center"]["queue"].as_array().into_iter().flatten()
+            .find(|row|row["selected"]==true).and_then(|row|row["group"].as_u64());
         v["gateway"]=json!({"epoch":epoch,"codex":s.native.view(epoch,s.paused,head),
             "routes":team.routes.view_at(now(),epoch,s.paused),
             "surfaces":[

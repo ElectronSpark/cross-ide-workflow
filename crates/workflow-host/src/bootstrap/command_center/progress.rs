@@ -58,7 +58,27 @@ pub(super) fn project(
             .flatten()
             .find(|r| r["job"] == j.id)
             .unwrap_or(&Value::Null);
-        next[j.id.to_string()] = hint((s, board), j, request, row, &gate, at, audit_ok);
+        let mut advice = hint((s, board), j, request, row, &gate, at, audit_ok);
+        for field in [
+            "selected",
+            "eligible",
+            "queue_barrier",
+            "barrier_state",
+            "after",
+            "scope_conflict",
+        ] {
+            advice[field] = row[field].clone();
+        }
+        advice["resource_actions"] = Value::Array(
+            resources["actions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|action| action["job"] == j.id)
+                .cloned()
+                .collect(),
+        );
+        next[j.id.to_string()] = advice;
     }
     next
 }
@@ -203,6 +223,43 @@ fn hint(
             "核对故障，冷却结束后再查原单",
         );
     }
+    // Answering a channel question cannot settle a dependency or grant pool usage.
+    let reason = row["reason"].as_str().unwrap_or("条件待核");
+    if row["scope_conflict"].is_object() || row["queue_barrier"].is_u64() {
+        return show(
+            "waiting",
+            reason,
+            row["owner"].as_str().unwrap_or("指挥者"),
+            row["next"].as_str().unwrap_or("核对原单与核准范围"),
+        );
+    }
+    if reason == "前置未签收"
+        && let Some(first) = row["after"][0].as_u64()
+    {
+        return show(
+            "waiting",
+            &format!("前置工单 #{first} 未签收"),
+            "前置工单负责人",
+            "先核对该单并签收",
+        );
+    }
+    if matches!(
+        reason,
+        "缺使用许可"
+            | "待登记"
+            | "资源离线"
+            | "容量不足"
+            | "需求冲突"
+            | "等待成环"
+            | "优先级待核定"
+    ) {
+        return show(
+            "resource",
+            reason,
+            row["owner"].as_str().unwrap_or("指挥者"),
+            row["next"].as_str().unwrap_or("核对阶段需求"),
+        );
+    }
     if let Some(kind) = r["approval"].as_str() {
         let (reason, action) = match kind {
             "activate"
@@ -225,7 +282,6 @@ fn hint(
             &format!("{action}（申请 {}）", r["id"]),
         );
     }
-    let reason = row["reason"].as_str().unwrap_or("条件待核");
     let kind = match reason {
         "已具备条件" | "执行席占用中" | "通道待核准" => "queued",
         "前置未签收" | "前序目标待处理" => "waiting",
