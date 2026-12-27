@@ -39,13 +39,136 @@ fn find_job(s: &Office, id: u64) -> Option<&Job> {
         .map(|i| &s.items[i])
 }
 
+#[derive(Serialize)]
+pub(super) struct ScopeConflict<'a> {
+    pub(super) path: Vec<u64>,
+    pub(super) barrier: u64,
+    groups: &'a BTreeSet<u64>,
+}
+
+impl ScopeConflict<'_> {
+    pub(super) fn explanation(&self) -> String {
+        let path = self
+            .path
+            .iter()
+            .map(|id| format!("#{id}"))
+            .collect::<Vec<_>>()
+            .join(" → ");
+        let groups = self
+            .groups
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join("、");
+        format!(
+            "工单 #{} 等 #{}，目标 {} 未批。前置路径 {path}，通道核准范围为目标 {groups}。请核对原前置或另行核准所需范围。",
+            self.path[0],
+            self.path[self.path.len() - 1],
+            self.barrier
+        )
+    }
+}
+
+pub(in crate::bootstrap) fn check_scope(
+    tx: &dyn Tx,
+    s: &Office,
+    proposed: &gateway::Budget,
+) -> R<()> {
+    let center = Center::load(tx).map_err(err)?;
+    if let Some(conflict) = center.scope_conflict(s, proposed, None) {
+        return Err(conflict.explanation());
+    }
+    Ok(())
+}
+
 impl Center {
+    // Follow explicit and group dependencies only. A temporary pool holder is
+    // not a prerequisite for sign-off. Restored cycles must terminate as well.
+    fn path_to(
+        &self,
+        s: &Office,
+        starts: impl IntoIterator<Item = u64>,
+        target: impl Fn(u64) -> bool,
+    ) -> Option<Vec<u64>> {
+        let mut parent = BTreeMap::new();
+        for start in starts {
+            let mut stack = vec![(start, None)];
+            while let Some((id, from)) = stack.pop() {
+                let std::collections::btree_map::Entry::Vacant(entry) = parent.entry(id) else {
+                    continue;
+                };
+                entry.insert(from);
+                if target(id) {
+                    let mut path = vec![id];
+                    let mut cursor = id;
+                    while let Some(prev) = parent[&cursor] {
+                        path.push(prev);
+                        cursor = prev;
+                    }
+                    path.reverse();
+                    return Some(path);
+                }
+                stack.extend(
+                    self.predecessors(s, id)
+                        .into_iter()
+                        .rev()
+                        .map(|p| (p, Some(id))),
+                );
+            }
+        }
+        None
+    }
+
+    pub(super) fn scope_conflict<'a>(
+        &self,
+        s: &Office,
+        budget: &'a gateway::Budget,
+        edit: Option<(u64, &[u64])>,
+    ) -> Option<ScopeConflict<'a>> {
+        let groups = budget.recorded_scope()?;
+        let gap = s
+            .items
+            .iter()
+            .position(|j| j.state != "done" && !groups.contains(&j.group))?;
+        // Waiting for an unapproved prerequisite is normal. The contradiction
+        // is an approved prerequisite stranded *behind* the unapproved group.
+        let prefix = s.items[..gap]
+            .iter()
+            .filter(|j| j.state != "done")
+            .map(|j| j.id);
+        let beyond = |id| {
+            id > s.items[gap].id
+                && find_job(s, id).is_some_and(|j| {
+                    !matches!(j.state.as_str(), "done" | "acceptance") && groups.contains(&j.group)
+                })
+        };
+        let path = if let Some((job, prior)) = edit {
+            // Only a path through an added edge can be new. A legacy conflict
+            // must not prevent removing a link or repairing it in stages.
+            let added = self
+                .predecessors(s, job)
+                .into_iter()
+                .filter(|p| prior.binary_search(p).is_err());
+            let mut path = self.path_to(s, prefix, |id| id == job)?;
+            path.extend(self.path_to(s, added, beyond)?);
+            path
+        } else {
+            self.path_to(s, prefix, beyond)?
+        };
+        Some(ScopeConflict {
+            path,
+            barrier: s.items[gap].group,
+            groups,
+        })
+    }
+
     pub(super) fn depend(
         &mut self,
         s: &Office,
         job: u64,
         mut after: Vec<u64>,
         reason: String,
+        epoch: &str,
     ) -> R<Value> {
         let reason = evidence(&reason)?;
         let j = find_job(s, job).ok_or("找不到原工单")?;
@@ -67,20 +190,33 @@ impl Center {
         if self.links.get(&job).map(Vec::as_slice).unwrap_or_default() == after.as_slice() {
             return Err("前置关系未变化".into());
         }
+        let prior = self.predecessors(s, job);
         let old = self.links.insert(job, after.clone());
         let cycle = self.cycle(s);
-        if !cycle.is_empty() {
-            if let Some(prior) = old {
-                self.links.insert(job, prior);
-            } else {
-                self.links.remove(&job);
-            }
+        let error = if !cycle.is_empty() {
             let path = cycle
                 .iter()
                 .map(u64::to_string)
                 .collect::<Vec<_>>()
                 .join(" → ");
-            return Err(format!("等待关系成环 {path}"));
+            Some(format!("等待关系成环 {path}"))
+        } else if let Some(head) = s.items.iter().find(|j| j.state != "done")
+            && s.native
+                .grant_reason(epoch, now(), Some(head.group))
+                .is_empty()
+        {
+            self.scope_conflict(s, &s.native, Some((job, &prior)))
+                .map(|c| c.explanation())
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            if let Some(prior) = old {
+                self.links.insert(job, prior);
+            } else {
+                self.links.remove(&job);
+            }
+            return Err(error);
         }
         if after.is_empty() {
             self.links.remove(&job);
@@ -193,33 +329,115 @@ mod tests {
     fn explicit_edges_cannot_replace_the_group_chain_or_close_a_cycle() {
         let mut s = office();
         let mut c = Center::default();
-        c.depend(&s, 3, vec![2], "upstream".into()).unwrap();
-        c.depend(&s, 1, vec![4], "earlier".into()).unwrap();
+        c.depend(&s, 3, vec![2], "upstream".into(), "e").unwrap();
+        c.depend(&s, 1, vec![4], "earlier".into(), "e").unwrap();
         let before = c.links.clone();
-        let error = c.depend(&s, 1, vec![3], "cycle".into()).unwrap_err();
+        let error = c.depend(&s, 1, vec![3], "cycle".into(), "e").unwrap_err();
         assert!(error.contains("1 → 3 → 2 → 1"));
         for targets in [vec![1], vec![0], vec![8], vec![4, 4]] {
-            assert!(c.depend(&s, 1, targets, "invalid".into()).is_err());
+            assert!(c.depend(&s, 1, targets, "invalid".into(), "e").is_err());
         }
         assert_eq!(c.links, before);
         assert!(c.cycle(&s).is_empty());
-        c.depend(&s, 2, vec![4], "extra".into()).unwrap();
+        c.depend(&s, 2, vec![4], "extra".into(), "e").unwrap();
         assert_eq!(c.predecessors(&s, 2), [1, 4]);
-        c.depend(&s, 2, vec![], "remove".into()).unwrap();
+        c.depend(&s, 2, vec![], "remove".into(), "e").unwrap();
         assert_eq!(c.predecessors(&s, 2), [1]);
         s.items[0].state = "acceptance".into();
         assert_eq!(c.predecessors(&s, 2), [1]);
         s.items[0].state = "done".into();
         assert!(c.predecessors(&s, 2).is_empty());
         s.items[2].run = 42;
-        assert!(c.depend(&s, 3, vec![], "started".into()).is_err());
+        assert!(c.depend(&s, 3, vec![], "started".into(), "e").is_err());
+    }
+
+    #[test]
+    fn cold_open_explains_legacy_scope_without_reviving_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("queue");
+        let db = SqliteLedger::init(&path, PROJECT).unwrap();
+        let mut s = office();
+        let mut c = Center::default();
+        // Two jobs in target 1, then targets 3 and 4. The first outstanding
+        // child is #2. Simulate a record persisted before scope validation.
+        s.items[0].state = "done".into();
+        c.links.insert(2, vec![4]);
+        let grant = json!({"op":"codex_budget","version":0,"groups":[1,4],
+            "limit":9,"until":now()+300,"evidence":"isolated"});
+        s.native.apply(&grant, "old", now(), &[1, 3, 4]).unwrap();
+        db.transact(|tx| {
+            c.save(tx)?;
+            s.put(tx)
+        })
+        .unwrap();
+        drop(db);
+        let db = SqliteLedger::open(&path, PROJECT).unwrap();
+        preflight(&db).unwrap();
+        db.transact(|tx| {
+            let mut restored = Office::get(tx)?;
+            let mut center = Center::load(tx)?;
+            assert_eq!(restored, s);
+            assert!(center.cycle(&restored).is_empty());
+            for epoch in ["old", "new"] {
+                let (rows, _) = center.panel(&restored, epoch, now());
+                assert_eq!(rows[0]["scope_conflict"], json!({"path":[2,4],"barrier":3,"groups":[1,4]}));
+                assert!(rows[0]["next"].as_str().unwrap().contains("#2 等 #4，目标 3 未批"));
+                assert_ne!(rows[2]["reason"], "已具备条件");
+                assert_eq!(center.choose(&restored, epoch), Some(1));
+                assert!(!center.eligible(&restored, &restored.items[1], epoch, now()));
+            }
+            let mut cmd = grant.clone();
+            cmd["version"] = json!(1);
+            let denied = command_center::apply(tx, &mut restored, &cmd, "new")?.unwrap_err();
+            assert!(denied.contains("目标 3 未批"));
+            assert_eq!(restored, s);
+            assert_eq!(Office::get(tx)?, s);
+            assert!(tx.get("office", "command_center")?.is_none());
+            restored.paused = true;
+            let narrow = json!({"op":"narrow","groups":[1,4],"limit":1,"until":now()+60,"evidence":"reduce"});
+            command_center::apply(tx, &mut restored, &narrow, "old")?.unwrap();
+            assert_eq!(restored.native.view("old", true, Some(1))["remaining"], 1);
+            let revoke = json!({"op":"withdraw","evidence":"stop"});
+            command_center::apply(tx, &mut restored, &revoke, "old")?.unwrap();
+            assert!(restored.native.recorded_scope().is_none());
+            assert_eq!(restored.native.view("old", true, Some(1))["used"], 0);
+            assert_eq!(center.links, c.links);
+            center.depend(&restored, 2, vec![], "repair".into(), "new").unwrap();
+            assert!(center.links.is_empty());
+            Ok(())
+        }).unwrap();
+    }
+
+    #[test]
+    fn inherited_group_dependencies_and_indirect_edits_respect_the_prefix() {
+        let mut s = office();
+        let mut c = Center::default();
+        let grant = json!({"op":"codex_budget","version":0,"groups":[1,4],
+            "limit":9,"until":now()+300,"evidence":"isolated"});
+        s.native.apply(&grant, "e", now(), &[1, 3, 4]).unwrap();
+        c.depend(&s, 1, vec![3], "unapproved".into(), "e").unwrap();
+        let before = c.links.clone();
+        let denied = c
+            .depend(&s, 3, vec![4], "indirect".into(), "e")
+            .unwrap_err();
+        assert!(denied.contains("#1 → #3 → #4"));
+        assert_eq!(c.links, before);
+        let denied = c
+            .depend(&s, 2, vec![4], "second child".into(), "e")
+            .unwrap_err();
+        assert!(denied.contains("#2 等 #4"));
+        assert_eq!(c.links, before);
+        // A signed-off prerequisite no longer depends on dispatch past the gap.
+        s.items[3].state = "done".into();
+        c.depend(&s, 2, vec![4], "signed".into(), "e").unwrap();
+        assert_eq!(c.predecessors(&s, 2), [1]);
     }
 
     #[test]
     fn inheritance_reaches_the_holder_and_stops_at_release() {
         let mut s = office();
         let mut c = Center::default();
-        c.depend(&s, 3, vec![2], "upstream".into()).unwrap();
+        c.depend(&s, 3, vec![2], "upstream".into(), "e").unwrap();
         c.register(
             Pool {
                 name: "device".into(),

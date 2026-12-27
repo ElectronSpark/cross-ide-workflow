@@ -33,6 +33,35 @@ impl Center {
     fn active(&self) -> impl Iterator<Item = &Lease> {
         self.leases.iter().filter(|l| l.state == "held")
     }
+    // A later revocation or expiry stops new reservations, but never erases
+    // the grant that backed this operation. Check its original scope.
+    pub(super) fn original_leases(&self, j: &Job) -> Result<BTreeMap<&str, &Lease>, Error> {
+        let mut rows = BTreeMap::new();
+        for (idx, l) in self
+            .leases
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.run == j.run || (l.job == j.id && l.state == "held"))
+        {
+            if l.state != "held"
+                || l.run != j.run
+                || l.job != j.id
+                || l.group != j.group
+                || l.phase != j.phase
+                || l.attempt != j.attempt
+                || l.fence != idx as u64 + 1
+                || !self.original_grant(l)
+                || self
+                    .pools
+                    .get(&l.pool)
+                    .is_none_or(|p| p.generation != l.generation || p.capacity < self.held(&l.pool))
+                || rows.insert(l.pool.as_str(), l).is_some()
+            {
+                return Err(Error::InvalidData);
+            }
+        }
+        Ok(rows)
+    }
     pub(super) fn held(&self, name: &str) -> u64 {
         self.active()
             .filter(|l| l.pool == name)
@@ -56,7 +85,16 @@ pub(in crate::bootstrap) fn reserve(
     let mut c = Center::load(tx)?;
     let at = now();
     let a = c.assess(original, &j.phase, epoch, at);
-    if a["ready"] != true || c.leases.iter().any(|l| l.run == j.run) {
+    if original.state != "queued"
+        || original.id != j.id
+        || original.group != j.group
+        || original.phase != j.phase
+        || a["attempt"] != j.attempt
+        || a["ready"] != true
+        // choose() also returns the queue head for guidance when nobody can run.
+        || !c.eligible(&Office::get(tx)?, original, epoch, at)
+        || c.leases.iter().any(|l| l.run == j.run || l.state == "held")
+    {
         return Err(Error::Pending);
     }
     let mut rows = a["selected"].as_array().ok_or(Error::InvalidData)?.clone();
@@ -105,22 +143,12 @@ pub(in crate::bootstrap) fn reserve(
 }
 pub(in crate::bootstrap) fn release(tx: &mut dyn Tx, j: &Job, source: &str) -> Result<(), Error> {
     let mut c = Center::load(tx)?;
-    let mut changed = false;
+    if !c.match_leases(j)? {
+        return Ok(());
+    }
     for l in c.leases.iter_mut().filter(|l| l.run == j.run) {
-        if l.job != j.id
-            || l.group != j.group
-            || l.phase != j.phase
-            || l.attempt != j.attempt
-            || l.state != "held"
-        {
-            return Err(Error::StaleVersion);
-        }
         l.end = source.into();
         l.state = "released".into();
-        changed = true;
-    }
-    if !changed {
-        return Ok(());
     }
     c.event(
         "release",
@@ -143,5 +171,83 @@ mod tests {
         assert!(!fits(8, 1, 1, true));
         assert!(!fits(u64::MAX, u64::MAX, 1, false));
         assert!(!fits(1, 0, 0, false));
+    }
+
+    #[test]
+    fn only_the_bound_ticket_can_satisfy_a_live_contract() {
+        let mut s = Office {
+            serial: 7,
+            items: vec![Job {
+                id: 1,
+                group: 1,
+                state: "reviewing".into(),
+                phase: "check".into(),
+                run: 7,
+                attempt: 1,
+                ..Job::default()
+            }],
+            ..Office::default()
+        };
+        let at = now();
+        s.native
+            .apply(
+                &json!({"op":"codex_budget","version":0,"limit":1,
+            "until":at+300,"evidence":"test"}),
+                "test",
+                at,
+                &[1],
+            )
+            .unwrap();
+        s.native.reserve_for(7, "test", 1).unwrap();
+        let mut c: Center = serde_json::from_value(json!({
+            "pools":{"a":{"name":"a","aliases":["alias"],"mode":"logical","capacity":1,
+                "unit":"slot","online":true,"generation":1,"until":0,"evidence":"test"}},
+            "contracts":[{"job":1,"phase":"check","version":2,"time":at,"needs":[
+                {"kind":"any","pools":["b","alias"],"unit":"slot","units":1,
+                 "action":"use","exclusive":false,"when":"first"},
+                {"kind":"optional","pools":["c"],"unit":"slot","units":1,
+                 "action":"use","exclusive":false}]}],
+            "grants":[{"id":1,"epoch":"test","revoked":true,"issued":at,"scope":{
+                "pool":"a","generation":1,"jobs":[1],"phases":["check"],"actions":["use"],
+                "units":1,"until":at+300,"delegate":false,"evidence":"test"}}],
+            "leases":[{"run":7,"job":1,"group":1,"phase":"check","attempt":1,"version":2,
+                "pool":"a","generation":1,"grant":1,"units":1,"exclusive":false,
+                "fence":1,"epoch":"test","until":at+120,"state":"held"}]
+        }))
+        .unwrap();
+        let deps = c.dependencies(&s, "new-epoch", at + 600);
+        let row = &deps["current"][0];
+        assert_eq!(row["mode"], "held");
+        assert_eq!(row["selected"][0]["fence"], 1);
+        assert_eq!(row["parts"][0]["candidates"][0]["status"], "skipped");
+        assert_eq!(row["parts"][1]["candidates"][0]["status"], "skipped");
+        assert_eq!(deps["reverse"].as_object().unwrap().len(), 1);
+        let original = c.leases[0].clone();
+        for (field, value) in [
+            ("attempt", json!(2)),
+            ("phase", json!("review")),
+            ("version", json!(1)),
+            ("run", json!(6)),
+            ("group", json!(2)),
+            ("fence", json!(9)),
+            ("grant", json!(2)),
+        ] {
+            let mut changed = json!(original);
+            changed[field] = value;
+            c.leases[0] = serde_json::from_value(changed).unwrap();
+            assert!(c.match_leases(&s.items[0]).is_err());
+            let row = &c.dependencies(&s, "test", at)["current"][0];
+            assert_eq!(row["mode"], "conflict", "{field}");
+            assert_eq!(row["ready"], false);
+            assert_eq!(row["selected"], json!([]));
+            assert_eq!(c.held("a"), 1);
+        }
+        c.leases[0] = original;
+        s.native = gateway::Budget::default();
+        assert_eq!(
+            c.dependencies(&s, "test", at)["current"][0]["mode"],
+            "conflict"
+        );
+        assert_eq!(c.held("a"), 1);
     }
 }

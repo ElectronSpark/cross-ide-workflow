@@ -448,7 +448,7 @@ body:has(dialog[open]){overflow:hidden}
         <p>从工单查执行历史，或按操作号反查授权。点结果中的编号可继续追溯。查询仅在本页进行。</p>
         <div class="audit-query">
           <div class="field"><label for="auditType">按什么查</label><select id="auditType">
-            <option value="job">工单号</option><option value="run">操作号</option><option value="permit">授权号</option>
+            <option value="job">工单号</option><option value="run">操作号</option><option value="permit">通道授权号</option><option value="resource">资源许可号</option>
           </select></div>
           <div class="field"><label for="auditQuery">编号</label>
             <input id="auditQuery" type="search" inputmode="numeric" placeholder="如 23 或 #23">
@@ -825,9 +825,9 @@ let viewSeq=0;
 const views=new Map();
 function viewState() {
   return {name:document.querySelector("[data-page][aria-current=page]")?.dataset.page || "work",
-    filter,selected,chosen,commandJob,designId,designRevision,selectedResource,y:scrollY,
+    filter,selected,chosen,commandJob,designId,designRevision,selectedResource,auditFilter,y:scrollY,
     fields:Object.fromEntries(["workSearch","planSearch","phase","commandQuery","designQuery",
-      "boardQuery","iteration","resourceQuery"].map(id=>[id,$(id).value]))};
+      "boardQuery","iteration","resourceQuery","auditType","auditQuery"].map(id=>[id,$(id).value]))};
 }
 function navigate(name,prepare) {
   if (!state) return page(name);
@@ -848,7 +848,7 @@ window.addEventListener("popstate",event=>{
   const v=views.get(event.state?.view);
   if(!state||!v||document.querySelector('[data-page="'+v.name+'"]')?.hidden) return;
   for(const [id,value] of Object.entries(v.fields)) $(id).value=value;
-  ({selected,chosen,commandJob,designId,designRevision,selectedResource}=v);
+  ({selected,chosen,commandJob,designId,designRevision,selectedResource,auditFilter}=v);
   page(v.name);
   if(v.name==="work") setFilter(v.filter);
   if(v.name==="plan") renderPlan();
@@ -2334,7 +2334,7 @@ function renderNotices(model) {
 }
 // Follow explicit IDs only. Legacy snapshots cannot supply missing dispatch events.
 let auditFilter = null;
-const auditTypes = {job:"工单",run:"操作",permit:"授权"};
+const auditTypes = {job:"工单",run:"操作",permit:"通道授权",resource:"资源许可"};
 function auditSelect(type,id) {
   const model = state?.team?.command_center;
   if (!model?.audit) return;
@@ -2349,7 +2349,7 @@ function auditLink(type,id,label=auditTypes[type]) {
   if (!Number.isSafeInteger(id) || id < 1) return el("small","未记录"+label+"号");
   const link = el("button",label+" #"+id);
   link.dataset.auditTarget = type+"-"+id;
-  link.onclick = () => auditSelect(type,id);
+  link.onclick = () => navigate("commandCenter",()=>auditSelect(type,id));
   return link;
 }
 function auditTrace(model,type,id) {
@@ -2360,8 +2360,18 @@ function auditTrace(model,type,id) {
   const grants = {...permitActions,codex_budget:"通道独立新批",codex_stop:"通道撤销",invalidate:"授权失效"};
   const kinds = {dispatch:"派发核准",external:"原平台确认",reconcile:"原操作待核",revise:"修订与补证"};
   const name = (map,key) => Object.hasOwn(map,key) ? map[key] : "待核";
+  const center = state.team?.resource_center;
+  const reservations = audit.operations.filter(op => op.event === "reserved");
+  const linkedLease = (op,l) => op.run === l.run && op.job === l.job && op.group === l.group &&
+    op.phase === l.phase && op.attempt === l.attempt;
+  const leases = (center?.leases || []).filter(l => type === "resource" ? l.grant === id :
+    type === "job" ? l.job === id : type === "run" ? l.run === id :
+    reservations.some(op => op.permit === id && linkedLease(op,l)));
   const ops = audit.operations.filter(op => type === "job" ? op.job === id :
-    type === "run" ? op.run === id || op.facts?.replacement === id : op.permit === id);
+    type === "run" ? op.run === id || op.facts?.replacement === id :
+    type === "resource" ? leases.some(l => linkedLease(op,l)) : op.permit === id);
+  const resourceIds = new Set(leases.map(l=>l.grant));
+  if (type === "resource") resourceIds.add(id);
   const legacy = audit.legacy.filter(row => type === "job" ? row.job === id : type === "run" && row.run === id);
   const jobs = new Set([...ops,...legacy].map(row => row.job));
   if (type === "job") jobs.add(id);
@@ -2392,6 +2402,28 @@ function auditTrace(model,type,id) {
       el("p","目标 #"+old.group+" · "+statusOf(old)[0]+" · "+name(stages,old.phase)+" · 第 "+old.attempt+" 次 · 历史退回 "+old.prior+" 次"),
       el("small","旧库缺少的操作、授权或启动证据不作推断。"));
     row.dataset.auditLegacy = old.job;
+    return row;
+  }));
+  add("资源许可与撤销",(center?.grants || []).filter(g=>resourceIds.has(g.id)).map(g=>{
+    const s=g.scope;
+    const row=record(toolsRow(auditLink("resource",g.id),badge(g.revoked?"已撤销":g.valid?"有效":"失效")),
+      fieldList(["池与代次",s.pool+" · "+s.generation],["工单范围",ids(s.jobs)],
+        ["阶段与动作",s.phases.map(resourcePhase).join("、")+" · "+s.actions.join("、")],
+        ["许可数量",String(s.units)],["截止",format(s.until)],["原依据",s.evidence || "待核"]));
+    row.dataset.auditResource=g.id;
+    if (s.parent) row.append(auditLink("resource",s.parent,"上级资源许可"));
+    const changes=center.events.filter(e=>e.op==="revoke"&&e.detail.id===g.id&&e.detail.pool===s.pool);
+    for (const e of changes) row.append(el("p","撤销事件 #"+e.id+" · "+format(e.time)+" · "+(e.detail.reason||"理由待核")));
+    if (g.revoked&&!changes.length) row.append(el("small","原撤销依据待核。"));
+    return row;
+  }));
+  add("租约与领取依据",leases.map(l=>{
+    const reservation=reservations.find(op=>linkedLease(op,l));
+    const row=record(toolsRow(auditLink("job",l.job),auditLink("run",l.run),auditLink("resource",l.grant)),
+      el("p",resourcePhase(l.phase)+" · 尝试 "+l.attempt+" · 需求 v"+l.version+" · "+l.pool+" × "+l.units+
+        " · 代次 "+l.generation+" · 栅栏 "+l.fence+" · "+(l.state==="held"?"持有中":"已释放")));
+    row.dataset.auditLease=l.fence;
+    row.append(reservation?.permit ? auditLink("permit",reservation.permit) : el("small","缺少对应的原始预扣记录，通道授权待核。"));
     return row;
   }));
   add("操作记录",ops.map(op => {
@@ -2438,12 +2470,12 @@ function auditTrace(model,type,id) {
     }
     return row;
   }));
-  add("授权与撤销",changes.map(p => {
+  add("通道授权与撤销",changes.map(p => {
     const relation = grantIds.has(p.id) ? "原授权记录" : linked.includes(p) ? "关联答复" : "同目标撤销或失效";
     const row = record(group("between",el("strong",name(grants,p.op)),el("time",format(p.time))),
       toolsRow(auditLink("permit",p.id),badge(relation)),
       fieldList(["来源",(p.actor ? "岗位 "+p.actor : "宿主")+" · 通道 v"+p.version],["目标",ids(p.groups)],
-        ["引用答复",ids(p.answers)],["次数",String(p.limit)],["截止",format(p.until)]));
+        ["引用答复",ids(p.answers)],["次数",String(p.limit)],["截止",format(p.until)],["依据或理由",p.evidence || "待核"]));
     if (p.pending) row.append(toolsRow(auditLink("run",p.pending,"当时在途操作")));
     row.dataset.auditPermit = p.id;
     return row;
@@ -2478,6 +2510,10 @@ function renderAudit(model) {
   const {type,id} = auditFilter;
   results.replaceChildren(el("h3",auditTypes[type]+" #"+id+" · 查询结果"),...auditTrace(model,type,id));
 }
+$("auditType").onchange=$("auditQuery").oninput=()=>{
+  auditFilter=null;
+  if(state?.team?.command_center) renderAudit(state.team.command_center);
+};
 $("auditSearch").onclick = () => {
   const raw = $("auditQuery").value.trim().replace(/^#/,"");
   if (!/^\d+$/.test(raw) || !Number.isSafeInteger(+raw) || +raw < 1) {
@@ -3290,7 +3326,7 @@ $("designQuery").oninput = renderDesign;
 let selectedResource = null;
 const resourcePhase = phase => ({work:"制作",check:"无材料自检",review:"独验"})[phase] || phase;
 const resourceStatus = code => ({
-  ready:"条件满足",permission:"缺使用许可",busy:"容量不足",offline:"资源离线",
+  held:"本次已持有",skipped:"本次跳过",conflict:"证据冲突待核",ready:"条件满足",permission:"缺使用许可",busy:"容量不足",offline:"资源离线",
   incompatible:"容量或单位不符",alias_conflict:"别名冲突",unregistered:"待登记"
 })[code] || code;
 function resourceJobLink(job,fromWork=true) {
@@ -3330,14 +3366,18 @@ function resourceJobPanel(model,job) {
   for (const row of current) {
     const block = record(group("row",el("h3",resourcePhase(row.phase)+" · 第 "+row.version+" 版"),
       badge(row.phase === job.phase ? "当前阶段" : "后续阶段"),badge(row.ready ? "附加条件满足" : "待核",row.ready ? "good" : "warn")));
+    block.append(toolsRow(el("small",(row.mode==="held"?"按本次原租约":row.mode==="conflict"?"证据冲突，先核原件":"需求试算")+" · 尝试 "+(row.attempt??"待核")),
+      ...(row.run ? [auditLink("run",row.run)] : [])));
     for (const part of row.parts) {
       const line = toolsRow(el("small",part.skipped ? "本次跳过" : part.kind === "optional" ? "可选" :
         "满足 "+part.picked+" / "+part.required+" 项"));
+      if(part.when) line.append(badge(({first:"仅首次",retry:"仅重试"})[part.when]||part.when));
       for (const need of part.candidates) {
         const link = el("button",need.pool+" · "+need.units+" "+need.unit+(need.exclusive ? " 独占" : "")+
           " · "+need.action+" · "+resourceStatus(need.status));
         link.onclick = () => resourcePick(need.pool);
         line.append(link);
+        if(need.status==="held") line.append(auditLink("resource",need.grant),el("small","栅栏 "+need.fence+" · 代次 "+need.generation));
       }
       block.append(line);
     }
@@ -3385,13 +3425,14 @@ function resourcePoolPanel(model,entry,orders) {
     const decision = ({settle:"已结算",hold:"保留占用",release:"封存释放",reconcile:"待核原件",conflict:"冲突待核"})[decisions.get(l.fence)];
     return record(group("row",el("strong","#"+l.job+" · "+resourcePhase(l.phase)+" · 操作 "+l.run),
       badge(l.state === "held" ? "占用中" : "已释放",l.state === "held" ? "info" : ""),badge(decision || "待核")),
-      el("small","尝试 "+l.attempt+" · 代次 "+l.generation+" · 栅栏 "+l.fence+" · 授权 "+l.grant+" · "+
-        (l.exclusive ? "独占 " : "共享 ")+l.units+" · 到期 "+format(l.until)));
+      el("small","尝试 "+l.attempt+" · 代次 "+l.generation+" · 栅栏 "+l.fence+" · 需求 v"+l.version+" · "+
+        (l.exclusive ? "独占 " : "共享 ")+l.units+" · 到期 "+format(l.until)),
+      toolsRow(auditLink("resource",l.grant),auditLink("run",l.run,"联查操作与通道")));
   }),"暂无租约记录");
-  section("resourceGrants","使用授权",grants.map(({scope,id,valid,revoked,remaining})=>
-    record(group("row",el("strong",scope.pool+" · 授权 "+id+" · "+ids(scope.jobs)),badge(revoked ? "已撤销" : valid ? "有效" : "失效",valid ? "good" : "")),
+  section("resourceGrants","资源许可",grants.map(({scope,id,valid,revoked,remaining})=>
+    record(group("row",auditLink("resource",id),el("strong",scope.pool+" · "+ids(scope.jobs)),badge(revoked ? "已撤销" : valid ? "有效" : "失效",valid ? "good" : "")),
       el("p",scope.phases.map(resourcePhase).join("、")+" · "+scope.actions.join("、")+" · 剩余 "+remaining+" / "+scope.units),
-      el("small",(scope.parent ? "父授权 "+scope.parent+" · " : "")+(scope.delegate ? "允许转授" : "禁止转授")+" · 到期 "+format(scope.until)))),"暂无使用授权");
+      el("small",(scope.parent ? "上级资源许可 "+scope.parent+" · " : "")+(scope.delegate ? "允许转授" : "禁止转授")+" · 到期 "+format(scope.until)))),"暂无使用授权");
   section("resourceIncidents","故障与维护",incidents.map(i=>
     record(el("strong","故障 "+i.id+" · "+i.cause),el("p",({open:"待处理",verifying:"待独立复验",verified:"已复验"})[i.state]+
       " · 记录 "+i.log.length+" 条 · 受影响 "+ids(i.jobs)),el("small",i.log.at(-1)?.evidence))),"暂无故障记录");
@@ -3755,11 +3796,12 @@ function renderResources() {
   entries("resourceProposals",model.proposals.map(p=>record(group("row",el("strong","发现 "+p.id+" · "+p.name),
     badge(({adopted:"已登记",pending:"待核",conflict:"冲突",superseded:"已替代"})[p.state] || p.state)),
     el("small",p.capacity+" "+p.unit+" · "+p.source+" v"+p.revision+" · "+p.evidence))),"暂无发现记录");
-  const operations = {discover:"发现",adopt:"采用",grant:"授权",revoke:"撤销",require:"阶段需求",register:"登记",
+  const operations = {discover:"发现",adopt:"采用",grant:"资源许可",revoke:"撤销资源许可",require:"阶段需求",register:"登记",
     status:"状态",fault:"记录故障",repair:"修复",verify_repair:"复验",rank:"调整优先级",depend:"前置变更",
     reserve:"预留",release:"归还",renew:"续期",resume_at:"预约恢复",resumed:"已恢复",superseded:"已替代"};
   entries("resourceEvents",model.events.slice().reverse().map(({id,time,op,detail:d})=>
-    el("small",["事件 "+id,format(time),operations[op] || op,d.pool || d.name,d.job && "#"+d.job,
+    el("small",["事件 "+id,format(time),operations[op] || op,["grant","revoke"].includes(op)&&d.id&&"#"+d.id,d.pool || d.name,d.job && "#"+d.job,
+      op==="revoke"&&(d.reason||"理由待核"),
       d.phase && resourcePhase(d.phase),d.run && "操作 "+d.run].filter(Boolean).join(" · "))),"暂无资源事件");
 }
 $("resourceQuery").oninput = renderResources;

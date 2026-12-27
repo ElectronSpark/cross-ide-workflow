@@ -99,6 +99,7 @@ fn eligible(c: &Center, b: &Value, unfinished: &[u64], at: u64) -> R<(Vec<u64>, 
 }
 
 pub(super) fn change(
+    tx: &dyn Tx,
     c: &mut Center,
     s: &mut Office,
     decisions: &Value,
@@ -127,8 +128,8 @@ pub(super) fn change(
         "codex_budget" | "codex_stop" => b.clone(),
         "withdraw" | "invalidate" => json!({"op":"codex_stop","version":version}),
         "activate" | "narrow" => {
-            if s.paused || s.native.pending().is_some() {
-                return Err("暂停或在途时不可改批".into());
+            if (s.paused && op == "activate") || s.native.pending().is_some() {
+                return Err("暂停时不可启用，在途时不可改批".into());
             }
             let remaining = gate["remaining"].as_u64().unwrap_or_default();
             let expires = gate["until"].as_u64().unwrap_or_default();
@@ -174,7 +175,13 @@ pub(super) fn change(
         }
         _ => return Err("不支持的通道操作".into()),
     };
-    let result = s.native.apply(&cmd, epoch, at, &unfinished)?;
+    // Check the exact proposed scope before publishing either the budget or its permit.
+    let mut proposed = s.native.clone();
+    let result = proposed.apply(&cmd, epoch, at, &unfinished)?;
+    if matches!(op, "activate" | "codex_budget") {
+        resource_center::check_scope(tx, s, &proposed)?;
+    }
+    s.native = proposed;
     let current = s.native.view(epoch, s.paused, unfinished.first().copied());
     let id = c.permits.len() + 1;
     c.permits.push(json!({"id":id,"op":op,"groups":current["groups"],"answers":ids,
@@ -196,6 +203,7 @@ pub(super) fn before_dispatch(tx: &mut dyn Tx, epoch: &str) -> Result<bool, Erro
     }
     let mut s = Office::get(tx)?;
     change(
+        tx,
         &mut c,
         &mut s,
         &d,

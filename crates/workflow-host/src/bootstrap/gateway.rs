@@ -56,6 +56,13 @@ pub(super) struct Budget {
     retry_left: u8,
 }
 impl Budget {
+    // The recorded scope is also used to explain a cold-open wait. It never
+    // substitutes for checking the live epoch, expiry and budget at dispatch.
+    pub(super) fn recorded_scope(&self) -> Option<&BTreeSet<u64>> {
+        self.remaining
+            .is_some_and(|n| n > 0)
+            .then_some(&self.groups)
+    }
     pub(super) fn same_epoch(&self, epoch: &str) -> bool {
         self.epoch == epoch
     }

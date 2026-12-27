@@ -319,7 +319,7 @@ pub(super) fn apply(
     needs::refresh(&mut c, s, epoch);
     let reply = match b["op"].as_str() {
         Some("activate" | "narrow" | "withdraw" | "codex_budget" | "codex_stop") => {
-            permits::change(&mut c, s, &team::decisions(tx)?, b, epoch)
+            permits::change(tx, &mut c, s, &team::decisions(tx)?, b, epoch)
         }
         Some("read") => notices::confirm(&mut c, b),
         Some("ballot") => ballot::record(&mut c, &team::decisions(tx)?, b, epoch),

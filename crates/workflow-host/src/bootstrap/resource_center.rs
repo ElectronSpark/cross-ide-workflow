@@ -10,6 +10,7 @@ pub(super) use migration::preflight;
 mod fair;
 mod grants;
 mod graph;
+pub(super) use graph::check_scope;
 mod needs;
 mod panel;
 mod recovery;
@@ -255,7 +256,7 @@ impl Center {
                 urgent,
                 reason,
             } => self.rank(s, job, priority, urgent, reason),
-            Change::Depend { job, after, reason } => self.depend(s, job, after, reason),
+            Change::Depend { job, after, reason } => self.depend(s, job, after, reason, epoch),
             Change::Renew { run, fences, until } => self.renew(s, epoch, run, fences, until),
             Change::ResumeAt {
                 pool,

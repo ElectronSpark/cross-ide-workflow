@@ -83,6 +83,8 @@ impl Center {
     }
     pub(super) fn panel(&self, s: &Office, epoch: &str, at: u64) -> (Vec<Value>, Value) {
         let mut rows = self.queue(s, at);
+        // Retain the original scope across a restart for diagnosis only.
+        let conflict = self.scope_conflict(s, &s.native, None);
         let mut blocked = 0;
         for (row, j) in rows
             .iter_mut()
@@ -92,9 +94,23 @@ impl Center {
             row["reason"] = json!(reason);
             row["owner"] = json!(owner);
             row["next"] = json!(next);
+            if let Some(c) = &conflict
+                && (c.path.first() == Some(&j.id) || c.path.last() == Some(&j.id))
+            {
+                row["scope_conflict"] = json!(c);
+                let message = c.explanation();
+                if matches!(reason, "前置未签收" | "已具备条件") {
+                    row["reason"] = json!("前置与核准范围冲突");
+                    row["owner"] = json!("主控");
+                    row["next"] = json!(message);
+                } else {
+                    row["next"] = json!(format!("{next}。{message}"));
+                }
+            }
             if j.state == "blocked"
                 || j.state == "uncertain"
-                || (j.state == "queued" && !self.eligible(s, j, epoch, at))
+                || (j.state == "queued"
+                    && (row.get("scope_conflict").is_some() || !self.eligible(s, j, epoch, at)))
             {
                 blocked += 1
             }

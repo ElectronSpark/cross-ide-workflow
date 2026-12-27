@@ -1,5 +1,5 @@
 //! S5a：宿主可信事件、独立仲裁账本和合成资源。没有硬件及模型调用。
-use std::{sync::Barrier, thread};
+use std::{collections::BTreeMap, sync::Barrier, thread};
 use workflow_application::resources::{Priority::*, *};
 use workflow_store::SqliteLedger;
 
@@ -109,6 +109,14 @@ fn c5_c6_only_a_safe_holder_can_yield_and_old_receipts_cannot_rebill() {
     assert_eq!(a.reserve().unwrap(), None);
     a.released(old, "device").unwrap();
     let urgent = take(&mut a, 2);
+    let legacy = serde_json::to_vec(&a).unwrap();
+    assert!(
+        !std::str::from_utf8(&legacy)
+            .unwrap()
+            .contains("\"recovery\"")
+    );
+    let mut a: Arbiter = serde_json::from_slice(&legacy).unwrap();
+    assert_eq!(serde_json::to_vec(&a).unwrap(), legacy);
     let mut drift = cp.clone();
     drift.digest = [2; 32];
     assert!(a.resume(&drift).is_err());
@@ -153,6 +161,160 @@ fn c5_multiple_holders_must_all_be_safe_and_other_waiters_keep_their_rank() {
         a.released(ticket, "device").unwrap();
     }
     take(&mut a, 3);
+}
+
+fn completed_steps() -> Vec<RecoveryStep> {
+    use RecoveryMode::*;
+    [
+        ("校验包", vec![], Reuse),
+        (
+            "测试台",
+            vec![],
+            Reconfigure {
+                parameters: [10; 32],
+            },
+        ),
+        ("临时数据", vec![0], Rebuild),
+        ("测量", vec![1, 2], Rebuild),
+        ("独立对照", vec![0, 1], Reuse),
+        ("汇总", vec![3, 4], Rebuild),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, (name, parents, mode))| RecoveryStep {
+        name: name.into(),
+        parents,
+        mode,
+        evidence: StepEvidence {
+            input: [i as u8 + 1; 32],
+            version: 1,
+            output: [i as u8 + 21; 32],
+        },
+    })
+    .collect()
+}
+
+fn recovery_case() -> (Arbiter, Ticket) {
+    let mut a = arbiter(1);
+    let mut request = ask(40, P4, 1);
+    request.demands.push(Demand::exclusive("lane"));
+    a.submit(request, None).unwrap();
+    let old = take(&mut a, 40);
+    a.submit(ask(41, P1, 1), None).unwrap();
+    (a, old)
+}
+
+#[test]
+fn s78b_yield_refusal_bad_dependencies_and_unreadable_evidence_preserve_the_ticket() {
+    let (mut a, old) = recovery_case();
+    let mut steps = completed_steps();
+    steps[1].parents.push(2);
+    assert!(a.prepare_recovery(old, steps, "提交").is_err());
+    let mut steps = completed_steps();
+    steps[5].mode = RecoveryMode::NonPreemptible;
+    a.prepare_recovery(old, steps, "提交").unwrap();
+    assert!(a.request_yield(41).is_err());
+    let point = a.prepare_recovery(old, completed_steps(), "提交").unwrap();
+    assert_eq!(a.request_yield(41).unwrap(), [old]);
+    a.answer_yield(old, 41, None).unwrap();
+    assert!(a.writable(old));
+    assert!(a.answer_yield(old, 41, Some(point.clone())).is_err());
+    a.request_yield(41).unwrap();
+    let mut drift = point.clone();
+    drift.digest[0] ^= 1;
+    assert!(a.answer_yield(old, 41, Some(drift)).is_err());
+    a.gate(old, Gate::PendingEffect).unwrap();
+    assert!(a.answer_yield(old, 41, Some(point)).is_err());
+    assert_eq!(a.ticket(40), Some(old));
+    assert_eq!(a.phase(40), Some(Phase::Running));
+    assert_eq!(a.reserve().unwrap(), None);
+}
+
+#[test]
+fn s78b_restore_checks_original_effect_and_fresh_bundle_then_redoes_only_dependents() {
+    let (mut a, old) = recovery_case();
+    let steps = completed_steps();
+    let point = a.prepare_recovery(old, steps.clone(), "提交").unwrap();
+    a.request_yield(41).unwrap();
+    a.answer_yield(old, 41, Some(point.clone())).unwrap();
+    assert_eq!(a.released(old, "lane").unwrap(), Phase::Releasing);
+    assert!(a.resume_checked(&point, Gate::Safe).is_err());
+    assert_eq!(a.reserve().unwrap(), None);
+    assert_eq!(a.released(old, "device").unwrap(), Phase::Parked);
+    let urgent = take(&mut a, 41);
+    let mut a: Arbiter = serde_json::from_slice(&serde_json::to_vec(&a).unwrap()).unwrap();
+    assert!(a.resume(&point).is_err());
+    assert!(a.resume_checked(&point, Gate::PendingEffect).is_err());
+    a.stop(true);
+    assert!(a.resume_checked(&point, Gate::Safe).is_err());
+    a.stop(false);
+    assert_eq!(a.phase(40), Some(Phase::Parked));
+    a.resume_checked(&point, Gate::Safe).unwrap();
+    assert_eq!(a.reserve().unwrap(), None);
+    done(&mut a, urgent);
+    let new = a.reserve().unwrap().unwrap();
+    assert_eq!(
+        (new.job, new.revision, new.attempt),
+        (40, old.revision, old.attempt + 1)
+    );
+    assert!(new.fence > old.fence);
+    let mut readings = steps
+        .iter()
+        .map(|s| (s.name.clone(), StepReading::Present(s.evidence)))
+        .collect::<BTreeMap<_, _>>();
+    a.confirm(new, "device", true).unwrap();
+    assert!(a.restore(new, &point, &readings).is_err());
+    a.confirm(new, "lane", true).unwrap();
+    assert!(a.restore(new, &point, &readings).is_err());
+    a.gate(new, Gate::Safe).unwrap();
+    assert!(a.restore(old, &point, &readings).is_err());
+    assert!(!a.writable(old) && !a.writable(new));
+    assert!(a.finish(new, true).is_err());
+    let mut intact = a.clone();
+    let all = intact.restore(new, &point, &readings).unwrap();
+    assert_eq!(all.reuse.len(), 6);
+    assert!(all.redo.is_empty() && all.reconfigured.is_empty());
+    let mut revoked = a.clone();
+    revoked.revoke(40).unwrap();
+    assert!(revoked.restore(new, &point, &readings).is_err());
+    readings.remove("临时数据");
+    assert!(a.restore(new, &point, &readings).is_err());
+    readings.insert("临时数据".into(), StepReading::Lost);
+    let mut drift = steps[1].evidence;
+    drift.output = [99; 32];
+    readings.insert("测试台".into(), StepReading::Present(drift));
+    assert!(a.restore(new, &point, &readings).is_err());
+    for (parameters, measured) in [([11; 32], steps[1].evidence), ([10; 32], drift)] {
+        readings.insert(
+            "测试台".into(),
+            StepReading::Reconfigured {
+                parameters,
+                measured,
+            },
+        );
+        assert!(a.restore(new, &point, &readings).is_err());
+    }
+    readings.insert(
+        "测试台".into(),
+        StepReading::Reconfigured {
+            parameters: [10; 32],
+            measured: steps[1].evidence,
+        },
+    );
+    readings.insert("校验包".into(), StepReading::Lost);
+    assert!(a.restore(new, &point, &readings).is_err());
+    assert!(!a.writable(new));
+    readings.insert("校验包".into(), StepReading::Present(steps[0].evidence));
+    let plan = a.restore(new, &point, &readings).unwrap();
+    assert_eq!(plan.reuse, ["校验包", "独立对照"]);
+    assert_eq!(plan.reconfigured, ["测试台"]);
+    assert_eq!(plan.redo, ["临时数据", "测量", "汇总"]);
+    assert_eq!(plan.next, "提交");
+    assert!(a.writable(new) && !a.writable(old));
+    assert!(a.restore(new, &point, &readings).is_err());
+    let a: Arbiter = serde_json::from_slice(&serde_json::to_vec(&a).unwrap()).unwrap();
+    assert_eq!(a.recovery_plan(new), Some(&plan));
+    assert_eq!(a.recovery_plan(old), None);
 }
 
 #[test]

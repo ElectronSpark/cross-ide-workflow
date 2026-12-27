@@ -2,10 +2,12 @@
 //! 时钟、审批、设备状态、回执和检查点均由宿主核实后输入。这里没有外部调用。
 mod budget;
 mod queue;
+mod restore;
 mod simulation;
 pub use simulation::exercise;
 
 pub use budget::{Balance, Budget, Cost, Limit};
+pub use restore::{RecoveryMode, RecoveryPlan, RecoveryStep, StepEvidence, StepReading};
 pub use workflow_domain::scheduling::Priority;
 
 use serde::{Deserialize, Serialize};
@@ -68,7 +70,11 @@ pub fn check_handover(tx: &dyn crate::Tx) -> std::result::Result<(), crate::Erro
         || state.budget.unresolved()
         || state.jobs.values().any(|j| {
             j.holds()
-                && (j.uncertain || j.phase != Phase::Running || j.gate != Gate::Safe || j.revoked)
+                && (j.uncertain
+                    || j.phase != Phase::Running
+                    || j.gate != Gate::Safe
+                    || j.revoked
+                    || j.awaiting_restore())
         })
     {
         return Err(crate::Error::InvalidData);
@@ -240,6 +246,8 @@ struct Job {
     uncertain: bool,
     after_release: Phase,
     checkpoint: Option<Checkpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery: Option<restore::Recovery>,
     requested_by: Option<u64>,
     revoked: bool,
 }
@@ -364,8 +372,9 @@ impl Arbiter {
     }
 
     pub fn writable(&self, t: Ticket) -> bool {
-        self.holder(t)
-            .is_ok_and(|j| j.phase == Phase::Running && !j.uncertain && self.admissible(j))
+        self.holder(t).is_ok_and(|j| {
+            j.phase == Phase::Running && !j.uncertain && !j.awaiting_restore() && self.admissible(j)
+        })
     }
 
     /// 断线将整份占用隔离。只有受信清理入口有权核对并归还。

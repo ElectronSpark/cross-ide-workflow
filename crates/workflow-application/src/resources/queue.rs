@@ -83,6 +83,7 @@ impl Arbiter {
                 uncertain: false,
                 after_release: Phase::Cancelled,
                 checkpoint: None,
+                recovery: None,
                 requested_by: None,
                 revoked: false,
             },
@@ -107,6 +108,9 @@ impl Arbiter {
         }
         let job = self.jobs.get_mut(&id).unwrap();
         if job.req.after != after {
+            if job.recovery.is_some() {
+                return Err("恢复中的原单不能改动检查点绑定的前置项".into());
+            }
             job.req.after = after;
             job.ready_seq = 0;
             job.waited = 0;
@@ -333,6 +337,7 @@ impl Arbiter {
                 h.phase == Phase::Running
                     && !h.uncertain
                     && h.gate == Gate::Safe
+                    && h.can_checkpoint()
                     && h.requested_by.is_none_or(|id| id == head)
                     && self.admissible(h)
                     && ranks[&h.req.id] > j.req.priority
@@ -383,6 +388,7 @@ impl Arbiter {
         if proof.ticket != t
             || proof.digest == [0; 32]
             || proof.next.trim().is_empty()
+            || !self.jobs[&t.job].matches_recovery(&proof)?
             || !self.yield_plan(head)?.contains(&t)
         {
             return Err("让出条件已变或检查点不符".into());
@@ -393,9 +399,27 @@ impl Arbiter {
     }
 
     pub fn resume(&mut self, proof: &Checkpoint) -> Result<()> {
+        self.requeue(proof, None)
+    }
+
+    /// 详细检查点在重新竞争前，还须由宿主重新核实原操作效果。
+    pub fn resume_checked(&mut self, proof: &Checkpoint, original: Gate) -> Result<()> {
+        self.requeue(proof, Some(original))
+    }
+
+    fn requeue(&mut self, proof: &Checkpoint, original: Option<Gate>) -> Result<()> {
         let id = proof.ticket.job;
         let j = self.jobs.get(&id).ok_or("未知原单")?;
-        if j.phase != Phase::Parked || j.checkpoint.as_ref() != Some(proof) || !self.admissible(j) {
+        if j.phase != Phase::Parked
+            || j.ticket != Some(proof.ticket)
+            || j.checkpoint.as_ref() != Some(proof)
+            || j.uncertain
+            || !self.admissible(j)
+            || self.budget.pending(proof.ticket)
+            || original.is_some_and(|gate| gate != Gate::Safe)
+            || (j.recovery.is_some() && original.is_none())
+            || !j.matches_recovery(proof)?
+        {
             return Err("原单已变、停令或检查点不符".into());
         }
         let j = self.jobs.get_mut(&id).unwrap();
