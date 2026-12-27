@@ -66,6 +66,7 @@ def options(p):
     assert raw['job'] == 1
     job, = p.status()['items']
     assert raw['digest'] in job['detail'] and raw['brief']==job['detail'] and job['attempt']==0
+    mutate(p, 'freeze', job=1, clear=True, want=409, **target)
     mutate(p, 'import', job=1, want=409, **target)
     mutate(p, 'import', job=2, want=409, **target)
     mutate(p, 'feedback', option='A', note='<svg>', want=409, **target)

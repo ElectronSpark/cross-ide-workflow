@@ -69,16 +69,9 @@ pub(super) fn candidate(s: &Office, v: &Version) -> R<Value> {
         .find(|j| Some(j.id) == v.job)
         .ok_or("尚未登记候选工单")?;
     if j.id != j.group
-        || j.state != "done"
-        || j.detail != v.request.as_deref().unwrap_or_default()
-        || j.author.is_empty()
-        || j.reviewer.is_empty()
-        || j.author == j.reviewer
-        || j.binding.is_none()
-        || !j
-            .review
-            .split_once('\n')
-            .is_some_and(|(first, note)| first.trim() == "PASS" && !note.trim().is_empty())
+        || !baseline::review_ok(j)
+        || v.request.as_ref() != Some(&j.detail)
+        || !j.detail.contains(&v.digest)
     {
         return Err("须核对本版本的独立复核与已签收原单".into());
     }

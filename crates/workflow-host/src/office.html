@@ -1498,6 +1498,8 @@ $("teamForm").onsubmit = async event => {
   const body = {...fixed};
   try {
     for (const spec of fields) if (!spec.input.disabled) body[spec.name] = parseField(spec);
+    if (area === "design" && body.op === "freeze" && body.clear !== true)
+      throw Error("请先处理影响签认的未决问题，再明确确认已清零。");
   } catch (error) {
     notice("teamError",error.message);
     return;
@@ -2059,7 +2061,7 @@ function designProposal(item,version,latest) {
   for (const option of proposal.options) {
     const head = group("between",el("h3",option.name));
     if (option.name === proposal.chosen) head.append(badge("推荐","info"));
-    if (latest) {
+    if (latest && !version.baseline && !version.disputed) {
       const button = teamButton("记录反馈",() => teamForm("design","记录方案反馈",
         label+" · "+option.name+"。反馈保留在本版方案下。",
         {op:"feedback",...ref,option:option.name},[field("note","反馈内容","long",{limit:500})],"保存反馈"));
@@ -2091,6 +2093,36 @@ function designProposal(item,version,latest) {
   }
   panel.append(steps,feedback);
   return panel;
+}
+function designDecision(item,version) {
+  if (version.disputed) {
+    const panel=group("fragment stack",badge("签认内容变化 · 待核","warn"),
+      el("p","当前记录与冻结时的依据不一致。保留原签认，禁止据此生成计划，请核对并另开修订。"),
+      evidence("原签认摘要",version.disputed.digest));
+    for(const row of version.disputed.feedback || [])panel.append(evidence("签认时反馈 · "+row.option,row.note));
+    return panel;
+  }
+  const {proposal,baseline,revision} = version;
+  if (baseline) {
+    const panel = group("fragment stack",
+      group("between",el("h3","设计基线"),badge("已签认","good")),
+      fieldList(["采纳方案",baseline.option],["设计工单","#"+baseline.job],["原操作","#"+baseline.run],
+        ["签认时间",format(baseline.time)],["独验摘要",baseline.review_digest],["基线摘要",baseline.digest]),
+      evidence("采纳与放弃理由",baseline.reason),evidence("反馈与未决问题处理",baseline.resolution));
+    panel.id = "designBaseline";
+    return panel;
+  }
+  const freeze = teamButton("签认并冻结",() => teamForm("design","签认设计基线",
+    "需求 #"+item.id+" · 第 "+revision+" 版 · 工单 #"+proposal.job+"\n独验通过的推荐方案为「"+proposal.chosen+"」。签认后本版停止接收反馈，改选其他方案需修订需求并重新独验。签认不批准实施或发布。",
+    {op:"freeze",id:item.id,revision,job:proposal.job,digest:proposal.candidate_digest,option:proposal.chosen},[
+      field("reason","采纳推荐方案及放弃其他方案的理由","long",{limit:500}),
+      field("resolution","反馈与未决问题的处理结果","long",{limit:500}),
+      field("clear","影响签认的未决问题","boolean",{value:false,wide:true,
+        choices:[[false,"尚未确认，暂不签认"],[true,"我确认影响签认的未决问题已清零"]]})
+    ],"确认签认并冻结"),"primary");
+  freeze.id = "designFreeze";
+  return group("action between",group("copy",el("h3","签认设计基线"),
+    el("p","仅可签认已独验的推荐方案「"+proposal.chosen+"」。改选需修订并重新独验。")),freeze);
 }
 function renderDesignDetail(item) {
   const body = $("designBody");
@@ -2133,7 +2165,8 @@ function renderDesignDetail(item) {
     group("fragment stack tight",el("h3","可测验收条款"),criteria)
   );
   if (version.reason) body.append(evidence("修订理由",version.reason));
-  body.append(designProposal(item,version,latest));
+  if (version.proposal || !version.baseline) body.append(designProposal(item,version,latest));
+  if (version.disputed || version.baseline || (latest && version.proposal)) body.append(designDecision(item,version));
   for (const node of body.querySelectorAll("details[id]")) if (expanded.includes(node.id)) node.open = true;
 }
 function renderDesign() {

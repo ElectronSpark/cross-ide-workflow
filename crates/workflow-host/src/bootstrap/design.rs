@@ -1,5 +1,6 @@
 //! Controller-only, versioned design records. No write to the execution queue.
 use super::*;
+mod baseline;
 mod options;
 use std::collections::BTreeSet;
 
@@ -50,6 +51,8 @@ struct Version {
     request: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     proposal: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    baseline: Option<Value>,
     // Preserve fields written by a newer host if a previous version is used for recovery.
     #[serde(flatten)]
     extensions: std::collections::BTreeMap<String, Value>,
@@ -166,6 +169,7 @@ impl Version {
             job: None,
             request: None,
             proposal: None,
+            baseline: None,
             extensions: Default::default(),
         })
     }
@@ -216,7 +220,7 @@ fn load(tx: &dyn Tx) -> Result<Register, Error> {
         .map(Option::unwrap_or_default)
 }
 
-pub(super) fn view(tx: &dyn Tx) -> Result<Value, Error> {
+pub(super) fn view(tx: &dyn Tx, s: &Office) -> Result<Value, Error> {
     let book = load(tx)?;
     let mut view = serde_json::to_value(&book).map_err(|_| Error::InvalidData)?;
     for (i, r) in book.records.iter().enumerate() {
@@ -226,7 +230,17 @@ pub(super) fn view(tx: &dyn Tx) -> Result<Value, Error> {
                 .clone()
                 .or_else(|| options::brief(v).ok())
                 .unwrap_or_default();
-            view["records"][i]["versions"][k]["brief"] = json!(brief);
+            let row = &mut view["records"][i]["versions"][k];
+            row["brief"] = json!(brief);
+            if v.baseline.is_some() && baseline::validate(s, v).is_err() {
+                row["disputed"] = row
+                    .as_object_mut()
+                    .and_then(|o| o.remove("baseline"))
+                    .ok_or(Error::InvalidData)?;
+                row.as_object_mut()
+                    .ok_or(Error::InvalidData)?
+                    .remove("plan");
+            }
         }
     }
     Ok(view)
@@ -253,7 +267,13 @@ fn change(data: &mut Register, s: &mut Office, b: &Value) -> R<Value> {
         }
         return data.update(b, now());
     }
-    options::update(s, v, b, now())?;
+    if b["op"] == "freeze" {
+        baseline::freeze(s, v, b, now())?;
+    } else if v.baseline.is_some() {
+        return Err("已冻结的方案不能改写，需另开修订".into());
+    } else {
+        options::update(s, v, b, now())?;
+    }
     Ok(json!({"id":r.id,"revision":v.revision,"job":v.job}))
 }
 
