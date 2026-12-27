@@ -314,6 +314,9 @@ body:has(dialog[open]){overflow:hidden}
         </button>
       </div>
     </div>
+    <div class="notice between heading" id="scheduler" hidden><div class="stack tight">
+      <strong id="schedulerState"></strong><span id="schedulerAction"></span><small id="schedulerProgress"></small>
+    </div><button id="schedulerOpen">查看原单</button></div>
     <div class="notice warn between heading" id="dispatchHint" hidden>
       <span id="dispatchReason"></span><button data-go="gateway">查看入口与通道</button>
     </div>
@@ -942,6 +945,19 @@ function renderHost() {
     ["版本",state.version],["构建",state.build],["进程号",state.pid],["启动时间",format(state.runtime)],
     ["项目目录",state.root],["基线",state.baseline],
     ["记录版本",String(state.revision)],["最近备份",state.last_backup || "暂无"]);
+  const schedule = state.scheduler;
+  show("scheduler",Boolean(schedule));
+  if (schedule) {
+    const active = state.items.find(row=>row.id===schedule.item);
+    $("scheduler").className = "notice between heading "+(schedule.alarm?"warn":"info");
+    text("schedulerState", (active?"#"+active.id+" · ":"")+schedule.label+
+      (schedule.waiting?" · 后续 "+schedule.waiting+" 项":""));
+    text("schedulerAction", schedule.role+" · "+schedule.action);
+    const stamp = schedule.progress;
+    text("schedulerProgress", active ? schedule.owner+(stamp?" · 操作 "+stamp.run+" · 最近进展 "+format(stamp.time):active.run?" · 操作 "+active.run+" · 旧版未记进展时间":" · 未实领") : "收到业务变更后自动检查");
+    show("schedulerOpen",Boolean(active));
+    $("schedulerOpen").onclick = () => { if(active) jumpToOrder(active); };
+  }
   const seat = state.executor_seat;
   if (seat) {
     const disposition = {free:"空闲",held:"在途",uncertain:"原号待核",legacy:"旧版在途",conflict:"记录冲突，暂停操作"};

@@ -16,7 +16,6 @@ use tiny_http::{Header, Method, Request, Response, Server};
 const PAGE: &str = include_str!("../office.html");
 const MAX_BODY: usize = 64 * 1024;
 const WORKERS: usize = 8;
-const TICK: Duration = Duration::from_millis(500);
 type Reply = Response<Cursor<Vec<u8>>>;
 
 struct Access {
@@ -412,6 +411,13 @@ impl Runtime {
                 .join("\n");
             value["issue"] = json!(issue);
         }
+        value["scheduler"] = super::scheduler::view(
+            db,
+            &state,
+            &value["team"]["gateway"]["codex"],
+            &value["executor_seat"],
+            !self.issue.is_empty(),
+        )?;
         Ok(value)
     }
 }
@@ -503,30 +509,38 @@ pub(super) fn serve(home: &Path, cfg: Config, db: SqliteLedger) -> R<bool> {
             .map_err(err)?;
     }
     drop(queue);
-    let mut due = Instant::now();
+    let mut due = Some(Instant::now());
     let mut seats = super::team::Seats::default();
     let mut link = super::antigravity::Link::boot(home, &cfg);
     loop {
-        if Instant::now() >= due {
-            due = match engine::pump_epoch(home, &cfg, &db, epoch) {
-                Ok(()) => {
+        if due.is_some_and(|time| Instant::now() >= time) {
+            due = match super::scheduler::drive(home, &cfg, &db, epoch) {
+                Ok(delay) => {
                     runtime.issue.clear();
-                    Instant::now() + TICK
+                    delay.map(|d| Instant::now() + d)
                 }
                 Err(error) => {
                     runtime.issue = format!("推进失败，已降低重试频率。{error}");
-                    Instant::now() + Duration::from_secs(15)
+                    Some(Instant::now() + Duration::from_secs(15))
                 }
             };
         }
-        let call = match incoming.recv_timeout(due.saturating_duration_since(Instant::now())) {
-            Ok(call) => call,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err("本机入口不可用，停止服务".into());
+        let call = if let Some(time) = due {
+            match incoming.recv_timeout(time.saturating_duration_since(Instant::now())) {
+                Ok(call) => call,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("本机入口不可用，停止服务".into());
+                }
             }
+        } else {
+            incoming.recv().map_err(|_| "本机入口不可用，停止服务")?
         };
         let mut exit = None;
+        let before = matches!(call.route, Route::Team(..) | Route::Command(_))
+            .then(|| db.head())
+            .transpose()
+            .map_err(err)?;
         let reply = match call.route {
             Route::Seat(bytes) => match seats.change(&bytes, &mut link, &db, home, &cfg) {
                 Ok(v) => json_reply(200, v),
@@ -578,6 +592,12 @@ pub(super) fn serve(home: &Path, cfg: Config, db: SqliteLedger) -> R<bool> {
             },
             _ => unreachable!("page and health checks bypass the writer"),
         };
+        if let Some(head) = before
+            && reply.status_code().0 == 200
+            && head != db.head().map_err(err)?
+        {
+            due = Some(Instant::now());
+        }
         let _ = call.reply.send(reply);
         if let Some(restart) = exit {
             let _ = call.flushed.recv_timeout(Duration::from_secs(1));

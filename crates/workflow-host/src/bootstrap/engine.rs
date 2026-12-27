@@ -171,6 +171,7 @@ fn dispatch_checked(tx: &mut dyn Tx, idx: usize, gate: Option<&str>) -> E<Reques
     let request = make_request(&j)?;
     let event = format!("{} · 操作 {}", j.owner, j.run);
     persist(&mut s, idx, j, &event);
+    super::scheduler::progress(tx, &s.items[idx])?;
     s.put(tx)?;
     Ok(request)
 }
@@ -369,6 +370,9 @@ fn receive_classified(
         }
     };
     persist(&mut s, idx, j, event);
+    if s.items[idx].state != "blocked" {
+        super::scheduler::progress(tx, &s.items[idx])?;
+    }
     s.put(tx)
 }
 

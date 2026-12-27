@@ -47,11 +47,15 @@ fn inspect(tx: &dyn Tx, office: &Office) -> E<Seat> {
 pub(in crate::bootstrap) fn executor_seat(db: &SqliteLedger) -> R<Value> {
     db.transact(|tx| {
         let office = Office::get(tx)?;
-        let seat = inspect(tx, &office).unwrap_or(Seat {
-            state: "conflict",
-            run: office.native.pending(),
-            last: None,
-        });
+        let seat = match inspect(tx, &office) {
+            Ok(seat) => seat,
+            Err(Error::InvalidData) => Seat {
+                state: "conflict",
+                run: office.native.pending(),
+                last: None,
+            },
+            Err(other) => return Err(other),
+        };
         Ok(json!({
             "kind":"logical", "capacity":1, "state":seat.state,
             "occupied":u8::from(seat.state != "free"), "run":seat.run,

@@ -234,6 +234,12 @@ fn failed_execution_reuses_lease() {
     let (_temp, c, db) = setup();
     send(&db, &c, 1, "new", 0, 0).unwrap();
     let work = launch(&db, 0);
+    let checkpoint = || {
+        db.transact(|tx| tx.get("schedule", "progress-1"))
+            .unwrap()
+            .unwrap()
+    };
+    let started = checkpoint();
     db.transact(|tx| {
         receive(
             tx,
@@ -247,6 +253,7 @@ fn failed_execution_reuses_lease() {
         )
     })
     .unwrap();
+    assert_eq!(started, checkpoint());
     send(&db, &c, 2, "retry", 1, 1).unwrap();
     cycle(&db, 0, "PASS\n通过");
     send(&db, &c, 3, "accept", 1, 2).unwrap();
@@ -276,6 +283,28 @@ fn grant_calls(db: &SqliteLedger, epoch: &str) {
         s.put(tx)
     })
     .unwrap();
+}
+
+#[test]
+fn one_alert_for_stalled_original_across_reopen() {
+    let (temp, c, db) = setup();
+    send(&db, &c, 1, "new", 0, 0).unwrap();
+    let r = launch(&db, 0);
+    let t = Office::snapshot(&db).unwrap().items[0].updated;
+    let head = db.head().unwrap();
+    super::super::scheduler::record_stall(&db, t + 89).unwrap();
+    assert_eq!(head, db.head().unwrap());
+    super::super::scheduler::record_stall(&db, t + 90).unwrap();
+    let alarm = db.head().unwrap();
+    assert_ne!(head, alarm);
+    drop(db);
+    let db = open(&temp.path().join("pilot")).unwrap();
+    super::super::scheduler::record_stall(&db, t + 120).unwrap();
+    assert_eq!(alarm, db.head().unwrap());
+    let s = Office::snapshot(&db).unwrap();
+    assert_eq!(s.items[0].updated, t);
+    assert_eq!(s.native.pending(), Some(r.run));
+    assert_eq!(executor_seat(&db).unwrap()["fence"], 1);
 }
 
 #[test]
