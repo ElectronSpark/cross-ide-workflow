@@ -5,8 +5,9 @@ fn main() -> ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let run = match args.as_slice() {
         [phase] if phase == "s5a" => workflow_application::resources::exercise(),
+        [phase] if phase == "s5b" => workflow_host::integration::exercise(),
         _ => {
-            eprintln!("usage: workflow-lab s5a");
+            eprintln!("usage: workflow-lab s5a|s5b");
             return ExitCode::from(2);
         }
     };

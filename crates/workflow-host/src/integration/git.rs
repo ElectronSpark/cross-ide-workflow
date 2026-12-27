@@ -1,0 +1,333 @@
+//! Only a new private fixture can issue Git commands. No existing repository is accepted.
+use super::{Check, Operation, require};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use tempfile::TempDir;
+
+pub(super) struct Repository {
+    root: TempDir,
+    next: usize,
+    pending: Option<Operation>,
+}
+
+fn io(error: std::io::Error) -> String {
+    format!("S5b I/O: {error}")
+}
+
+fn private_temp(parent: &Path) -> Check<()> {
+    let path = parent.canonicalize().map_err(io)?;
+    let synced = ["OneDrive", "OneDriveCommercial", "OneDriveConsumer"]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .filter_map(|s| PathBuf::from(s).canonicalize().ok())
+        .any(|root| path.starts_with(root))
+        || path.components().any(|part| {
+            let name = part.as_os_str().to_string_lossy().to_ascii_lowercase();
+            name.starts_with("onedrive") || name == "dropbox" || name == "google drive"
+        });
+    require(
+        parent.is_absolute() && !synced,
+        "unsafe temporary directory",
+    )?;
+    #[cfg(windows)]
+    require(
+        matches!(path.components().next(),Some(std::path::Component::Prefix(p)) if matches!(p.kind(),std::path::Prefix::VerbatimDisk(_)|std::path::Prefix::Disk(_))),
+        "non-local temporary directory",
+    )?;
+    for ancestor in path.ancestors() {
+        require(
+            !ancestor.join(".git").try_exists().map_err(io)?,
+            "temporary directory inside repository",
+        )?;
+    }
+    Ok(())
+}
+
+impl Repository {
+    pub(super) fn new(branch: &str) -> Check<Self> {
+        let temp = std::env::temp_dir();
+        private_temp(&temp)?;
+        let root = tempfile::Builder::new()
+            .prefix("workflow-s5b-")
+            .tempdir_in(temp)
+            .map_err(io)?;
+        fs::File::create_new(root.path().join("no-config")).map_err(io)?;
+        let repo = Self {
+            root,
+            next: 0,
+            pending: None,
+        };
+        let source = repo.source();
+        fs::create_dir(&source).map_err(io)?;
+        repo.git(&source, &["init", "--template=", "-b", "scratch", "."])?;
+        for name in ["left", "right"] {
+            fs::write(source.join(name), "2\n").map_err(io)?;
+        }
+        repo.git(&source, &["add", "--", "left", "right"])?;
+        repo.git(&source, &["commit", "-m", "base"])?;
+        repo.run(&["update-ref", branch, "HEAD", ""])?;
+        Ok(repo)
+    }
+
+    fn source(&self) -> PathBuf {
+        self.root.path().join("source")
+    }
+
+    fn invoke(&self, cwd: &Path, args: &[&str], input: Option<&str>) -> Check<Output> {
+        let mut cmd = Command::new("git");
+        // Only use direct children of our private directory. Never inherit a user's Git settings.
+        let root = self.root.path();
+        require(
+            cwd.canonicalize().map_err(io)?.parent()
+                == Some(root.canonicalize().map_err(io)?.as_path()),
+            "outside fixture",
+        )?;
+        cmd.env_clear();
+        for key in ["PATH", "SystemRoot", "TEMP", "TMP", "ComSpec"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd.current_dir(cwd)
+            .env("HOME", root)
+            .env("XDG_CONFIG_HOME", root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", self.root.path().join("no-config"))
+            .env("GIT_CEILING_DIRECTORIES", self.root.path())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .args([
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "user.name=S5b",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(args)
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(io)?;
+        if let (Some(data), Some(mut stdin)) = (input, child.stdin.take()) {
+            stdin.write_all(data.as_bytes()).map_err(io)?;
+        }
+        child.wait_with_output().map_err(io)
+    }
+
+    fn git(&self, cwd: &Path, args: &[&str]) -> Check<String> {
+        let out = self.invoke(cwd, args, None)?;
+        Self::read(out, args[0])
+    }
+
+    fn read(out: Output, command: &str) -> Check<String> {
+        if !out.status.success() {
+            return Err(format!(
+                "git {command}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        String::from_utf8(out.stdout)
+            .map(|text| text.trim_end().to_owned())
+            .map_err(|err| err.to_string())
+    }
+
+    pub(super) fn run(&self, args: &[&str]) -> Check<String> {
+        self.git(&self.source(), args)
+    }
+
+    pub(super) fn oid(&self, name: &str) -> Check<String> {
+        self.run(&["rev-parse", "--verify", name])
+    }
+
+    fn checkout(&mut self, base: &str) -> Check<PathBuf> {
+        self.next += 1;
+        let dir = format!("../tree-{}", self.next);
+        self.run(&["worktree", "add", "--detach", &dir, base])?;
+        Ok(self.root.path().join(format!("tree-{}", self.next)))
+    }
+
+    pub(super) fn edit(&mut self, base: &str, name: &str, text: &str) -> Check<(PathBuf, String)> {
+        let dir = self.checkout(base)?;
+        fs::write(dir.join(name), text).map_err(io)?;
+        self.git(&dir, &["add", "--", name])?;
+        self.git(&dir, &["commit", "-m", name])?;
+        let commit = self.git(&dir, &["rev-parse", "HEAD"])?;
+        Ok((dir, commit))
+    }
+
+    pub(super) fn unchanged(&self, dir: &Path, commit: &str) -> Check<()> {
+        require(
+            self.git(dir, &["rev-parse", "HEAD"])? == commit
+                && self
+                    .git(dir, &["status", "--porcelain=v1", "--ignored", "-uall"])?
+                    .is_empty(),
+            "workspace drift",
+        )?;
+        // Status can skip tracked files marked assume-unchanged. Compare raw bytes, including
+        // trailing newlines, against the frozen commit and never follow a worktree link.
+        for name in self.run(&["ls-tree", "-r", "--name-only", commit])?.lines() {
+            require(
+                matches!(name, "left" | "right" | "adjacent" | "later"),
+                "unexpected path",
+            )?;
+            let path = dir.join(name);
+            let metadata = fs::symlink_metadata(&path).map_err(io)?;
+            require(metadata.is_file(), "workspace drift")?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                require(metadata.file_attributes() & 0x400 == 0, "workspace drift")?;
+            }
+            let blob = self.invoke(
+                &self.source(),
+                &["cat-file", "blob", &format!("{commit}:{name}")],
+                None,
+            )?;
+            require(blob.status.success(), "cannot read frozen blob")?;
+            require(
+                fs::read(path).map_err(io)? == blob.stdout,
+                "workspace drift",
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn sum(&self, commit: &str) -> Check<u32> {
+        let read = |name| {
+            self.run(&["show", &format!("{commit}:{name}")])?
+                .parse::<u16>()
+                .map(u32::from)
+                .map_err(|_| "invalid quota".to_owned())
+        };
+        Ok(read("left")? + read("right")?)
+    }
+
+    pub(super) fn reverse(&mut self, head: &str, integrated: &str) -> Check<String> {
+        self.run(&["merge-base", "--is-ancestor", integrated, head])?;
+        let dir = self.checkout(head)?;
+        self.git(&dir, &["revert", "--no-edit", integrated])?;
+        self.git(&dir, &["rev-parse", "HEAD"])
+    }
+
+    // The operation marker and branch move share one Git reference transaction.
+    // A failed result is never retried here.
+    pub(super) fn cas(&mut self, op: &Operation) -> Check<()> {
+        require(self.pending.is_none(), "reconcile first")?;
+        require(!self.marker_exists(op.id)?, "already issued")?;
+        let record = serde_json::to_string(op).map_err(|e| e.to_string())?;
+        let blob = Self::read(
+            self.invoke(
+                &self.source(),
+                &["hash-object", "-w", "--stdin"],
+                Some(&record),
+            )?,
+            "hash-object",
+        )?;
+        let tx = format!(
+            "start\nupdate {} {} {}\ncreate refs/workflow/receipts/{} {}\nprepare\ncommit\n",
+            op.goal.branch, op.after, op.before, op.id, blob
+        );
+        self.pending = Some(op.clone());
+        let out = self.invoke(
+            &self.source(),
+            &["update-ref", "--stdin", "--no-deref"],
+            Some(&tx),
+        )?;
+        if out.status.success() {
+            return Ok(());
+        }
+        if self.oid(op.goal.branch)? != op.before && !self.marker_exists(op.id)? {
+            self.pending = None;
+            return Err("target moved".into());
+        }
+        Err(format!(
+            "ref transaction needs reconciliation: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ))
+    }
+
+    pub(super) fn marker_exists(&self, id: u32) -> Check<bool> {
+        let name = format!("refs/workflow/receipts/{id}");
+        let result = self.invoke(
+            &self.source(),
+            &["show-ref", "--verify", "--quiet", &name],
+            None,
+        )?;
+        match result.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err("cannot inspect receipt".into()),
+        }
+    }
+
+    pub(super) fn observe(&self, op: &Operation) -> Check<()> {
+        let marker = format!("refs/workflow/receipts/{}", op.id);
+        let record = serde_json::to_string(op).map_err(|e| e.to_string())?;
+        let actual = &op.after;
+        require(
+            self.run(&["cat-file", "blob", &marker])? == record
+                && self.oid(&format!("{actual}^"))? == op.before
+                && self.oid(&format!("{actual}^{{tree}}"))? == op.tree,
+            "wrong receipt",
+        )?;
+        self.run(&["merge-base", "--is-ancestor", actual, op.goal.branch])?;
+        require(self.sum(actual)? <= 10, "observation failed")
+    }
+
+    pub(super) fn reconcile(&mut self, op: &Operation) -> Check<()> {
+        require(self.pending.as_ref() == Some(op), "wrong operation")?;
+        self.observe(op)?;
+        self.pending = None;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_can_miss_same_length_edits_but_frozen_blobs_do_not() {
+        let mut repo = Repository::new("refs/heads/main").unwrap();
+        let base = repo.oid("HEAD").unwrap();
+        repo.run(&["config", "--local", "core.hooksPath", "untrusted"])
+            .unwrap();
+        assert_eq!(
+            repo.run(&["config", "--get", "core.hooksPath"]).unwrap(),
+            "/dev/null"
+        );
+        let (dir, commit) = repo.edit(&base, "left", "6\n").unwrap();
+        repo.git(&dir, &["update-index", "--assume-unchanged", "left"])
+            .unwrap();
+        fs::write(dir.join("left"), "7\n").unwrap();
+        assert_eq!(
+            repo.git(&dir, &["status", "--porcelain=v1", "--ignored", "-uall"])
+                .unwrap(),
+            ""
+        );
+        assert_eq!(repo.unchanged(&dir, &commit), Err("workspace drift".into()));
+        assert_eq!(fs::read(dir.join("left")).unwrap(), b"7\n");
+        assert_eq!(repo.oid("refs/heads/main").unwrap(), base);
+        assert_eq!(
+            private_temp(&repo.source()),
+            Err("temporary directory inside repository".into())
+        );
+        let synced = repo.root.path().join("OneDrive");
+        fs::create_dir(&synced).unwrap();
+        assert_eq!(
+            private_temp(&synced),
+            Err("unsafe temporary directory".into())
+        );
+    }
+}

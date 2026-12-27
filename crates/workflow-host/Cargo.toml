@@ -18,8 +18,8 @@ serde_json.workspace = true
 sha2.workspace = true
 getrandom = "0.4"
 tiny_http = "0.12"
+tempfile.workspace = true
 
 [dev-dependencies]
 proptest = { version = "1.6", default-features = false, features = ["std"] }
-tempfile.workspace = true
 rusqlite.workspace = true
