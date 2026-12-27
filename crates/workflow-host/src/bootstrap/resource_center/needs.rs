@@ -130,6 +130,8 @@ impl Center {
             "incompatible"
         } else if !p.ready(at) {
             "offline"
+        } else if !self.admits(p, n.units, n.exclusive) {
+            "busy"
         } else if let Some(id) =
             self.permit_for(j.id, phase, &p.name, &n.action, n.units, (epoch, at))
         {

@@ -192,6 +192,7 @@ pub(super) fn reconcile(
             )?;
             if retry {
                 seat::release(tx, &s, j.run, false)?;
+                super::super::resource_center::release(tx, j)?;
                 s.native = grant;
                 old.state = "queued".into();
                 old.owner = "等待重新核权".into();

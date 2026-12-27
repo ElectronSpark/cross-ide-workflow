@@ -79,6 +79,12 @@ impl Center {
         }
         true
     }
+    pub(super) fn valid_until(&self, id: u64) -> Option<u64> {
+        self.grants
+            .iter()
+            .find(|g| g.id == id)
+            .map(|g| g.scope.until)
+    }
     fn equity(&self, g: &Grant, epoch: &str, at: u64) -> u64 {
         if !self.live(g.id, epoch, at) {
             return 0;
@@ -86,9 +92,13 @@ impl Center {
         self.grants
             .iter()
             .filter(|x| x.scope.parent == Some(g.id) && self.live(x.id, epoch, at))
-            .fold(g.scope.units, |balance, x| {
-                balance.saturating_sub(x.scope.units)
-            })
+            .fold(
+                self.leases
+                    .iter()
+                    .filter(|l| l.state == "held" && l.grant == g.id)
+                    .fold(g.scope.units, |a, l| a.saturating_sub(l.units)),
+                |balance, x| balance.saturating_sub(x.scope.units),
+            )
     }
     pub(super) fn grant(&mut self, s: &Office, mut a: Scope, epoch: &str) -> R<Value> {
         let at = now();

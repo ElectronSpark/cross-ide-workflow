@@ -1,5 +1,7 @@
 //! Resource declarations. Real execution still requires the bound gateway and its seat.
 use super::*;
+mod admission;
+pub(super) use admission::{ready, release, reserve};
 mod grants;
 mod needs;
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,6 +42,7 @@ impl Pool {
 struct Center {
     pools: BTreeMap<String, Pool>,
     events: Vec<Value>,
+    leases: Vec<admission::Lease>,
     grants: Vec<grants::Grant>,
     contracts: Vec<needs::Contract>,
     #[serde(flatten)]
@@ -196,9 +199,13 @@ impl Center {
                 until,
                 evidence,
             } => {
+                let held = self.held(&pool);
                 let p = self.pools.get_mut(&pool).ok_or("请用规范池名")?;
                 if generation != p.generation {
                     return Err("资源代次已变，请复核".into());
+                }
+                if capacity != p.capacity && held > 0 {
+                    return Err("占用未结，禁止改量".into());
                 }
                 if capacity != p.capacity {
                     p.generation = p.generation.checked_add(1).ok_or("代次耗尽")?
@@ -224,6 +231,7 @@ impl Center {
             .values()
             .map(|p| {
                 let mut row = json!(p);
+                row["held"] = json!(self.held(&p.name));
                 row["available"] = json!(p.ready(at));
                 row
             })
@@ -231,7 +239,7 @@ impl Center {
         let head = s.items.iter().find(|j| j.state != "done").map(|j| j.group);
         let gate = s.native.view(epoch, s.paused, head);
         json!({"project":PROJECT,"seat":{"name":SEAT,"capacity":1,"pending":gate["pending"]},
-          "pools":pools,"dependencies":self.dependencies(s,epoch,at),"grants":self.grant_rows(epoch,at),"events":self.events,"version":self.events.len()})
+          "leases":self.leases,"budget":{"remaining":gate["remaining"],"used":gate["used"],"until":gate["until"]},"pools":pools,"dependencies":self.dependencies(s,epoch,at),"grants":self.grant_rows(epoch,at),"events":self.events,"version":self.events.len()})
     }
 }
 

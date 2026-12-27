@@ -32,6 +32,20 @@ fn classify(j: Option<&Job>, paused: bool, allowed: bool, conflict: bool, fault:
     }
 }
 
+fn resource_state<'a>(
+    db: &SqliteLedger,
+    j: Option<&Job>,
+    epoch: &str,
+    code: &'a str,
+) -> R<&'a str> {
+    if code == "ready"
+        && let Some(j) = j
+        && !resource_center::ready(db, j, epoch)?
+    {
+        return Ok("resource");
+    }
+    Ok(code)
+}
 fn advice(code: &str, alarm: bool) -> (&'static str, &'static str, &'static str) {
     match code {
         "idle" => ("已清空", "指挥者", "等待新工单"),
@@ -49,6 +63,7 @@ fn advice(code: &str, alarm: bool) -> (&'static str, &'static str, &'static str)
         "uncertain" => ("原操作待核", "指挥者", "只查原号，禁止补发"),
         "conflict" => ("席位与原单冲突", "维护者", "保留原件，核对票号和预扣"),
         "fault" => ("推进异常", "维护者", "15 秒后原单复查"),
+        "resource" => ("等待资源", "资源管理", "核对所需资源、容量与使用许可"),
         "ready" => ("准备领取", "调度器", "单写事务核权和占席"),
         "running" | "reviewing" if alarm => {
             ("超过 90 秒未交回", "执行者", "核对原进程，禁止重复启动")
@@ -85,6 +100,7 @@ pub(super) fn view(
         seat["state"] == "conflict",
         fault,
     );
+    let code = resource_state(db, j, epoch, code)?;
     let age = j.map_or(0, |j| now().saturating_sub(j.updated));
     let (mut delay, alarm) = next_wake(code, age);
     let until = if code == "uncertain" {
@@ -160,6 +176,7 @@ pub(super) fn drive(
     let j = s.items.iter().find(|j| j.state != "done");
     let ready = j.is_some_and(|job| s.native.ready_for(epoch, job.group));
     let code = classify(j, s.paused, ready, false, false);
+    let code = resource_state(db, j, epoch, code)?;
     if code == "uncertain" && engine::watch_until(db, epoch)?.is_some() {
         return Ok(Some(Duration::from_secs(2)));
     }

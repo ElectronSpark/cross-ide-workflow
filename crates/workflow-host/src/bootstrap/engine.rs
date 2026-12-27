@@ -168,6 +168,7 @@ fn dispatch_checked(tx: &mut dyn Tx, idx: usize, gate: Option<&str>) -> E<Reques
     }
     j.run = next(&mut s).0;
     if let Some(epoch) = gate {
+        super::resource_center::reserve(tx, &s.items[idx], &j, epoch)?;
         let fence = seat::reserve(tx, &s, &j)?;
         s.native.reserve_for(j.run, epoch, j.group)?;
         let budget = s.native.view(epoch, s.paused, Some(j.group));
@@ -255,6 +256,7 @@ fn receive_classified(
     let valid = f.fault.is_empty() && !f.thread.is_empty() && !f.text.trim().is_empty();
     seat::release(tx, &s, j.run, valid)?;
     s.native.settle(j.run, valid)?;
+    super::resource_center::release(tx, &j)?;
     let task = TaskId(j.task);
     let app = Service::new(Borrow(RefCell::new(tx)));
     j.error.clear();
@@ -455,6 +457,7 @@ pub(super) fn pump_epoch(home: &Path, cfg: &Config, db: &SqliteLedger, epoch: &s
         && !j.plan.cancelled
         && j.state == "queued"
         && s.native.ready_for(epoch, j.group)
+        && super::resource_center::ready(db, j, epoch)?
     {
         db.transact(|tx| {
             if !super::command_center::before_dispatch(tx, epoch)? {
