@@ -31,6 +31,7 @@ pub(super) fn project(
     requests: &mut [Value],
     resources: &Value,
     audit_ok: bool,
+    board: &Value,
 ) -> Value {
     let at = now();
     let gate = s.native.view(epoch, s.paused, None);
@@ -57,13 +58,13 @@ pub(super) fn project(
             .flatten()
             .find(|r| r["job"] == j.id)
             .unwrap_or(&Value::Null);
-        next[j.id.to_string()] = hint(s, j, request, row, &gate, at, audit_ok);
+        next[j.id.to_string()] = hint((s, board), j, request, row, &gate, at, audit_ok);
     }
     next
 }
 
 fn hint(
-    s: &Office,
+    (s, board): (&Office, &Value),
     j: &Job,
     r: &Value,
     row: &Value,
@@ -96,8 +97,20 @@ fn hint(
     };
     match j.state.as_str() {
         "done" => {
-            let goal = team::goal(s, j.group);
-            return if goal["closed"] == true {
+            let goal = board["goals"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|g| g["group"] == j.group)
+                .unwrap_or(&Value::Null);
+            return if goal["conflict"] == true {
+                show(
+                    "conflict",
+                    "交付证据冲突",
+                    "指挥者",
+                    "到协作看板核对原关单、设计版本与失效证据",
+                )
+            } else if goal["closed"] == true {
                 show("done", "目标已关闭", "指挥者", "在看板查看签收记录")
             } else if goal["closable"] == true {
                 show(
@@ -105,6 +118,13 @@ fn hint(
                     "待关目标",
                     "指挥者",
                     &format!("到协作看板关闭目标 {}", j.group),
+                )
+            } else if goal["delivery"].is_object() {
+                show(
+                    "coverage",
+                    "基线交付仍有缺口",
+                    "指挥者",
+                    "到协作看板核对本版全部条款和实测凭据",
                 )
             } else {
                 show(

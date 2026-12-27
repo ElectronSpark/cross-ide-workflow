@@ -13,6 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response, Server};
 
+mod registration;
+
 const PAGE: &str = include_str!("../office.html");
 const MAX_BODY: usize = 64 * 1024;
 const WORKERS: usize = 8;
@@ -391,6 +393,7 @@ impl Runtime {
         let mut value = serde_json::to_value(&state).map_err(err)?;
         value.as_object_mut().ok_or("投影失败")?.remove("native");
         value["team"] = super::team::view(db, &state, &hash(token)[..24], cfg)?;
+        value["registration"] = registration::view(&state, &value["team"]);
         value["executor_seat"] = super::engine::executor_seat(db)?;
         value["token"] = json!(token);
         value["mode"] = json!(cfg.mode);

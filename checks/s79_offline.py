@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from s79_inventory import entry, fingerprint, snapshot
+from s79_inventory import BUILD, entry, fingerprint, snapshot
 from s4_web import trial
 
 
@@ -19,7 +19,7 @@ def prepare(where, head, assets):
         (vault/kind).write_bytes(data)
         records.append(entry(kind,kind,data))
     manifest = where / 'manifest.json'
-    manifest.write_text(json.dumps(dict(format=1,build='5.32.0',head=head,assets=records)),encoding='utf8')
+    manifest.write_text(json.dumps(dict(format=1,build=BUILD,head=head,assets=records)),encoding='utf8')
     return manifest,vault
 
 

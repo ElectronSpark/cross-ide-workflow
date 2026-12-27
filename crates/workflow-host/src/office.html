@@ -861,7 +861,9 @@ const views=new Map();
 function viewState() {
   return {name:document.querySelector("[data-page][aria-current=page]")?.dataset.page || "work",
     feedbackTopic:$("topic").value,
-    filter,selected,chosen,commandJob,designId,designRevision,selectedResource,auditFilter,y:scrollY,
+    filter,selected,chosen,commandJob,designId,selectedResource,auditFilter,y:scrollY,
+    // A return link restores the version actually read, even if a new one arrives meanwhile.
+    designRevision:designRevision ?? (Number($("designRevision").value) || null),
     fields:Object.fromEntries(["workSearch","planSearch","phase","commandQuery","designQuery",
       "boardQuery","iteration","resourceQuery","auditType","auditQuery"].map(id=>[id,$(id).value]))};
 }
@@ -907,6 +909,26 @@ function planLink(row) {
   }));
   button.dataset.planId=row.id;
   return button;
+}
+function appendDesignSources(box,row) {
+  const refs=row.source_ids || [];
+  if(refs.length>1) box.append(el("small","同一来源对应多条需求，请按原号选择。"));
+  for(const id of refs) {
+    const record=state.team.design?.records.find(d=>d.id===id);
+    if(!record) {
+      box.append(el("small","需求 #"+id+" 链接已失效。"));
+      continue;
+    }
+    const open=viewButton("需求 #"+id+" · "+record.source,()=>navigate("design",()=>{
+      $("designQuery").value="#"+id;
+      designId=id;
+      designRevision=null;
+      renderDesign();
+      showDetail("design");
+    }));
+    open.dataset.designId=id;
+    box.append(open);
+  }
 }
 let previousCommand=null;
 function commandFor(item,focus) {
@@ -1016,12 +1038,33 @@ function revision(previous) {
   if (previous.reason) details.append(evidence("处理意见",previous.reason));
   return details;
 }
+function registrationReceipt(receipt) {
+  const {label,turn,origin,request,answer,permit,run}=receipt;
+  const ids=[];
+  if(turn && origin) ids.push("原单 #"+origin,"转单记录 #"+turn);
+  if(request) ids.push("申请 #"+request);
+  if(answer) ids.push("答复 #"+answer);
+  if(permit) ids.push("通道许可 #"+permit);
+  if(run) ids.push("最近启动操作 #"+run);
+  const note={
+    "已登记":"建单日志仅说明登记完成，派发仍需核准和启用。",
+    "已核准":"派发申请已获核准，通道待启用。",
+    "已启用":"已核对通道范围。实际启动请查操作记录。",
+    "已启动":"宿主已记录执行进程启动。当前进度和回件见原单。"
+  }[label] || "请核对原件及审批审计。";
+  const row=group("fragment stack tight",group("row",el("strong","办理回执"),badge(label,"info")),
+    el("p",note,"small"));
+  row.id="workRegistration";
+  if(ids.length) row.append(el("small",ids.join(" · ")));
+  return row;
+}
 let detailKey = null;
 function renderWorkDetail(item) {
   const detail = $("workDetail");
   const hint = state.team?.command_center?.next?.[item?.id];
   const guidance = hint?.text || queueGuidance(item);
-  const key = JSON.stringify([item,!!state.team?.resource_center,guidance,state.team?.portfolio?.rows.filter(r=>r.groups.includes(item?.group)).map(r=>r.id)]);
+  const receipt = state.registration?.jobs?.[item?.id];
+  const key = JSON.stringify([item,receipt,!!state.team?.resource_center,guidance,state.team?.portfolio?.rows.filter(r=>r.groups.includes(item?.group)).map(r=>r.id)]);
   if (detailKey === key) return;
   detailKey = key;
   if (!item) {
@@ -1055,6 +1098,7 @@ function renderWorkDetail(item) {
   if (siblings.length > 1) detail.append(el("small","同一目标的第 "+(position+1)+" / "+siblings.length+" 项　"+
     siblings.map(row => "#"+row.id).join(" → ")));
   detail.append(next);
+  if(receipt) detail.append(registrationReceipt(receipt));
   const related=toolsRow();
   if(state.team?.command_center) {
     const button=viewButton("就此单提问与审批",()=>commandFor(item));
@@ -1126,6 +1170,48 @@ function focusApproval(request,activate=false) {
 $("jumpApproval").onclick=()=>revealCommand("approvalActive");
 $("jumpPermit").onclick=()=>revealCommand("permitPanel");
 $("jumpNotices").onclick=()=>revealCommand("noticePanel");
+function implementationQueue() {
+  const cards=[];
+  for(const row of state.team?.design?.records || []) {
+    const v=row.versions.at(-1), scope=v?.implementation;
+    if(!scope) continue;
+    for(const card of scope.cards) {
+      if(["awaiting_approval","expired","revoked","approved"].includes(card.state))
+        cards.push({id:row.id,revision:v.revision,card,readOnly:scope.read_only});
+    }
+  }
+  return cards;
+}
+function openImplementation(entry) {
+  navigate("design",()=>{
+    $("designQuery").value="#"+entry.id;
+    designId=entry.id;
+    designRevision=entry.revision;
+    renderDesign();
+    showDetail("design");
+    const target=Array.from($("designDetail").querySelectorAll("[data-implementation]"))
+      .find(x=>x.dataset.implementation===entry.card.id);
+    if(target) {target.tabIndex=-1;target.focus();target.scrollIntoView({block:"center"});}
+    else result("草案已变更，请核对原需求与版本。");
+  });
+}
+function implementationSummary(box) {
+  const queue=implementationQueue();
+  const pending=queue.filter(q=>q.card.state!=="approved");
+  const ready=queue.filter(q=>q.card.state==="approved");
+  const frozen=pending.filter(q=>q.readOnly);
+  const detail=el("details",null,"revision");
+  detail.id="implementationQueue";
+  detail.open=box.dataset.implementationOpen==="true";
+  detail.ontoggle=()=>{if(detail.isConnected) box.dataset.implementationOpen=String(detail.open)};
+  detail.append(el("summary","待核准实施 "+pending.length+(frozen.length?"（只读 "+frozen.length+"）":"")+" · 待建单 "+ready.length));
+  for(const q of queue){
+    const name=q.readOnly?"只读":q.card.state==="approved"?"待建单":"待核准";
+    detail.append(viewButton(name+" · 需求 #"+q.id+" · "+q.card.id,()=>openImplementation(q)));
+  }
+  if(queue.length) box.append(detail);
+  else box.append(badge("待核准实施 0"));
+}
 function workSummary(model) {
   const box=$("workApprovals");
   box.hidden=!model || !state.items.length;
@@ -1134,11 +1220,12 @@ function workSummary(model) {
   const closed=state.team?.board?.goals.filter(g=>g.closable&&!g.closed)||[];
   const button=(label,entries,action)=>entries.length ? viewButton(label+" "+entries.length,()=>action(entries[0])) : badge(label+" 0");
   box.replaceChildren(
-    button("待我批准",approve,r=>focusApproval(r)),
+    el("small","派发申请"),button("待我批准",approve,r=>focusApproval(r)),
     button("已批准待启用",activate,r=>focusApproval(r,true)),
     button("在途",state.items.filter(j=>["running","reviewing","uncertain"].includes(j.state)),jumpToOrder),
     button("待验收",state.items.filter(j=>j.state==="acceptance"),jumpToOrder),
     button("待关目标",closed,g=>navigate("board",()=>$("plan-target-board-"+g.group)?.scrollIntoView({block:"center"}))));
+  implementationSummary(box);
   const others=active.filter(r=>!["approval","activate"].includes(r.approval));
   if(others.length) box.append(button("其他申请",others,r=>focusApproval(r)));
 }
@@ -1179,6 +1266,74 @@ function setFilter(name) {
 }
 for (const button of all("[data-filter]")) button.onclick = () => setFilter(button.dataset.filter);
 $("workSearch").oninput = ()=>{selected=null;renderQueue()};
+
+function showRegistration(item) {
+  const reg=item.registration;
+  if(!reg) return;
+  const area=$("planDetail");
+  const labels={missing:"未找到原单",conflict:"身份或来源冲突",linked:"已关联",ready:"核对后可关联"};
+  const block=group("stack tight",group("between",el("h3","S7.9 登记核对"),
+      badge(reg.complete?"原号已核齐":reg.add?"待确认关联":"存在缺口",reg.complete?"good":"warn")));
+  block.id="registrationPreview";
+  block.append(el("small","登记身份和清单关联仅供追溯。签收、实施和派发分别查原件。"));
+  for(const row of reg.items) {
+    const ops=toolsRow();
+    const open=(id,label)=>{
+      const job=state.items.find(j=>j.id===id);
+      if(job) ops.append(viewButton(label+" #"+id,()=>jumpToOrder(job)));
+    };
+    if(row.turn) {open(row.id,"工单");open(row.origin,"转单来源");}
+    block.append(record(group("between",el("strong",row.code+" · #"+row.id),badge(labels[row.status],row.status==="linked"?"good":"info")),
+      el("p",row.title,"prose"),el("small","原来源 #"+row.origin+" · 建议 "+row.suggested+" · 前置 "+ids(row.needs)+
+        (row.turn?" · 指令 #"+row.turn:" · 未核实指令")),ops));
+  }
+  if(reg.unexpected.length) block.append(el("p","需先核对已有关联 "+ids(reg.unexpected),"warn"));
+  if(reg.add?.length) block.append(teamButton("确认关联 "+reg.add.length+" 个原目标",()=>teamForm("portfolio","核对清单关联",
+     item.id+" · 新增 "+ids(reg.add)+" · 保留原关联 "+ids(item.groups)+"。本次仅登记关联，不创建、签收或派发工单。",
+     {op:"align",plan:item.id,digest:reg.digest,groups:reg.add},[explanation("关联依据")],"确认关联")));
+  area.append(block);
+}
+
+function showHistoryReview(review) {
+  if(!review) return;
+  const labels={missing:"本条待补证",unlinked:"缺少原登记",conflict:"原件不符",deferred:"变更待复核"};
+  const goals={missing:"缺少原目标",conflict:"原件不符",unlinked:"仍未关联",linked:"关联已变更"};
+  const summary=Object.entries(review.outcomes).map(([k,n])=>(labels[k]||k)+" "+n).join(" · ");
+  const box=group("stack tight",group("between",el("h3","历史验收核对"),
+      badge(review.mode==="pilot"?"试运行对照":"原登记对照","info")),
+    el("strong",review.total+" 项 · "+summary),
+    el("small","依据 docs/design/roadmap.md 的后续核验原号和 s76-validation.md 的登记记录。旧范围单列，签收和关单不抵扣本条。"));
+  box.id="historyReview";
+  for(const row of review.items) {
+    const card=record(group("between",el("strong","需求 #"+row.id+" · 第 "+row.revision+" 版"),badge(labels[row.outcome]||row.outcome,"warn")),
+      el("span",row.source,"mono"),el("small","旧范围　"+row.scope+" · "+row.evidence));
+    card.dataset.followup=row.id;
+    if(row.status==="pending" || row.status==="changed") {
+      const original=state.team.design.records.find(r=>r.id===row.id&&r.source===row.source);
+      const version=original?.versions.find(v=>v.revision===row.revision);
+      if(version) {
+        card.append(el("p",version.criteria,"prose"),toolsRow(viewButton("回查需求 #"+row.id,()=>navigate("design",()=>{
+          $("designQuery").value="#"+row.id;
+          designId=row.id;designRevision=row.revision;
+          renderDesign();showDetail("design");
+        }))));
+      } else card.append(el("small","原登记链接已失效。"));
+    }
+    box.append(card);
+  }
+  const unlinked=review.goals.filter(g=>g.status==="unlinked").length;
+  box.append(el("h3","原未关联目标 · 仍未关联 "+unlinked+" / "+review.goals.length),
+    el("small","按目标原号与内容核对。此处只回查，未关联目标与验收缺口分开计数。"));
+  for(const g of review.goals) {
+    const line=group("between",el("strong","目标 #"+g.id),badge(goals[g.status],"info"));
+    line.dataset.oldGoal=g.id;
+    const item=state.items.find(j=>j.id===g.id&&j.group===g.id);
+    if(item && (g.status==="linked"||g.status==="unlinked"))
+      line.append(viewButton("回查工单 #"+g.id,()=>jumpToOrder(item)));
+    box.append(line);
+  }
+  $("planDetail").append(box);
+}
 
 function renderPlan(resetPhases=false) {
   if (!state) return;
@@ -1242,16 +1397,19 @@ function renderPlan(resetPhases=false) {
   const number=ticketNumber(query);
   const groupId=state.items.find(j=>j.id===number)?.group;
   const rows = data.filter(row => (!phase.value || phase.value === row.phase) &&
-    (number===null ? matches(row,query) : groupId && row.groups?.includes(groupId)));
-  const item = rows.find(row => row.id === chosen) || (!query || rows.length===1 ? rows[0] : null);
-  chosen = item?.id;
+    (number===null ? (matches(row,query)||row.registration?.items.some(x=>matches(x,query)) ||
+      (row.id==="S79B" && portfolio?.history?.items.some(x=>x.source.toLowerCase().includes(query)))) :
+      (groupId && row.groups?.includes(groupId)) || row.registration?.items.some(x=>x.id===number||x.origin===number)));
+  const item = chosen!=null ? rows.find(row => row.id === chosen) : (!query || rows.length===1 ? rows[0] : null);
+  if(item) chosen = item.id;
   show("import",state.mode === "selfhost" && !state.backlog.length);
   text("planMatches","显示 "+rows.length+" / "+data.length+" 项");
   replaceList("plan",rows.map(row => listButton(row.id,row.title,el("span",names[row.progress] || row.phase,"tag info"),row.phase,row.id === chosen,
     () => { chosen = row.id; renderPlan(); showDetail("plan"); })),data.length ? "没有符合条件的条目" : "暂无项目清单");
   if (!item) {
     const empty = state.mode === "selfhost" ? "可导入本版本内置的历史清单快照。" : "试运行模式不导入项目清单。";
-    $("planDetail").replaceChildren(el("p",rows.length ? "请从匹配结果中选择一项。" : data.length ? "请调整阶段或搜索词。" : empty,"empty"));
+    $("planDetail").replaceChildren(el("p",chosen!=null ? "清单 "+chosen+" 链接已失效，请重新选择。" :
+      rows.length ? "请从匹配结果中选择一项。" : data.length ? "请调整阶段或搜索词。" : empty,"empty"));
     return;
   }
   $("planDetail").replaceChildren(
@@ -1262,6 +1420,7 @@ function renderPlan(resetPhases=false) {
   if (portfolio) {
     const tools = toolsRow();
     for (const [op,label] of [["attach","关联目标"],["detach","解除关联"]]) {
+      if(item.registration&&op==="attach") continue;
       const choices = state.team.board.goals.filter(g=>item.groups.includes(g.group)===(op==="detach"))
         .map(g=>[g.group,"#"+g.group+" · "+state.items.find(i=>i.id===g.group)?.title]);
       if (choices.length) tools.append(teamButton(label,()=>teamForm("portfolio",label,
@@ -1274,16 +1433,15 @@ function renderPlan(resetPhases=false) {
       open.dataset.planJob=j.id;
       jumps.append(open);
     }
-    const req=state.team.design?.records.find(d=>d.source==="roadmap/"+item.id);
-    if(req) jumps.append(viewButton("需求 #"+req.id,()=>navigate("design",()=>{
-      $("designQuery").value=req.source;designId=req.id;designRevision=null;renderDesign();showDetail("design");
-    })));
+    appendDesignSources(jumps,item);
     $("planDetail").append(el("strong","关联目标　"+ids(item.groups)),jumps,tools);
+    showRegistration(item);
+    if(item.id==="S79B") showHistoryReview(portfolio.history);
     for(const entry of item.audit) $("planDetail").append(el("small",format(entry.time)+" · "+
       (entry.op==="attach"?"关联":"解除")+" #"+entry.group+" · "+entry.reason,"prose"));
   }
 }
-$("phase").onchange = () => renderPlan();
+$("phase").onchange = () => { chosen=null;renderPlan(); };
 $("planSearch").oninput = () => { chosen=null;renderPlan(); };
 function dispatchStatus(state) {
   const codex = state.team?.gateway?.codex;
@@ -1329,7 +1487,7 @@ function renderHost() {
   text("togglePause",state.paused ? "恢复派发" : "暂停派发");
   text("opsToggle",state.paused ? "恢复" : "暂停");
   text("pauseTitle",state.paused ? "恢复派发" : "暂停派发");
-  text("pauseHelp",state.paused ? "让已批准的工单继续排队执行。" : "保留工单和在途记录。");
+  text("pauseHelp",state.paused ? "恢复后按现有通道授权和资源条件检查队列。" : "保留工单和在途记录。");
   const status = dispatchStatus(state);
   const info = fieldList(["项目",state.project],["运行模式",mode(state.mode)],["派发状态",status],
     ["版本",state.version],["构建",state.build],["进程号",state.pid],["启动时间",format(state.runtime)],
@@ -1359,7 +1517,9 @@ function renderHost() {
       ["最近票号",seat.fence ?? "尚未签发"]).children);
   }
   $("hostFacts").replaceChildren(...info.children);
-  const logs = state.history.map(entry => group("record",el("time",format(entry.time)),el("p",entry.message)));
+  const legacy = state.registration?.legacy || {};
+  const logs = state.history.map(entry => group("record",el("time",format(entry.time)),
+    el("p",Object.hasOwn(legacy,entry.message) ? legacy[entry.message] : entry.message)));
   $("history").replaceChildren(...(logs.length ? logs : [el("p","暂无操作记录","small")]));
 }
 function hasPendingWork() {
@@ -1425,7 +1585,7 @@ function update(snapshot) {
     if (selected != null) renderWorkDetail(data.items.find(item=>item.id === selected));
   }
   if (changed || JSON.stringify(before?.team) !== JSON.stringify(data.team)) renderTeam();
-  if (before?.mode !== data.mode || JSON.stringify(before?.backlog) !== JSON.stringify(data.backlog)) renderPlan(true);
+  if (before?.mode !== data.mode || before?.version !== data.version || JSON.stringify(before?.backlog) !== JSON.stringify(data.backlog)) renderPlan(true);
   else if (changed || JSON.stringify(before?.team) !== JSON.stringify(data.team)) renderPlan();
   if (JSON.stringify(before) !== JSON.stringify(data)) renderHost();
   connection();
@@ -1563,14 +1723,14 @@ $("reconnect").onclick = readStatus;
 
 // A confirmation is tied to the visible attempt. Never submit a changed candidate from a stale dialog.
 const operations = {
-  new: ["新建工单","批准后自动排队，首次退回会自动修订一次。多项任务先写共同要求，再用「- 」逐行列出，最多五项。","批准执行"],
+  new: ["新建工单","登记后进入队列，派发须另行核准并启用通道。首次退回可自动修订一次。多项任务先写共同要求，再用「- 」逐行列出，最多五项。","确认建单"],
   accept: ["接受结果","确认已核对本次候选及独验意见。此操作记录你的验收决定，不会合入或发布。","确认接受"],
   return: ["退回修订","指出未满足的验收标准或具体反例，供修订时核对。","确认退回","退回原因"],
   retry: ["批准重试","请确认原尝试已经结束。重试将按本次修订要求重新调用本机 Codex，可能使用账号额度。","确认重试","核对依据与修订要求"],
   split: ["核对旧版反例归组","仅用于旧宿主将五种不同的独验反例都标记为 REVIEW 的误归并。请先独立核实各次反例。保留原证据和次数，分列后仍需另行核准重试。","确认分列","独立核对依据与五项差异"],
   recover: ["核对原操作","检查原操作是否已有落盘回件。结果不明时仍保持待核，不会补发或强行解锁。","确认核对","原操作核对依据"],
   pause: ["暂停派发","暂停本机项目的后续派发。已开始的操作仍须核对结果。","确认暂停"],
-  resume: ["恢复派发","恢复后，已批准的排队项可继续执行。","确认恢复"],
+  resume: ["恢复派发","恢复后，通道授权仍有效且资源就绪的工单可继续执行。","确认恢复"],
   backup: ["创建备份","将当前项目记录备份到本机，完成后可在运行维护页核对。","确认备份"],
   restart: ["重启服务","本机服务将短暂中断。临时配对将失效，请保留本页重新配对。长期入口会尝试自动重连。","确认重启"],
   stop: ["安全停止","服务停止后不能从本页面启动。请通过原启动入口重新启动，再回来重连。","确认停止"],
@@ -1668,7 +1828,7 @@ function post(url,body,signal) {
   });
 }
 const receipts = {
-  new:"工单已批准，正在读取最新进度。",accept:"已接受本次结果。",return:"已退回，请核对工单状态。",
+  new:"工单已登记，请核对派发申请和通道状态。",accept:"已接受本次结果。",return:"已退回，请核对工单状态。",
   recover:"已提交核对依据，请查看原工单的最新状态。",retry:"已批准重试。",pause:"已暂停新派发。",
   split:"旧反例已分列。工单仍待核对。",
   resume:"已恢复派发。",backup:"已创建备份，可在运行维护页核对。",import:"已导入本版内置快照，未派发工单。",
@@ -3097,19 +3257,73 @@ function boardCard(card,item) {
   }
   return node;
 }
+function showDelivery(delivery, focusGroup) {
+  const {id,revision,digest,expected,covered,missing}=delivery;
+  const box=group("fragment stack",group("between",el("h3","需求 #"+id+" · 第 "+revision+" 版"),
+    badge("交付 "+covered.length+" / "+expected.length,delivery.closable?"good":"warn")),
+    el("p","全版应交条款 · 缺项 "+(missing.join("、")||"无")+"。凭据由主控记录，宿主不执行外部合并、实测或发布。","small"));
+  if(delivery.conflict)box.append(el("p","现有证据与原关闭记录冲突，请复核原件。","notice warn"));
+  const label={pending:"待核定",required:"缺凭据",recorded:"已留证",not_applicable:"不适用"};
+  const labels={integration:"实际集成",verification:"实测",release:"发布"};
+  for(const card of delivery.cards) {
+    const head=el("summary",card.clause+" · "+(card.cancelled?"已取消":card.covered?"已齐":card.group?"待核对":"未建单")+
+      " · "+card.criterion);
+    const body=el("details",null,"revision");
+    body.id="evidence-"+focusGroup+"-"+card.id;
+    body.open=$(body.id)?.open ?? card.group===focusGroup;
+    body.dataset.delivery=card.id;
+    body.append(head,fieldList(["实施决定",card.approval?"#"+card.approval:"未核准"],["验收编号",card.check_id],
+       ["签收",card.signed?"已签收":"待签收"],["签收审计",card.acceptance?"#"+card.acceptance:"无"],["宿主联合原件",card.joint?"已核":"未核"],
+       ...Object.entries(labels).map(([key,name])=>[name,label[card[key]]||"待核对"]),
+       ["适用依据",card.scope?.reason||"待核定"]));
+    const job=card.group&&state.items.find(j=>j.id===card.group);
+    const common={id,revision,digest,card:card.id,group:card.group,check_id:card.check_id};
+    const title="需求 #"+id+" 第 "+revision+" 版 · "+card.id+" → "+card.check_id+" · 原目标 #"+card.group;
+    const actions=toolsRow(viewButton("原草案",()=>openImplementation({id,revision,card})));
+    if(job) actions.append(viewButton("执行单 #"+job.id,()=>jumpToOrder(job)));
+    const enabled=job&&!delivery.read_only&&!card.cancelled;
+    const prompt=(name,label)=>field(name,label,"boolean",{choices:[["","请明确选择"],["true","需要凭据"],["false","不适用"]]});
+    if(enabled&&!card.scope) actions.append(teamButton("核定适用范围",()=>teamForm("board","核定验收层级",title+
+        "\n实测始终需要凭据。适用性一次核定，须说明省略依据。",{...common,op:"delivery_scope"},
+        [prompt("integration","实际集成"),prompt("release","发布"),field("reason","核定依据","long",{limit:500})],"确认范围")));
+    if(enabled&&card.scope&&card.signed) {
+      const stage=Object.keys(labels).find(k=>card[k]==="required");
+      if(stage) actions.append(teamButton("登记"+labels[stage]+"凭据",()=>teamForm("board","登记"+labels[stage]+"凭据",title+
+          "\n操作 "+card.run+" · 第 "+card.attempt+" 次。仅登记已有结果，不触发外部动作。请勿填写机密材料。",
+          {...common,op:"delivery_evidence",stage,attempt:card.attempt,run:card.run},
+          [field("reference","原件定位","text",{limit:200}),field("evidence","实际结果与复核依据","long",{limit:2000})],"确认留证")));
+    }
+    body.append(actions);
+    for(const p of card.proofs||[]) {
+      const proof=record(el("strong",labels[p.stage]+" #"+p.id+" · "+(p.valid?"有效":p.revoked?"已撤回":"前置失效")),
+        fieldList(["原件",p.reference],["依据",p.evidence],["摘要",p.sha256],["时间",format(p.time)]));
+      if(p.revoked)proof.append(el("p","撤回依据　"+p.revoked.reason,"prose"));
+      else if(enabled&&p.valid)proof.append(teamButton("撤回凭据 #"+p.id,()=>teamForm("board","撤回原件 #"+p.id,
+        title+"\n保留原记录，后续依赖凭据需重新核验。",{...common,op:"delivery_revoke",proof:p.id},
+        [field("reason","撤回依据","long",{limit:500})],"确认撤回")));
+      body.append(proof);
+    }
+    box.append(body);
+  }
+  return box;
+}
 function goalRow(goal) {
+  const scope=goal.delivery;
+  const report=scope&&(state.team.board.deliveries||[]).find(d=>d.id===scope.id&&d.revision===scope.revision&&d.digest===scope.digest);
   const count = goal.covered.length, total = goal.expected.length;
-  const line = group("between",el("h3","目标 "+goal.group),badge(goal.closed ? "已关闭" :
-    goal.missing.length ? "有缺口" : goal.integrated ? "已集成" : "待集成",goal.missing.length ? "warn" : "good"));
+  const line = group("between",el("h3","目标 "+goal.group),badge(goal.conflict?"关闭记录待复核":goal.closed ? "已关闭" :
+    goal.missing.length ? "有缺口" : goal.closable ? "待关闭" : "待复核",goal.conflict||goal.missing.length ? "warn" : "good"));
   const meter = el("progress");
   meter.max = total || 1;
   meter.value = count;
   meter.setAttribute("aria-label","目标 "+goal.group+" 覆盖 "+count+" / "+total);
-  const row = record(line,meter,el("p","已覆盖 "+count+" / "+total+" 项 · 缺口 "+ids(goal.missing),"small"));
+  const row = record(line,meter,el("p","已覆盖 "+count+" / "+total+" 项 · 缺口 "+(scope?(goal.missing.join("、")||"无"):ids(goal.missing)),"small"));
   row.id = "plan-target-board-"+goal.group;
-  if (goal.integrated && !goal.closed && !goal.missing.length) {
+  if(report) row.append(showDelivery(report,goal.group));
+  else row.append(el("small",scope?"交付依据失效，暂不能关单。":"旧口径 · 只计已建工单的签收。实际集成、实测和发布须另查原件。"));
+  if (goal.closable && !goal.closed && !goal.conflict && (!scope||report)) {
     row.append(toolsRow(teamButton("关闭目标",() => teamForm("board","关闭目标 "+goal.group,
-      "确认全部条款已覆盖且集成已完成。此操作不发布成果。",{op:"close",group:goal.group},[],"确认关闭"))));
+      (scope?"确认本版全部条款及适用阶段均已留证。":"按原有工单签收口径关闭，不证明外部集成或实测。")+"此操作不发布成果。",{op:"close",group:goal.group},[],"确认关闭"))));
   }
   return row;
 }
@@ -3583,10 +3797,11 @@ function designProposal(item,version,latest) {
   const job = proposal?.job ?? version.job;
   if (job) {
     const order = state.items.find(row => row.id === job);
-    const open = el("button","查看设计工单 #"+job);
-    open.id = "designJob";
-    open.onclick = () => order ? jumpToOrder(order) : page("work");
-    actions.append(open);
+    if (order) {
+      const open = viewButton("查看设计工单 #"+job,()=>jumpToOrder(order));
+      open.id = "designJob";
+      actions.append(open);
+    } else actions.append(el("small","设计工单 #"+job+" 链接已失效。"));
   }
   if (!proposal) {
     if (brief) {
@@ -3684,6 +3899,52 @@ function designDecision(item,version) {
   return group("action between",group("copy",el("h3","签认设计基线"),
     el("p","仅可签认已独验的推荐方案「"+proposal.chosen+"」。改选需修订并重新独验。")),freeze);
 }
+function implementationEntry(item,version,latest,card) {
+  const scope=version.implementation;
+  const labels={unplanned:"未拟稿",awaiting_approval:"待核准",approved:"已核准 · 待建单",expired:"核准已到期",
+    revoked:"核准已撤回",created:"已关联执行单",stale:"已换版",disputed:"签认有争议"};
+  const row=record(group("between",el("h3","条款 "+card.clause),badge(labels[card.state]||"待核对",card.group?"info":"warn")),
+    fieldList(["验收条款",card.criterion],["工单草案",card.id],["实施范围",card.work],
+      ["验收编号",card.check_id],["验证方法",card.test],["预期结果",card.expected],["所需证据",card.evidence]));
+  row.dataset.implementation=card.id;
+  const actions=toolsRow();
+  const job=card.group&&state.items.find(j=>j.id===card.group&&j.group===card.group);
+  if(job) actions.append(viewButton("执行单 #"+job.id,()=>jumpToOrder(job)));
+  else if(card.group) row.append(el("p","缺少原执行单，请核对。","notice warn"));
+  if(card.approval) row.append(el("small","实施决定 #"+card.approval+(card.until?" · 截止 "+format(card.until):"")));
+  if(card.history?.length) {
+    const log=el("details",null,"revision");
+    log.id="implementation-history-"+card.id;
+    log.append(el("summary","核对 "+card.history.length+" 次决定与执行单"));
+    for(const h of card.history) {
+      log.append(fieldList(["核准","#"+h.approval+" · 岗位 "+h.actor+" · "+format(h.time)],["有效至",format(h.until)],
+        ["依据",h.reason],["基线",h.digest],["草案摘要",h.card_digest],
+        ["撤回",h.revoked?"岗位 "+h.revoked.actor+" · "+format(h.revoked.time)+" · "+h.revoked.reason:"无"],
+        ["建单",h.created?"#"+h.created.group+" · "+format(h.created.time):"无"]));
+    }
+    row.append(log);
+  }
+  if(latest && scope && !scope.read_only && !version.disputed && !card.group) {
+    const ref={id:item.id,revision:version.revision,digest:scope.digest,card:card.id};
+    const prompt="需求 #"+ref.id+" · 第 "+ref.revision+" 版 · "+card.id+" → "+card.check_id+
+      "\n"+card.criterion+"\n范围　"+card.work+"\n基线　"+scope.digest;
+    const reason=field("reason","决定依据","long",{limit:500});
+    if(["awaiting_approval","expired","revoked"].includes(card.state)) {
+      actions.append(teamButton("核准实施",()=>teamForm("design","核准本版草案",prompt+
+        "\n核准仅允许按此版本建单。建单、派发和验收分别办理。",{...ref,op:"implement_approve"},
+        [reason,field("until","有效至","date",{value:Date.now()/1000+3600})],"核准本条")));
+    } else if(card.state==="approved"&&card.approval) {
+      const approved={...ref,approval:card.approval};
+      actions.append(teamButton("建立执行单",()=>teamForm("design","按核准原件建单",prompt+
+        "\n实施决定 #"+card.approval+" · 只登记执行单，派发须另行核准。",
+        {...approved,op:"implement_create"},[],"确认建单")),
+        teamButton("撤回核准",()=>teamForm("design","撤回实施决定 #"+card.approval,prompt,
+          {...approved,op:"implement_revoke"},[reason],"确认撤回")));
+    }
+  }
+  if(actions.childNodes.length) row.append(actions);
+  return row;
+}
 function designPlan(item,version,latest) {
   const {baseline,revision,plan} = version;
   const label = "需求 #"+item.id+" · 第 "+revision+" 版";
@@ -3696,22 +3957,18 @@ function designPlan(item,version,latest) {
     return group("action between",group("copy",el("h3","实施与验收计划"),
       el("p","按本版基线生成工单草案和验收步骤，等待另行核准。")),generate);
   }
-  const status = value => badge(value === "awaiting_approval" ? "待核准" : "状态待核","warn");
+  const scope=version.implementation;
   const panel = group("fragment stack",
-    group("between",el("h3","实施与验收计划 · "+plan.cards.length+" 项"),status(plan.state)),
+    group("between",el("h3","实施与验收计划 · "+plan.cards.length+" 项"),badge(scope?.read_only?"只读 · 未开放实施":"逐条核准","info")),
     fieldList(["依据",label+(latest ? " · 最新" : " · 历史只读")],["设计工单","#"+plan.job],
       ["采纳方案",plan.option],["基线摘要",plan.baseline],["排除项",plan.exclude]),
-    el("p","草案未派发。验收步骤和所需证据供核准时检查，尚不代表验收通过。","small"));
+    el("p","基线签认与实施核准分开。下列验收方法是要求，实际进度请查执行单和交付证据。","small"));
   panel.id = "designPlan";
   const covered = new Set(plan.cards.map(card => card.clause));
   const missing = version.criteria.split(/\r?\n/).map(line => line.split("|",1)[0].trim())
     .filter(clause => clause && !covered.has(clause));
   if (missing.length) panel.append(el("p","缺少草案的条款　"+missing.join("、"),"notice warn"));
-  for (const card of plan.cards) {
-    panel.append(record(group("between",el("h3","条款 "+card.clause),status(card.state)),
-      fieldList(["验收条款",card.criterion],["工单草案",card.id],["实施范围",card.work],
-        ["验收编号",card.check_id],["验证方法",card.test],["预期结果",card.expected],["所需证据",card.evidence])));
-  }
+  for (const card of scope?.cards || plan.cards) panel.append(implementationEntry(item,version,latest,card));
   return panel;
 }
 function designImpactReport(item,version,canPreview) {
@@ -3757,19 +4014,21 @@ function designImpactReport(item,version,canPreview) {
   for (let i=changes.length-1;i>=0;i--) panel.append(assessment(changes[i],i));
   return panel;
 }
-function renderDesignDetail(item) {
+function renderDesignDetail(item,empty) {
   const body = $("designBody");
   const history = $("designRevision");
-  show("designHead",!!item);
-  if (!item) {
+  const current = item?.versions.at(-1);
+  const version = designRevision==null ? current : item?.versions.find(v => v.revision === designRevision);
+  show("designHead",!!version);
+  if (!version) {
     history.replaceChildren();
     history.onchange = null;
     $("designRevise").onclick = null;
-    body.replaceChildren(el("p",query("designQuery") ? "调整搜索条件以查看需求。" : "登记首条需求后，可在这里核对验收条款和版本历史。","empty"));
+    delete body.dataset.version;
+    body.replaceChildren(el("p",designId!=null ? "需求 #"+designId+(designRevision==null?"":" 第 "+designRevision+" 版")+" 链接已失效，请重新选择。" :
+      empty || (query("designQuery") ? "调整搜索条件以查看需求。" : "登记首条需求后，可在这里核对验收条款和版本历史。"),"empty"));
     return;
   }
-  const current = item.versions.at(-1);
-  const version = item.versions.find(v => v.revision === designRevision) || current;
   const latest = version === current;
   const versionKey = item.id+"/"+version.revision;
   const expanded = body.dataset.version === versionKey ?
@@ -3797,12 +4056,31 @@ function renderDesignDetail(item) {
     evidence("需求",version.need),evidence("排除项",version.exclude),
     group("fragment stack tight",el("h3","可测验收条款"),criteria)
   );
-  const linked=state.team.portfolio?.rows.find(r=>"roadmap/"+r.id===item.source);
-  if(linked) body.append(toolsRow(planLink(linked),el("small","关联目标 "+ids(linked.groups)+" · 仅追溯，实施结果不代表设计签认。")));
+  const linked=(state.team.portfolio?.rows || []).filter(r=>r.source_ids?.includes(item.id));
+  if(linked.length>1) body.append(el("p","来源对应多条清单，请按原始编号选择。","notice warn"));
+  if(!linked.length && item.source.startsWith("roadmap/"))
+    body.append(el("small","当前清单未找到对应来源，请核对原编号与导入记录。"));
+  for(const row of linked)
+    body.append(toolsRow(planLink(row),el("small","关联目标 "+ids(row.groups)+" · 仅追溯，实施结果不代表设计签认。")));
   if (version.reason) body.append(evidence("修订理由",version.reason));
   if (version.proposal || !version.baseline) body.append(designProposal(item,version,latest));
   if (version.disputed || version.baseline || (latest && version.proposal)) body.append(designDecision(item,version));
   if (version.plan || (latest && version.baseline && !version.disputed)) body.append(designPlan(item,version,latest));
+  const report=state.team.board?.deliveries?.find(d=>d.id===item.id && d.revision===version.revision);
+  if(report) {
+    const tools=toolsRow();
+    for(const card of report.cards.filter(c=>c.group)) {
+      tools.append(viewButton("核对 "+card.clause+" · 目标 #"+card.group,()=>navigate("board",()=>{
+        $("iteration").value="";
+        $("boardQuery").value="#"+card.group;
+        renderBoard();
+        $("plan-target-board-"+card.group)?.scrollIntoView({block:"center"});
+      })));
+    }
+    body.append(group("fragment stack",group("between",el("h3","全版交付依据"),
+      badge(report.conflict?"依据冲突":report.covered.length+" / "+report.expected.length+" 条已齐",report.closable?"good":"warn")),
+      el("p","按签认条款核对，未建单和缺凭据均保留在缺项中。缺项　"+(report.missing.join("、")||"无"),"prose"),tools));
+  }
   const canPreview = latest && !version.disputed && version.baseline?.digest &&
     version.plan?.baseline === version.baseline.digest;
   if (canPreview || version.impact || version.changes?.length) body.append(designImpactReport(item,version,canPreview));
@@ -3822,11 +4100,11 @@ function renderDesign() {
     return;
   }
   const term = query("designQuery");
-  const exact = /^#([0-9]+)$/.exec($("designQuery").value.trim());
-  const rows = records.filter(row => exact ? row.id === Number(exact[1]) :
+  const exact = ticketNumber($("designQuery").value);
+  const rows = records.filter(row => exact!==null ? row.id === exact :
     matches({id:row.id,source:row.source},term) || row.versions.some(({title,need,exclude,criteria,reason}) =>
       matches({title,need,exclude,criteria,reason},term))).reverse();
-  const item = rows.find(row => row.id === designId) || rows[0];
+  const item = designId!=null ? rows.find(row => row.id === designId) : (!term || rows.length===1 ? rows[0] : null);
   if (item && item.id !== designId) {
     designId = item.id;
     designRevision = null;
@@ -3834,18 +4112,19 @@ function renderDesign() {
   text("designMatches","显示 "+rows.length+" / "+records.length+" 条需求");
   replaceList("design",rows.map(row => {
     const current = row.versions.at(-1);
-    return listButton("#"+row.id,current.title,badge("第 "+current.revision+" 版"),row.source,row.id === designId,
+    return listButton("#"+row.id,current?.title || "版本缺失",badge(current ? "第 "+current.revision+" 版" : "待核对"),row.source,
+      row.id===designId && row.versions.some(v=>designRevision==null || v.revision===designRevision),
       () => {
-        if (designId !== row.id) designRevision = null;
+        if (designId !== row.id || !row.versions.some(v=>v.revision===designRevision)) designRevision = null;
         designId = row.id;
         renderDesign();
         showDetail("design");
       });
   }),term ? "没有符合条件的需求" : "暂无需求");
-  renderDesignDetail(item);
+  renderDesignDetail(item,rows.length>1 ? "匹配多条需求，请按来源和原号选择。" : "");
 }
 $("designCreate").onclick = () => designEditor();
-$("designQuery").oninput = renderDesign;
+$("designQuery").oninput = () => { designId=designRevision=null;renderDesign(); };
 
 // S7.7. Only the host decides admission. Index the current snapshot without mutating it.
 let selectedResource = null;

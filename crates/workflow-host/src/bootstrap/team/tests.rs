@@ -115,7 +115,7 @@ fn d1_cancel_carry_and_correction_preserve_history() {
     assert!(send(&db, 1, "board", 14, v + 4, &json!({"op":"close","group":1})).is_err());
     drop(db);
     let db = open(&home).unwrap();
-    let state = project(&Office::snapshot(&db).unwrap());
+    let state = db.transact(|tx| board_view(tx, &Office::get(tx)?)).unwrap();
     assert_eq!(state["goals"][0]["missing"], json!([1, 2]));
     assert_eq!(state["links"][0]["reason"], "出现相同断言");
     assert_eq!(state["links"][0]["correction"], "成因不同");

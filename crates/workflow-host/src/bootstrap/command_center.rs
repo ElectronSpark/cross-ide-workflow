@@ -100,6 +100,14 @@ struct Center {
     extra: std::collections::BTreeMap<String, Value>,
 }
 
+pub(super) fn transfers(tx: &dyn Tx) -> Result<Vec<Value>, Error> {
+    let center = load(tx)?;
+    if !audit::valid(tx, &center)? {
+        return Ok(Vec::new());
+    }
+    Ok(center.turns)
+}
+
 pub(super) fn recovery_operations(tx: &dyn Tx) -> Result<Vec<Value>, Error> {
     Ok(load(tx)?.operations)
 }
@@ -184,7 +192,13 @@ fn load(tx: &dyn Tx) -> Result<Center, Error> {
 
 #[cfg(test)]
 pub(super) fn view(tx: &dyn Tx, s: &Office, epoch: &str) -> Result<Value, Error> {
-    project(tx, s, epoch, &resource_center::view(tx, s, epoch)?)
+    project(
+        tx,
+        s,
+        epoch,
+        &resource_center::view(tx, s, epoch)?,
+        &team::board_view(tx, s)?,
+    )
 }
 
 pub(super) fn project(
@@ -192,6 +206,7 @@ pub(super) fn project(
     s: &Office,
     epoch: &str,
     resources: &Value,
+    board: &Value,
 ) -> Result<Value, Error> {
     let center = load(tx)?;
     let audit = audit::project(tx, &center, s)?;
@@ -204,6 +219,7 @@ pub(super) fn project(
         &mut requests,
         resources,
         audit["ok"] == true,
+        board,
     );
     Ok(
         json!({"turns":center.turns,"requests":requests,"bundles":bundles,"answers":center.answers,"permits":center.permits,"notices":notices,"unread":unread,"audit":audit,"next":next}),
@@ -395,7 +411,8 @@ pub(super) fn apply(
         Some("ask") => {
             let (mut requests, _) = routing::project(&c, &team::decisions(tx)?);
             let resources = resource_center::view(tx, s, epoch)?;
-            let next = progress::project(&c, s, epoch, &mut requests, &resources, true);
+            let board = team::board_view(tx, s)?;
+            let next = progress::project(&c, s, epoch, &mut requests, &resources, true, &board);
             converse(&mut c, s, b, &next)
         }
         _ => converse(&mut c, s, b, &Value::Null),
@@ -453,7 +470,7 @@ mod tests {
             ..Default::default()
         });
         let mut c = Center::default();
-        let next = progress::project(&c, &state, "a", &mut [], &Value::Null, true);
+        let next = progress::project(&c, &state, "a", &mut [], &Value::Null, true, &Value::Null);
         converse(
             &mut c,
             &mut state,

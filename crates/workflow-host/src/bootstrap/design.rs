@@ -1,7 +1,8 @@
-//! Controller-only, versioned design records. No write to the execution queue.
+//! Controller-only designs. Implementation decisions never rewrite a signed plan.
 use super::*;
 mod baseline;
 mod impact;
+mod implementation;
 mod options;
 mod plan;
 use std::collections::BTreeSet;
@@ -235,6 +236,9 @@ fn load(tx: &dyn Tx) -> Result<Register, Error> {
 
 pub(super) fn view(tx: &dyn Tx, s: &Office) -> Result<Value, Error> {
     let book = load(tx)?;
+    let decisions = implementation::load(tx)?;
+    let at = now();
+    let mut pending = 0;
     let mut view = serde_json::to_value(&book).map_err(|_| Error::InvalidData)?;
     for (i, r) in book.records.iter().enumerate() {
         let mut prior_disputed = false;
@@ -247,6 +251,11 @@ pub(super) fn view(tx: &dyn Tx, s: &Office) -> Result<Value, Error> {
             let row = &mut view["records"][i]["versions"][k];
             row["brief"] = json!(brief);
             let disputed = v.baseline.is_some() && baseline::validate(s, v).is_err();
+            if v.baseline.is_some() || v.plan.is_some() || decisions.contains(r.id, v.revision) {
+                let projection = decisions.view(r, v, s, at);
+                pending += implementation::pending(&projection);
+                row["implementation"] = projection;
+            }
             let prior = k.checked_sub(1).and_then(|index| r.versions.get(index));
             impact::project(row, prior, v, prior_disputed, disputed);
             prior_disputed = disputed;
@@ -261,7 +270,34 @@ pub(super) fn view(tx: &dyn Tx, s: &Office) -> Result<Value, Error> {
             }
         }
     }
+    view["pending_implementation"] = json!(pending);
     Ok(view)
+}
+
+pub(super) fn check_call(bytes: &[u8]) -> R<()> {
+    implementation::check_call(bytes)
+}
+
+/// Coverage always starts at the signed clauses, even before a plan or a job exists.
+pub(super) fn implementation_scope(
+    tx: &dyn Tx,
+    s: &Office,
+    id: u64,
+    revision: u64,
+) -> Result<R<Value>, Error> {
+    let book = load(tx)?;
+    let decisions = implementation::load(tx)?;
+    let mut found = book.records.iter().filter(|r| r.id == id);
+    let Some(r) = found.next() else {
+        return Ok(Err("缺少设计原件".into()));
+    };
+    let Some(v) = r.versions.last() else {
+        return Ok(Err("缺少设计版本".into()));
+    };
+    if found.next().is_some() || revision != v.revision || revision != r.versions.len() as u64 {
+        return Ok(Err("请核对唯一的当前设计版本".into()));
+    }
+    Ok(decisions.scope(r, v, s, now()))
 }
 
 fn change(data: &mut Register, s: &mut Office, b: &Value) -> R<Value> {
@@ -302,6 +338,12 @@ fn change(data: &mut Register, s: &mut Office, b: &Value) -> R<Value> {
 }
 
 pub(super) fn apply(tx: &mut dyn Tx, s: &mut Office, b: &Value) -> Result<R<Value>, Error> {
+    if b["op"]
+        .as_str()
+        .is_some_and(|op| op.starts_with("implement_"))
+    {
+        return implementation::apply(tx, s, b);
+    }
     let mut data = load(tx)?;
     let reply = change(&mut data, s, b);
     if reply.as_ref().is_ok_and(|value| value["unchanged"] != true) {

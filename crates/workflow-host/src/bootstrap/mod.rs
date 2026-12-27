@@ -25,7 +25,7 @@ mod team;
 mod web;
 
 const PROJECT: &str = "workflow-35";
-const BUILD: &str = "5.32.0";
+const BUILD: &str = "5.33.0";
 const ORDER_FLOOR: &[u8] = b"1+order";
 // Resource layout 1 with a reader requirement. A 5.25 reader would silently
 // discard a seat withdrawal and could permit an obsolete decision to pass.
@@ -131,7 +131,12 @@ struct Office {
     items: Vec<Job>,
     history: Vec<Log>,
     backlog: Vec<Value>,
-    #[serde(alias = "serial_s77", alias = "serial_s79")]
+    #[serde(
+        alias = "serial_s77",
+        alias = "serial_s79",
+        alias = "serial_s79_delivery",
+        alias = "serial_s79_stages"
+    )]
     serial: u64,
     issue: String,
 }
@@ -152,6 +157,16 @@ fn needs_trust_reader(tx: &dyn Tx) -> Result<bool, Error> {
     }
     Ok(false)
 }
+// A partial restore must not erase a decision or silently turn new goals into legacy ones.
+fn delivery_floor(tx: &dyn Tx) -> Result<(bool, bool), Error> {
+    let decisions = tx.get("office", "implementation")?.is_some();
+    let evidence = tx.get("office", "delivery")?.is_some();
+    if !decisions && evidence {
+        return Err(Error::InvalidData);
+    }
+    Ok((decisions, evidence))
+}
+
 impl Office {
     fn log(&mut self, m: impl Into<String>) {
         self.history.insert(
@@ -168,9 +183,12 @@ impl Office {
         let raw: Value = serde_json::from_slice(&data).map_err(|_| Error::InvalidData)?;
         let floor = tx.get("office", "resource_schema")?;
         let trust = needs_trust_reader(tx)?;
-        if raw.get("serial_s79").is_some() != trust
-            || raw.get("serial_s77").is_some() != (floor.is_some() && !trust)
-            || (trust && floor.is_none())
+        let (delivery, stages) = delivery_floor(tx)?;
+        if raw.get("serial_s79_stages").is_some() != stages
+            || raw.get("serial_s79_delivery").is_some() != (delivery && !stages)
+            || raw.get("serial_s79").is_some() != (trust && !delivery)
+            || raw.get("serial_s77").is_some() != (floor.is_some() && !trust && !delivery)
+            || ((trust || delivery) && floor.is_none())
             || floor
                 .as_deref()
                 .is_some_and(|f| f != b"1" && f != ROSTER_FLOOR && f != ORDER_FLOOR)
@@ -201,7 +219,9 @@ impl Office {
         let tagged = tx.get("office", "resource_schema")?.is_some();
         let mut data = serde_json::to_value(&*self).map_err(|_| Error::InvalidData)?;
         let trust = needs_trust_reader(tx)?;
+        let (delivery, stages) = delivery_floor(tx)?;
         if tagged
+            || delivery
             || trust
             || tx.get("office", "resource_center")?.is_some()
             || tx.buckets()?.iter().any(|b| b.starts_with("office-group/"))
@@ -212,7 +232,16 @@ impl Office {
             let fields = data.as_object_mut().ok_or(Error::InvalidData)?;
             let serial = fields.remove("serial").ok_or(Error::InvalidData)?;
             fields.insert(
-                if trust { "serial_s79" } else { "serial_s77" }.into(),
+                if stages {
+                    "serial_s79_stages"
+                } else if delivery {
+                    "serial_s79_delivery"
+                } else if trust {
+                    "serial_s79"
+                } else {
+                    "serial_s77"
+                }
+                .into(),
                 serial,
             );
         }
@@ -424,5 +453,47 @@ pub fn run(a: Vec<String>) -> R<()> {
             Ok(())
         }
         _ => Err("未知命令或缺少参数".into()),
+    }
+}
+
+#[cfg(test)]
+mod delivery_reader_tests {
+    use super::*;
+    use workflow_store::MemoryLedger;
+
+    #[test]
+    fn partial_delivery_restore_is_never_legacy() {
+        let original = MemoryLedger::default();
+        let checkpoint = original
+            .transact(|tx| {
+                let mut s = Office::default();
+                tx.put("office", "implementation", b"{}".to_vec())?;
+                s.put(tx)?;
+                assert_eq!(Office::get(tx)?, s);
+                tx.put("office", "delivery", b"{}".to_vec())?;
+                assert!(Office::get(tx).is_err());
+                s.put(tx)?;
+                assert_eq!(Office::get(tx)?, s);
+                tx.get("office", "v1")?.ok_or(Error::InvalidData)
+            })
+            .unwrap();
+        for retained in [
+            vec![],
+            vec!["implementation"],
+            vec!["delivery"],
+            vec!["implementation", "delivery"],
+        ] {
+            let db = MemoryLedger::default();
+            db.transact(|tx| {
+                tx.put("office", "v1", checkpoint.clone())?;
+                tx.put("office", "resource_schema", b"1".to_vec())?;
+                for key in &retained {
+                    tx.put("office", key, b"{}".to_vec())?;
+                }
+                assert_eq!(Office::get(tx).is_ok(), retained.len() == 2);
+                Ok(())
+            })
+            .unwrap();
+        }
     }
 }

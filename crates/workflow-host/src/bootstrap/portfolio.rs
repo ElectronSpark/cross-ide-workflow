@@ -1,6 +1,9 @@
 //! Read-only plan overlay and explicit references to real goals. No dispatch side effects.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
+mod delta;
+mod history;
+mod sources;
 
 #[derive(Serialize, Deserialize, Default)]
 struct Links {
@@ -86,8 +89,44 @@ fn load(tx: &dyn Tx) -> Result<Links, Error> {
         .map(Option::unwrap_or_default)
 }
 
+pub(super) fn check_alignment(bytes: &[u8]) -> R<()> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        body: Alignment,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Alignment {
+        op: String,
+        plan: String,
+        groups: Vec<u64>,
+        digest: String,
+        reason: String,
+    }
+    let Envelope { body } = serde_json::from_slice(bytes).map_err(|_| "清单字段重复或格式错误")?;
+    if body.op != "align"
+        || !body.plan.starts_with("S79")
+        || body.groups.contains(&0)
+        || body.digest.len() != 64
+        || body.reason.trim().is_empty()
+    {
+        return Err("清单确认内容无效".into());
+    }
+    Ok(())
+}
+
 pub(super) fn apply(tx: &mut dyn Tx, s: &Office, b: &Value) -> Result<R<Value>, Error> {
     let mut links = load(tx)?;
+    if b["op"] == "align" {
+        let Some(reason) = b["reason"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.chars().count() <= 512)
+        else {
+            return Ok(Err("请填写关联依据".into()));
+        };
+        return delta::reconcile(tx, s, &mut links, b, reason);
+    }
     let (Some(plan), Some(group)) = (b["plan"].as_str(), b["group"].as_u64()) else {
         return Ok(Err("请指定清单项与目标".into()));
     };
@@ -104,6 +143,9 @@ pub(super) fn apply(tx: &mut dyn Tx, s: &Office, b: &Value) -> Result<R<Value>, 
         return Ok(Err("请填写依据，最多 512 字".into()));
     };
     let ids = links.active.entry(plan.to_owned()).or_default();
+    if plan.starts_with("S79") && b["op"] == "attach" {
+        return Ok(Err("请先逐项核对来源和原号，再按预览关联".into()));
+    }
     match b["op"].as_str() {
         Some("attach") if ids.insert(group) => {}
         Some("detach") if ids.remove(&group) => {}
@@ -120,11 +162,20 @@ pub(super) fn apply(tx: &mut dyn Tx, s: &Office, b: &Value) -> Result<R<Value>, 
     Ok(Ok(json!({"plan":plan,"group":group})))
 }
 
-pub(super) fn view(tx: &dyn Tx, s: &Office, board: &Value) -> Result<Value, Error> {
+pub(super) fn view(
+    tx: &dyn Tx,
+    s: &Office,
+    board: &Value,
+    design: &Value,
+    mode: &str,
+) -> Result<Value, Error> {
     let links = load(tx)?;
+    let history = history::view(s, &links, design, mode)?;
     let mut rows = catalog(s);
+    sources::index(tx, &mut rows)?;
     let goals = board["goals"].as_array().ok_or(Error::InvalidData)?;
     let mut linked = BTreeSet::new();
+    let turns = command_center::transfers(tx)?;
     for row in &mut rows {
         let id = row["id"].as_str().ok_or(Error::InvalidData)?;
         let groups = links.active.get(id).cloned().unwrap_or_default();
@@ -143,8 +194,17 @@ pub(super) fn view(tx: &dyn Tx, s: &Office, board: &Value) -> Result<Value, Erro
             &flags.iter().collect::<Vec<_>>(),
         );
         let audit: Vec<_> = links.history.iter().filter(|r| r["plan"] == id).collect();
+        let preview = delta::preview(id, &groups, s, &turns)?;
+        if !preview.is_null() {
+            if preview["complete"] != true && !groups.is_empty() {
+                row["progress"] = json!("conflict");
+            }
+            row["registration"] = preview;
+        }
         row["audit"] = json!(audit);
-        row["progress"] = json!(state);
+        if row["progress"] != "conflict" {
+            row["progress"] = json!(state);
+        }
         row["groups"] = json!(groups);
     }
     let unlinked: Vec<_> = goals
@@ -158,7 +218,7 @@ pub(super) fn view(tx: &dyn Tx, s: &Office, board: &Value) -> Result<Value, Erro
         .filter(|r| rows.iter().any(|row| row["id"] == r["id"]))
         .count();
     Ok(
-        json!({"rows":rows,"unlinked":unlinked,"unfinished":s.items.iter().filter(|j|j.state!="done").count(),
+        json!({"rows":rows,"unlinked":unlinked,"history":history,"unfinished":s.items.iter().filter(|j|j.state!="done").count(),
         "snapshot":{"source":"docs/design/bootstrap.json","version":BUILD,
             "total":built_in.len(),"existing":existing,"added":if s.backlog.is_empty() {built_in.len()-existing} else {0},
             "incremental":rows.len()-s.backlog.len()}}),

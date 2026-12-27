@@ -223,6 +223,31 @@ fn verify_integration(tx: &dyn Tx, prefix: &str, last: &Job, basis: &[(TaskId, u
     Ok(())
 }
 
+// A single implementation job has its own host plan. Its joint object only
+// proves the host's acceptance transaction, never a working-tree integration.
+pub(in crate::bootstrap) fn delivery_joint(tx: &dyn Tx, job: &Job) -> E<bool> {
+    if job.state != "done" || job.id != job.group || job.task == 0 {
+        return Ok(false);
+    }
+    let prefix = format!("{PREFIX}{}/", job.group);
+    let check = || {
+        let key = format!("{:020}", job.task);
+        let item: Item = fact(tx, &format!("{prefix}items"), &key)?;
+        if item.task() != TaskId(job.task)
+            || fact::<Value>(tx, "scope", &key)? != json!([1, job.id, item.task()])
+        {
+            return Err(Error::StaleVersion);
+        }
+        verify_stage(tx, job, &item)?;
+        verify_integration(tx, &prefix, job, &[(item.task(), item.version())])
+    };
+    match check() {
+        Ok(()) => Ok(true),
+        Err(Error::InvalidData | Error::MissingEvidence | Error::StaleVersion) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 fn verify_private(tx: &mut dyn Tx, s: &Office, jobs: &[Job]) -> E<()> {
     let head = &jobs[0];
     let group = head.group;

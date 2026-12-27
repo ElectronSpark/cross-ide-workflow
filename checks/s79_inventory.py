@@ -19,7 +19,8 @@ from s4_web import trial
 from verify_snapshot import verify
 
 
-BUILD = '5.32.0'
+BUILD = re.search(r'const BUILD: &str = "([0-9.]+)"',
+    (Path(__file__).resolve().parents[1]/'crates/workflow-host/src/bootstrap/mod.rs').read_text('utf8')).group(1)
 DETAIL = 'pilot-job-body-never-print'
 
 

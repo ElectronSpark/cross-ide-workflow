@@ -2,6 +2,7 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use workflow_application::team::{Clause, coverage, decisions::Decisions, inbox::Inbox};
+mod delivery;
 mod registry;
 pub(super) use registry::{Reviewer, reviewer};
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -45,7 +46,7 @@ fn column(j: &Job) -> &str {
         _ => "hold",
     }
 }
-pub(super) fn goal(s: &Office, group: u64) -> Value {
+fn goal(s: &Office, group: u64) -> Value {
     let jobs: Vec<_> = s.items.iter().filter(|j| j.group == group).collect();
     let expected: BTreeSet<_> = jobs.iter().map(|p| p.id).collect();
     let clauses: Vec<_> = jobs
@@ -56,14 +57,14 @@ pub(super) fn goal(s: &Office, group: u64) -> Value {
             valid_signed: j.state == "done" && j.binding.is_some() && !j.candidate.is_empty(),
         })
         .collect();
-    // 原宿主最后一次签收必在同一事务内完成集成，否则整笔回滚。
+    // 旧目标沿用宿主签收口径，不对工作树、发布等外部事实作判断。
     let integrated = !jobs.is_empty() && jobs.iter().all(|j| j.state == "done");
     let (missing, closable) = coverage(&expected, &clauses, integrated);
     let covered: Vec<_> = expected.difference(&missing).collect();
     json!({"group":group,"expected":expected,"covered":covered,"missing":missing,
         "integrated":integrated,"closable":closable,"closed":s.board.closed.contains(&group)})
 }
-fn project(s: &Office) -> Value {
+fn project(tx: &dyn Tx, s: &Office, design: &Value) -> Result<Value, Error> {
     let cards: Vec<_> = s
         .items
         .iter()
@@ -80,7 +81,32 @@ fn project(s: &Office) -> Value {
         .filter(|p| p.id == p.group)
         .map(|j| goal(s, j.group))
         .collect();
-    json!({"cards":cards,"goals":goals,"links":s.board.links})
+    let mut board = json!({"cards":cards,"goals":goals,"links":s.board.links});
+    delivery::decorate(tx, s, design, &mut board)?;
+    Ok(board)
+}
+pub(super) fn board_view(tx: &dyn Tx, s: &Office) -> Result<Value, Error> {
+    project(tx, s, &design::view(tx, s)?)
+}
+fn close(tx: &dyn Tx, s: &mut Office, b: &Value) -> Result<R<Value>, Error> {
+    let Ok(group) = positive(b, "group") else {
+        return Ok(Err("请核对目标编号".into()));
+    };
+    // Recompute the same coverage seen on the board inside the write transaction.
+    let mut view = board_view(tx, s)?;
+    let Some(goal) = view["goals"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .find(|g| g["group"] == group && g["closable"] == true && g["conflict"] != true)
+    else {
+        return Ok(Err("目标仍有缺口或证据无效".into()));
+    };
+    if !s.board.closed.insert(group) {
+        return Ok(Err("目标已关闭".into()));
+    }
+    goal["closed"] = json!(true);
+    Ok(Ok(goal.take()))
 }
 fn positive(v: &Value, k: &str) -> R<u64> {
     v[k].as_u64()
@@ -98,13 +124,6 @@ fn board(s: &mut Office, b: &Value) -> R<Value> {
     let ordered = s.has_order();
     let op = short(b, "op")?;
     match op.as_str() {
-        "close" => {
-            let g = positive(b, "group")?;
-            if goal(s, g)["closable"] != true || !s.board.closed.insert(g) {
-                return Err("目标仍有缺口、未集成或已关闭".into());
-            }
-            Ok(goal(s, g))
-        }
         "link" => {
             let from = positive(b, "from")?;
             let to = positive(b, "to")?;
@@ -272,12 +291,8 @@ impl Team {
     }
     fn view(&self, s: &Office, actor: u64) -> Value {
         let time = now();
-        let mut data = json!({"version":s.revision,"actor":actor,"inbox":self.inbox.view(actor,time),
-            "decisions":self.decisions.view(actor,time)});
-        if actor == 1 {
-            data["board"] = project(s);
-        }
-        data
+        json!({"version":s.revision,"actor":actor,"inbox":self.inbox.view(actor,time),
+            "decisions":self.decisions.view(actor,time)})
     }
 }
 pub(super) fn decisions(tx: &dyn Tx) -> Result<Value, Error> {
@@ -290,10 +305,11 @@ pub(super) fn view(db: &SqliteLedger, s: &Office, epoch: &str, cfg: &Config) -> 
         let mut v=team.view(s,1);
         v["repair_verifiers"]=json!(registry::available(tx, &team.inbox, epoch)?);
         v["planning"]=planning::view(s,epoch);
-        v["portfolio"]=portfolio::view(tx,s,&v["board"])?;
         v["design"]=design::view(tx,s)?;
+        v["board"]=project(tx,s,&v["design"])?;
+        v["portfolio"]=portfolio::view(tx,s,&v["board"],&v["design"],&cfg.mode)?;
         v["resource_center"]=resource_center::view(tx,s,epoch)?;
-        v["command_center"]=command_center::project(tx,s,epoch,&v["resource_center"])?;
+        v["command_center"]=command_center::project(tx,s,epoch,&v["resource_center"], &v["board"])?;
         let head=resource_center::select(tx,s,epoch)?.map(|i|s.items[i].group);
         v["gateway"]=json!({"epoch":epoch,"codex":s.native.view(epoch,s.paused,head),
             "routes":team.routes.view_at(now(),epoch,s.paused),
@@ -496,7 +512,11 @@ fn handle(
                 if actor == antigravity::ACTOR && !t.inbox.active(actor) {
                     return Ok(Err("请核对本岗启用状态".into()));
                 }
-                let mut data = t.view(&Office::get(tx)?, actor);
+                let s = Office::get(tx)?;
+                let mut data = t.view(&s, actor);
+                if actor == 1 {
+                    data["board"] = board_view(tx, &s)?;
+                }
                 let jobs = resource_center::assigned(tx, actor, epoch)?;
                 if !jobs.is_empty() {
                     data["repair_checks"] = json!(jobs);
@@ -533,8 +553,18 @@ fn handle(
     {
         return Err("非主控岗位".into());
     }
-    if cmd.area == "planning" {
+    let delivery = cmd.area == "board"
+        && cmd.body["op"]
+            .as_str()
+            .is_some_and(|op| op.starts_with("delivery_"));
+    if delivery {
+        delivery::check_call(bytes)?;
+    } else if cmd.area == "planning" {
         planning::check_call(bytes)?;
+    } else if cmd.area == "design" {
+        design::check_call(bytes)?;
+    } else if cmd.area == "portfolio" && cmd.body["op"] == "align" {
+        portfolio::check_alignment(bytes)?;
     } else if cmd.area == "gateway" {
         gateway::check_call(bytes)?;
     } else if cmd.area == "command_center" {
@@ -581,6 +611,8 @@ fn handle(
         } else {
             match cmd.area.as_str() {
                 "planning" => planning::apply(tx, &mut s, &cmd.body, epoch)?,
+                "board" if delivery => delivery::apply(tx, &s, &cmd.body)?,
+                "board" if cmd.body["op"] == "close" => close(tx, &mut s, &cmd.body)?,
                 "board" => board(&mut s, &cmd.body),
                 "portfolio" => portfolio::apply(tx, &s, &cmd.body)?,
                 "design" => design::apply(tx, &mut s, &cmd.body)?,
@@ -601,7 +633,7 @@ fn handle(
         if reply.as_ref().is_ok_and(|value| {
             !matches!(
                 cmd.area.as_str(),
-                "design" | "command_center" | "resource_center"
+                "design" | "command_center" | "resource_center" | "portfolio"
             ) || value["unchanged"] != true
         }) {
             if !matches!(

@@ -15,7 +15,7 @@ use workflow_application::{
     flow::{Lane, Preflight, Revision, Waiting},
 };
 mod contexts;
-pub(super) use contexts::verify_groups;
+pub(super) use contexts::{delivery_joint, verify_groups};
 mod identities;
 mod recovery;
 pub(super) use recovery::watch_until;
@@ -622,7 +622,7 @@ fn enqueue(s: &mut Office, d: &Input) -> E<()> {
             ..Default::default()
         });
     }
-    s.log(format!("目标 {group} · 已批准 {} 项", parts.len()));
+    s.log(format!("目标 {group} · 已登记 {} 项", parts.len()));
     Ok(())
 }
 fn user_action(app: &App, s: &mut Office, d: &Input) -> E<()> {
