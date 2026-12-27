@@ -56,6 +56,80 @@ pub(super) fn for_job<'a>(tx: &'a mut dyn Tx, s: &Office, id: u64) -> E<App<'a>>
     Ok(Service::new(Group(RefCell::new(View { tx, prefix }))))
 }
 
+// The operation on the Web card changes after preflight and on sealed retries.
+// Use the original, immutable candidate envelope, never reseal the card's text.
+fn frozen_candidate(tx: &dyn Tx, j: &Job, digest: [u8; 32]) -> E<()> {
+    use std::fmt::Write;
+    let mut key = String::with_capacity(64);
+    for byte in digest {
+        write!(key, "{byte:02x}").unwrap();
+    }
+    let raw = tx.get("objects", &key)?.ok_or(Error::MissingEvidence)?;
+    if Sha256::digest(&raw)[..] != digest {
+        return Err(Error::InvalidData);
+    }
+    let (header, text) = std::str::from_utf8(&raw)
+        .ok()
+        .and_then(|v| v.split_once('\n'))
+        .ok_or(Error::InvalidData)?;
+    let run = header
+        .strip_prefix(&format!("office/{}/", j.id))
+        .and_then(|v| v.strip_suffix("/candidate"))
+        .and_then(|v| v.parse::<u64>().ok())
+        .ok_or(Error::InvalidData)?;
+    if run == 0 || run > j.run || text != j.candidate || text.trim().is_empty() {
+        return Err(Error::StaleVersion);
+    }
+    Ok(())
+}
+
+pub(super) fn validate_work(tx: &mut dyn Tx, s: &Office, j: &Job) -> E<()> {
+    if j.state != "queued"
+        || j.task == 0
+        || j.run > s.serial
+        || j.author.is_empty()
+        || s.items.iter().find(|p| p.id == j.id) != Some(j)
+    {
+        return Err(Error::StaleVersion);
+    }
+    let app = for_job(tx, s, j.id)?;
+    let plan = app.progress(ADMIN)?;
+    let task = TaskId(j.task);
+    if !plan.rows.iter().map(|r| r.scope).eq(s
+        .items
+        .iter()
+        .filter(|p| p.group == j.group)
+        .map(|p| p.id))
+        || !plan
+            .rows
+            .iter()
+            .any(|r| r.scope == j.id && r.task == Some(task) && r.wait == Waiting::Review)
+    {
+        return Err(Error::StaleVersion);
+    }
+    let project = app.inspect()?;
+    let item = project.get(task).ok_or(Error::UnknownTask)?;
+    let c = item.history().last().ok_or(Error::MissingEvidence)?;
+    if c.author != WORKER.actor || c.revision != item.revision() {
+        return Err(Error::StaleVersion);
+    }
+    match (j.phase.as_str(), j.binding) {
+        ("check", None) if j.reviewer.is_empty() && c.reviews.is_empty() => {}
+        ("review", Some(b)) if !j.reviewer.is_empty() && j.reviewer != j.author => {
+            if b.task != task
+                || b.revision != c.revision
+                || b.digest != c.digest
+                || b.seat != Seat::Blind
+                || app.packet(judge(b.reviewer), Some(b.context), task, b.branch)? != b
+            {
+                return Err(Error::StaleVersion);
+            }
+        }
+        _ => return Err(Error::StaleVersion),
+    }
+    frozen_candidate(tx, j, c.digest)
+}
+
 fn local_flow_key(key: &str) -> bool {
     matches!(key, "plan" | "supervision")
 }
@@ -128,6 +202,64 @@ mod tests {
     use workflow_store::MemoryLedger;
 
     #[test]
+    fn precharge_rejects_mismatched_task_candidate_and_review_branch() -> E<()> {
+        let db = MemoryLedger::default();
+        db.transact(|tx| {
+            let mut s = Office::default();
+            enqueue(
+                &mut s,
+                &Input {
+                    title: "A".into(),
+                    detail: "A".into(),
+                    ..Input::default()
+                },
+            )?;
+            s.native
+                .apply(
+                    &json!({"op":"codex_budget","version":0,"limit":3,
+                        "until":now()+600,"evidence":"fixture"}),
+                    "test",
+                    now(),
+                    &[1],
+                )
+                .unwrap();
+            s.put(tx)
+        })?;
+        for (text, thread) in [("first\nsecond", "author"), ("CLEAN", "reviewer")] {
+            let req = db.transact(|tx| dispatch_checked(tx, 0, Some("test")))?;
+            db.transact(|tx| {
+                receive(
+                    tx,
+                    0,
+                    &ResultFile {
+                        run: req.run,
+                        text: text.into(),
+                        thread: thread.into(),
+                        fault: String::new(),
+                    },
+                )
+            })?;
+            db.transact(|tx| {
+                let original = Office::get(tx)?;
+                validate_work(tx, &original, &original.items[0])?;
+                let mut wrong = original.clone();
+                wrong.items[0].task += 1;
+                assert!(validate_work(tx, &wrong, &wrong.items[0]).is_err());
+                let mut wrong = original.clone();
+                wrong.items[0].candidate.push('!');
+                assert!(validate_work(tx, &wrong, &wrong.items[0]).is_err());
+                if text == "CLEAN" {
+                    let mut wrong = original;
+                    wrong.items[0].binding.as_mut().unwrap().branch.0 += 1;
+                    assert!(validate_work(tx, &wrong, &wrong.items[0]).is_err());
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn legacy_review_keeps_its_task_when_another_group_claims() -> E<()> {
         let db = MemoryLedger::default();
         let mut s = Office::default();
@@ -146,6 +278,10 @@ mod tests {
             let app = Service::new(Group(RefCell::new(View { tx, prefix: None })));
             let mut first = s.items[0].clone();
             lease(&app, &s, &mut first)?;
+            first.run = next(&mut s).0;
+            first.attempt = 1;
+            first.author = "author".into();
+            first.candidate = "A".into();
             let task = TaskId(first.task);
             let project = app.inspect()?;
             let item = project.get(task).ok_or(Error::UnknownTask)?;
@@ -178,6 +314,7 @@ mod tests {
             Ok(())
         })?;
         db.transact(|tx| {
+            validate_work(tx, &s, &s.items[0])?;
             for (id, expected) in [(1, Waiting::Review), (2, Waiting::Active)] {
                 let report = for_job(tx, &s, id)?.progress(ADMIN)?;
                 assert_eq!(report.rows.len(), 1);

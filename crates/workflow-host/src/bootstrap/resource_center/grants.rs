@@ -57,7 +57,7 @@ impl Center {
             })
             .map(|g| g.id)
     }
-    fn live(&self, id: u64, epoch: &str, at: u64) -> bool {
+    pub(super) fn live(&self, id: u64, epoch: &str, at: u64) -> bool {
         let mut next = Some(id);
         while let Some(n) = next {
             let Some(g) = self.grants.iter().find(|g| g.id == n) else {

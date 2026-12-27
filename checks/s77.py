@@ -21,7 +21,7 @@ def pool(name, capacity=1, online=True, **extra):
 
 
 def catalog(p):
-    assert p.status()['version']=='5.20.0'
+    assert p.status()['version']=='5.21.0'
     assert not model(p)['pools']
     plan=p.status()['team']['portfolio']['rows']
     assert len([r for r in plan if r['id'].startswith('S77')])==10
@@ -137,6 +137,8 @@ def timed(p):
     assert len(c['leases'])==1 and c['consumed']==c['version']
     print('E: deadline once with browser closed')
 
+from s77_recovery import expired,sealed
+
 # scenarios
 
 
@@ -144,5 +146,5 @@ if __name__=='__main__':
     exe,fixture=(Path(s).resolve(strict=True) for s in sys.argv[1:])
     if not __debug__ or exe==fixture or MARKER.encode('ascii') not in fixture.read_bytes():
         raise SystemExit('Requires checks/s7_fixture.rs and assertions')
-    for example in [catalog,delegation,dependency,admission,wake,wake_check,timed]:
+    for example in [catalog,delegation,dependency,admission,wake,wake_check,timed,expired,sealed]:
         trial(exe,fixture,sha256(exe.read_bytes()).hexdigest(),example)

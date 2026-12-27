@@ -162,6 +162,7 @@ fn dispatch_checked(tx: &mut dyn Tx, idx: usize, gate: Option<&str>) -> E<Reques
         j.state = "running".into();
         j.owner = "Codex · 执行".into();
     } else {
+        contexts::validate_work(tx, &s, &j)?;
         j.state = "reviewing".into();
         j.owner = if j.phase == "check" {
             "Codex · 无材料自检"
@@ -260,7 +261,16 @@ fn receive_classified(
     let valid = f.fault.is_empty() && !f.thread.is_empty() && !f.text.trim().is_empty();
     seat::release(tx, &s, j.run, valid)?;
     s.native.settle(j.run, valid)?;
-    super::resource_center::release(tx, &j)?;
+    super::resource_center::release(
+        tx,
+        &j,
+        match &delivery {
+            Delivery::OnTime => "on_time",
+            Delivery::Late => "late",
+            Delivery::Manual(_) => "manual",
+            Delivery::Sealed => "sealed",
+        },
+    )?;
     let task = TaskId(j.task);
     let app = contexts::for_job(tx, &s, j.id)?;
     j.error.clear();

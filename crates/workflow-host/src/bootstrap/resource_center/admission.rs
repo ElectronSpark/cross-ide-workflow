@@ -22,7 +22,9 @@ pub(super) struct Lease {
     pub(super) grant: u64,
     pub(super) units: u64,
     exclusive: bool,
-    fence: u64,
+    pub(super) fence: u64,
+    #[serde(default)]
+    pub(super) end: String,
     pub(super) epoch: String,
     pub(super) until: u64,
     pub(super) state: String,
@@ -86,7 +88,8 @@ pub(in crate::bootstrap) fn reserve(
             exclusive: r["exclusive"] == true,
             fence: c.leases.len() as u64 + 1,
             epoch: epoch.into(),
-            until,
+            until: until.min(at.saturating_add(300)),
+            end: String::new(),
             state: "held".into(),
         });
     }
@@ -96,7 +99,7 @@ pub(in crate::bootstrap) fn reserve(
     );
     c.save(tx)
 }
-pub(in crate::bootstrap) fn release(tx: &mut dyn Tx, j: &Job) -> Result<(), Error> {
+pub(in crate::bootstrap) fn release(tx: &mut dyn Tx, j: &Job, source: &str) -> Result<(), Error> {
     let mut c = Center::load(tx)?;
     let mut changed = false;
     for l in c.leases.iter_mut().filter(|l| l.run == j.run) {
@@ -108,13 +111,17 @@ pub(in crate::bootstrap) fn release(tx: &mut dyn Tx, j: &Job) -> Result<(), Erro
         {
             return Err(Error::StaleVersion);
         }
+        l.end = source.into();
         l.state = "released".into();
         changed = true;
     }
     if !changed {
         return Ok(());
     }
-    c.event("release", &json!({"job":j.id,"phase":j.phase,"run":j.run}));
+    c.event(
+        "release",
+        &json!({"job":j.id,"phase":j.phase,"run":j.run,"source":source}),
+    );
     c.save(tx)
 }
 #[cfg(test)]

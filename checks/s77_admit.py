@@ -46,7 +46,14 @@ def admission(p):
             assert row['generation'] == row['version'] == row['attempt'] == 1
             assert row['fence'] > 0 and row['until'] > 0
 
+    original = model(p)['leases']
+    fences = [r['fence'] for r in original]
+    extension = max(r['until'] for r in original)+60
+    send(p,'renew',409,run=run,fences=fences[::-1],until=extension)
+    send(p,'renew',409,run=run,fences=fences,until=extension+600)
+    send(p,'renew',run=run,fences=fences,until=extension)
     held = model(p)
+    assert held['leases']==[dict(row,until=extension) for row in original]
     verify_pair(held['leases'], run, 'work', 'held')
     assert {r['name']: r['held'] for r in held['pools']} == {'builder': 2, 'device': 1}
     send(p, 'status', 409, pool='device', generation=1, capacity=2,

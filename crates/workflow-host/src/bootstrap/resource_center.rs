@@ -4,6 +4,8 @@ mod admission;
 pub(super) use admission::{ready, release, reserve};
 mod grants;
 mod needs;
+mod recovery;
+pub(super) use recovery::can_replace;
 mod wakeup;
 use std::collections::{BTreeMap, BTreeSet};
 pub(super) use wakeup::{delay, drain, position, select};
@@ -56,6 +58,11 @@ struct Center {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Change {
+    Renew {
+        run: u64,
+        fences: Vec<u64>,
+        until: u64,
+    },
     ResumeAt {
         pool: String,
         generation: u64,
@@ -170,6 +177,7 @@ impl Center {
     }
     fn edit(&mut self, change: Change, s: &Office, pilot: bool, epoch: &str) -> R<Value> {
         match change {
+            Change::Renew { run, fences, until } => self.renew(s, epoch, run, fences, until),
             Change::ResumeAt {
                 pool,
                 generation,
@@ -256,7 +264,7 @@ impl Center {
         let head = self.choose(s, epoch).map(|i| s.items[i].group);
         let gate = s.native.view(epoch, s.paused, head);
         json!({"project":PROJECT,"seat":{"name":SEAT,"capacity":1,"pending":gate["pending"]},
-          "consumed":self.cursor["event"],"resumes":self.resumes,"leases":self.leases,"budget":{"remaining":gate["remaining"],"used":gate["used"],"until":gate["until"]},"pools":pools,"dependencies":self.dependencies(s,epoch,at),"grants":self.grant_rows(epoch,at),"events":self.events,"version":self.events.len()})
+          "consumed":self.cursor["event"],"resumes":self.resumes,"recovery":self.recovery(s,epoch,at),"leases":self.leases,"budget":{"remaining":gate["remaining"],"used":gate["used"],"until":gate["until"]},"pools":pools,"dependencies":self.dependencies(s,epoch,at),"grants":self.grant_rows(epoch,at),"events":self.events,"version":self.events.len()})
     }
 }
 

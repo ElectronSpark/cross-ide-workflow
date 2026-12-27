@@ -182,7 +182,8 @@ pub(super) fn reconcile(
             let allowed = !s.paused
                 && !j.plan.held
                 && !j.plan.cancelled
-                && grant.retry_sealed(j.run, epoch, j.group);
+                && grant.retry_sealed(j.run, epoch, j.group)
+                && super::super::resource_center::can_replace(tx, &s, idx, &grant, epoch)?;
             let retry = recovery_action(same, owns, "sealed_unstarted", allowed) == "retry_once";
             operation(
                 tx,
@@ -192,7 +193,7 @@ pub(super) fn reconcile(
             )?;
             if retry {
                 seat::release(tx, &s, j.run, false)?;
-                super::super::resource_center::release(tx, j)?;
+                super::super::resource_center::release(tx, j, "sealed")?;
                 s.native = grant;
                 old.state = "queued".into();
                 old.owner = "等待重新核权".into();
