@@ -7,8 +7,9 @@ def maintenance(p):
     from s7_native import quiet
     from s77_wake import _queued
 
-    p.issue(4)
-    p.issue(5)
+    for actor in (4, 5):
+        p.team(1, 'inbox_role', role=actor, active=True, groups=['maintenance'])
+        p.issue(actor)
     spec = dict(name='build', capacity=1, unit='slot', revision=1, evidence='fixture inventory')
     send(p, 'discover', 409, actor=4, **spec)
     send(p, 'discover', **spec)
@@ -26,11 +27,14 @@ def maintenance(p):
     def fault(cause, note):
         send(p, 'fault', pool='build', generation=1, cause=cause, evidence=note)
 
+    tickets = {}
+
     def repair(number, note):
-        send(p, 'repair', id=number, verifier=4, evidence=note)
+        tickets[number] = send(p, 'repair', id=number, verifier=4, evidence=note)['ticket']
 
     def verify(number, passed, note, actor=4, want=200):
-        send(p, 'verify_repair', want, actor=actor, id=number, passed=passed, evidence=note)
+        send(p, 'verify_repair', want, actor=actor, id=number, ticket=tickets[number],
+             passed=passed, evidence=note)
 
     def no_launch():
         state = quiet(p, 0)

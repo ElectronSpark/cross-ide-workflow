@@ -1,4 +1,10 @@
 use super::*;
+mod identity_tests;
+mod receipt_tests;
+
+fn session(n: u64) -> String {
+    format!("00000000-0000-4000-8000-{n:012x}")
+}
 
 #[test]
 fn assignment_only_goes_to_a_work_packet_before_self_check() {
@@ -21,10 +27,10 @@ fn stale_retry_cannot_retry_new_run_with_same_attempt() {
     let (_temp, c, db) = setup();
     send(&db, &c, 1, "new", 0, 0).unwrap();
     let w = launch(&db, 0);
-    finish(&db, 0, &w, "候选", "a");
+    finish(&db, 0, &w, "候选", &session(1));
 
     let r = launch(&db, 0);
-    finish(&db, 0, &r, "CONTAMINATED", "b");
+    finish(&db, 0, &r, "CONTAMINATED", &session(2));
     let bytes = serde_json::to_vec(&json!({
         "op": "retry",
         "request": "f".repeat(36),
@@ -37,7 +43,7 @@ fn stale_retry_cannot_retry_new_run_with_same_attempt() {
 
     send(&db, &c, 2, "retry", 1, 1).unwrap();
     let r2 = launch(&db, 0);
-    finish(&db, 0, &r2, "CONTAMINATED", "c");
+    finish(&db, 0, &r2, "CONTAMINATED", &session(3));
     assert_ne!(r.run, r2.run);
 
     let before = Office::snapshot(&db).unwrap();
@@ -138,10 +144,10 @@ fn finish(db: &SqliteLedger, i: usize, r: &Request, text: &str, thread: &str) {
 }
 fn cycle(db: &SqliteLedger, i: usize, status: &str) {
     let work = launch(db, i);
-    finish(db, i, &work, "候选", &format!("author{}", work.run));
+    finish(db, i, &work, "候选", &session(work.run));
     let check = launch(db, i);
     assert!(!check.prompt.contains("约束"));
-    let thread = format!("judge{}", check.run);
+    let thread = session(check.run);
     finish(db, i, &check, "CLEAN", &thread);
     let review = launch(db, i);
     assert_eq!(review.resume, thread);
@@ -155,15 +161,9 @@ fn legacy_misgroup_requires_explicit_split_then_separate_retry() {
     send(&db, &c, 1, "new", 0, 0).unwrap();
     for n in 1..=5 {
         let w = launch(&db, 0);
-        finish(
-            &db,
-            0,
-            &w,
-            &format!("修订 {n}"),
-            &format!("worker{}", w.run),
-        );
+        finish(&db, 0, &w, &format!("修订 {n}"), &session(w.run));
         let pre = launch(&db, 0);
-        let judge = format!("blind{}", pre.run);
+        let judge = session(pre.run);
         finish(&db, 0, &pre, "CLEAN", &judge);
         let review = launch(&db, 0);
         let old = ResultFile {
@@ -172,8 +172,17 @@ fn legacy_misgroup_requires_explicit_split_then_separate_retry() {
             text: format!("RETURN\n反例 {n}"),
             fault: String::new(),
         };
-        db.transact(|tx| receive_classified(tx, 0, &old, |_| "REVIEW".into(), Delivery::OnTime))
-            .unwrap();
+        db.transact(|tx| {
+            receive_classified(
+                tx,
+                0,
+                &old,
+                |_| "REVIEW".into(),
+                Delivery::OnTime,
+                &Value::Null,
+            )
+        })
+        .unwrap();
         if (2..5).contains(&n) {
             send(&db, &c, n, "retry", 1, n).unwrap();
         }
@@ -217,22 +226,22 @@ fn contaminated_review_gets_no_packet() {
     let (_temp, c, db) = setup();
     send(&db, &c, 1, "new", 0, 0).unwrap();
     let r = launch(&db, 0);
-    finish(&db, 0, &r, "绝密候选", "a");
-    for (i, text, who) in [(2, "CONTAMINATED", "b"), (3, "CLEAN", "a")] {
+    finish(&db, 0, &r, "绝密候选", &session(1));
+    for (i, text, who) in [(2, "CONTAMINATED", session(2)), (3, "CLEAN", session(1))] {
         let check = launch(&db, 0);
         assert!(!check.prompt.contains("绝密候选"));
-        finish(&db, 0, &check, text, who);
+        finish(&db, 0, &check, text, &who);
         let s = Office::snapshot(&db).unwrap();
         assert!(s.items[0].binding.is_none());
         assert_eq!(s.items[0].state, "blocked");
         send(&db, &c, i, "retry", 1, 1).unwrap();
     }
     let check = launch(&db, 0);
-    finish(&db, 0, &check, "CLEAN", "new");
+    finish(&db, 0, &check, "CLEAN", &session(3));
     let r = launch(&db, 0);
-    assert_eq!(r.resume, "new");
+    assert_eq!(r.resume, session(3));
     assert!(r.prompt.contains("绝密候选"));
-    finish(&db, 0, &r, "PASS\n入侵", "a");
+    finish(&db, 0, &r, "PASS\n入侵", &session(1));
     assert_eq!(Office::snapshot(&db).unwrap().items[0].state, "blocked");
 }
 #[test]
@@ -295,7 +304,24 @@ fn expire_operation(db: &SqliteLedger) {
     .unwrap();
 }
 
-fn simulated_worker(home: &Path, req: &Request) -> PathBuf {
+fn simulated_worker(home: &Path, db: &SqliteLedger, req: &Request) -> PathBuf {
+    db.transact(|tx| {
+        let s = Office::get(tx)?;
+        let j = s.items.iter().find(|j| j.run == req.run).unwrap();
+        operation(
+            tx,
+            j,
+            "launched",
+            json!({
+                "wrapper":true,"started_sha256":recovery::digest(b"137\n")
+            }),
+        )
+    })
+    .unwrap();
+    original_files(home, req)
+}
+
+fn original_files(home: &Path, req: &Request) -> PathBuf {
     let dir = home.join("runs").join(req.run.to_string());
     fs::create_dir(&dir).unwrap();
     save(&dir.join("input.json"), &serde_json::to_vec(req).unwrap()).unwrap();
@@ -347,7 +373,7 @@ fn audit_rolls_back_with_reservation_and_receipt_and_keeps_the_original_phase() 
     assert_eq!(reserved[0]["facts"]["remaining"], 3);
     let file = ResultFile {
         run: work.run,
-        thread: "synthetic-identity".into(),
+        thread: session(1),
         text: "synthetic-private-result".into(),
         fault: String::new(),
     };
@@ -369,6 +395,7 @@ fn audit_rolls_back_with_reservation_and_receipt_and_keeps_the_original_phase() 
         format!("{:x}", Sha256::digest(file.text.as_bytes()))
     );
     assert!(!events[1].to_string().contains("synthetic-"));
+    assert!(!events[1].to_string().contains(&file.thread));
     assert_eq!(Office::snapshot(&db).unwrap().items[0].phase, "check");
 }
 
@@ -434,9 +461,9 @@ fn invalid_preflight_identity_is_never_automatically_or_manually_bound() {
     let home = temp.path().join("pilot");
     send(&db, &c, 1, "new", 0, 0).unwrap();
     let work = launch(&db, 0);
-    finish(&db, 0, &work, "candidate", "author");
+    finish(&db, 0, &work, "candidate", &session(1));
     let check = launch(&db, 0);
-    let dir = simulated_worker(&home, &check);
+    let dir = simulated_worker(&home, &db, &check);
     let corrupted = json!({"run":check.run,"text":"CLEAN","thread":"bad","fault":""});
     save(
         &dir.join("result.json"),
@@ -461,7 +488,7 @@ fn late_original_collected_once_even_while_paused() {
     let home = temp.path().join("pilot");
     send(&db, &c, 1, "new", 0, 0).unwrap();
     let r = launch(&db, 0);
-    let dir = simulated_worker(&home, &r);
+    let dir = simulated_worker(&home, &db, &r);
     expire_operation(&db);
     let drive = || super::super::scheduler::drive(&home, &c, &db, "test").unwrap();
     let wait = Some(std::time::Duration::from_secs(2));
@@ -478,9 +505,13 @@ fn late_original_collected_once_even_while_paused() {
     assert!(s.paused);
     assert_eq!(s.items[0].candidate, "late");
     let events = audit_run(&db, r.run);
-    assert_eq!(events.len(), 3);
-    assert_eq!(events[1]["event"], "uncertain");
-    assert_eq!(events[2]["facts"]["source"], "late");
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[2]["event"], "uncertain");
+    assert_eq!(events[3]["facts"]["source"], "late");
+    assert_eq!(
+        events[3]["facts"]["result_sha256"],
+        recovery::digest(&late_reply(r.run))
+    );
     assert_eq!(s.items[0].phase, "check");
     assert_eq!(s.native.pending(), None);
     assert_eq!(executor_seat(&db).unwrap()["state"], "free");
@@ -508,7 +539,7 @@ fn malformed_or_unbound_late_data_cannot_be_replaced_to_trigger_recovery() {
         let home = temp.path().join("pilot");
         send(&db, &c, 1, "new", 0, 0).unwrap();
         let r = launch(&db, 0);
-        let dir = simulated_worker(&home, &r);
+        let dir = simulated_worker(&home, &db, &r);
         expire_operation(&db);
         pump(&home, &c, &db).unwrap();
         let file = dir.join("result.json");
@@ -620,13 +651,13 @@ fn seat_is_atomic_with_budget_and_each_real_dispatch_phase() {
         db.transact(|tx| workflow_application::resources::check_handover(tx))
             .is_err()
     );
-    finish(&db, 0, &work, "候选", "worker");
+    finish(&db, 0, &work, "候选", &session(1));
     let check = dispatch(0).unwrap();
     assert_eq!(executor_seat(&db).unwrap()["fence"], 2);
-    finish(&db, 0, &check, "CLEAN", "blind");
+    finish(&db, 0, &check, "CLEAN", &session(2));
     let review = dispatch(0).unwrap();
     assert_eq!(executor_seat(&db).unwrap()["fence"], 3);
-    finish(&db, 0, &review, "PASS\n依据", "blind");
+    finish(&db, 0, &review, "PASS\n依据", &session(2));
     send(&db, &c, 2, "accept", 1, 1).unwrap();
     assert_eq!(
         audit_run(&db, review.run).last().unwrap()["event"],
@@ -658,8 +689,7 @@ fn stale_epoch_keeps_seat_until_original_receipt_even_when_paused() {
     let request = db
         .transact(|tx| dispatch_checked(tx, 0, Some("old")))
         .unwrap();
-    let dir = home.join("runs").join(request.run.to_string());
-    fs::create_dir(&dir).unwrap();
+    let dir = simulated_worker(&home, &db, &request);
     let receipt = json!({"run":request.run,"text":"候选","thread":"00000000-0000-4000-8000-000000000abc","fault":""});
     save(
         &dir.join("result.json"),
@@ -690,13 +720,13 @@ fn stale_epoch_keeps_seat_until_original_receipt_even_when_paused() {
     assert_eq!(free["fence"], 1);
     assert_eq!(Office::snapshot(&db).unwrap().items[0].phase, "check");
     let events = audit_run(&db, request.run);
-    assert_eq!(events.len(), 3);
-    assert_eq!(events[1]["facts"]["same_epoch"], false);
-    assert_eq!(events[2]["facts"]["source"], "manual");
+    assert_eq!(events.len(), 4);
+    assert_eq!(events[2]["facts"]["same_epoch"], false);
+    assert_eq!(events[3]["facts"]["source"], "manual");
 }
 
 #[test]
-fn legacy_run_can_settle_but_orphaned_new_seat_blocks_dispatch() {
+fn synthetic_legacy_settlement_cannot_clear_an_orphaned_new_seat() {
     let (temp, c, db) = setup();
     send(&db, &c, 1, "new", 0, 0).unwrap();
     grant_calls(&db, "one");
@@ -709,7 +739,7 @@ fn legacy_run_can_settle_but_orphaned_new_seat_blocks_dispatch() {
     })
     .unwrap();
     assert_eq!(executor_seat(&db).unwrap()["state"], "legacy");
-    finish(&db, 0, &old, "候选", "worker");
+    finish(&db, 0, &old, "候选", &session(1));
     let events = audit_run(&db, old.run);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["event"], "receipt");

@@ -18,13 +18,14 @@ mod engine;
 mod gateway;
 mod planning;
 mod portfolio;
+pub mod recovery;
 mod resource_center;
 mod scheduler;
 mod team;
 mod web;
 
 const PROJECT: &str = "workflow-35";
-const BUILD: &str = "5.31.0";
+const BUILD: &str = "5.32.0";
 const ORDER_FLOOR: &[u8] = b"1+order";
 // Resource layout 1 with a reader requirement. A 5.25 reader would silently
 // discard a seat withdrawal and could permit an obsolete decision to pass.
@@ -130,9 +131,26 @@ struct Office {
     items: Vec<Job>,
     history: Vec<Log>,
     backlog: Vec<Value>,
-    #[serde(alias = "serial_s77")]
+    #[serde(alias = "serial_s77", alias = "serial_s79")]
     serial: u64,
     issue: String,
+}
+// Once durable evidence exists, a pre-S7.9 reader must never be able to
+// process a receipt or grant using the old identity semantics.
+fn needs_trust_reader(tx: &dyn Tx) -> Result<bool, Error> {
+    if let Some(v) = tx.get("office", "receipt_version")? {
+        return if v == b"1" {
+            Ok(true)
+        } else {
+            Err(Error::InvalidData)
+        };
+    }
+    for key in ["review_sessions", "seat_registry"] {
+        if tx.get("office", key)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 impl Office {
     fn log(&mut self, m: impl Into<String>) {
@@ -149,7 +167,10 @@ impl Office {
         let data = tx.get("office", "v1")?.ok_or(Error::InvalidData)?;
         let raw: Value = serde_json::from_slice(&data).map_err(|_| Error::InvalidData)?;
         let floor = tx.get("office", "resource_schema")?;
-        if raw.get("serial_s77").is_some() != floor.is_some()
+        let trust = needs_trust_reader(tx)?;
+        if raw.get("serial_s79").is_some() != trust
+            || raw.get("serial_s77").is_some() != (floor.is_some() && !trust)
+            || (trust && floor.is_none())
             || floor
                 .as_deref()
                 .is_some_and(|f| f != b"1" && f != ROSTER_FLOOR && f != ORDER_FLOOR)
@@ -179,7 +200,9 @@ impl Office {
         }
         let tagged = tx.get("office", "resource_schema")?.is_some();
         let mut data = serde_json::to_value(&*self).map_err(|_| Error::InvalidData)?;
+        let trust = needs_trust_reader(tx)?;
         if tagged
+            || trust
             || tx.get("office", "resource_center")?.is_some()
             || tx.buckets()?.iter().any(|b| b.starts_with("office-group/"))
         {
@@ -188,7 +211,10 @@ impl Office {
             }
             let fields = data.as_object_mut().ok_or(Error::InvalidData)?;
             let serial = fields.remove("serial").ok_or(Error::InvalidData)?;
-            fields.insert("serial_s77".into(), serial);
+            fields.insert(
+                if trust { "serial_s79" } else { "serial_s77" }.into(),
+                serial,
+            );
         }
         tx.put(
             "office",
@@ -196,7 +222,7 @@ impl Office {
             serde_json::to_vec(&data).map_err(|_| Error::InvalidData)?,
         )
     }
-    fn snapshot(db: &SqliteLedger) -> R<Self> {
+    fn snapshot(db: &impl Ledger) -> R<Self> {
         db.transact(|tx| Self::get(tx)).map_err(err)
     }
 }

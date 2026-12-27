@@ -44,7 +44,7 @@ fn inspect(tx: &dyn Tx, office: &Office) -> E<Seat> {
     })
 }
 
-pub(in crate::bootstrap) fn executor_seat(db: &SqliteLedger) -> R<Value> {
+pub(in crate::bootstrap) fn executor_seat(db: &impl Ledger) -> R<Value> {
     db.transact(|tx| {
         let office = Office::get(tx)?;
         let seat = match inspect(tx, &office) {
@@ -66,8 +66,15 @@ pub(in crate::bootstrap) fn executor_seat(db: &SqliteLedger) -> R<Value> {
 }
 
 pub(super) fn owns(tx: &dyn Tx, office: &Office, run: u64) -> E<bool> {
+    Ok(owned_fence(tx, office, run)?.is_some())
+}
+
+pub(super) fn owned_fence(tx: &dyn Tx, office: &Office, run: u64) -> E<Option<u64>> {
     let seat = inspect(tx, office)?;
-    Ok(seat.run == Some(run) && matches!(seat.state, "held" | "uncertain") && seat.last.is_some())
+    Ok(seat
+        .last
+        .filter(|_| seat.run == Some(run) && matches!(seat.state, "held" | "uncertain"))
+        .map(|ticket| ticket.fence))
 }
 
 // Return the confirmed fence from this reservation, before another run can replace it.

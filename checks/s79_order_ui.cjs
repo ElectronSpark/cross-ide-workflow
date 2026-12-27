@@ -42,6 +42,11 @@ async function client(browser, origin, call, width, log) {
         if (url.pathname === '/api/team' && data.area==='board' && data.body.op==='move' &&
             data.body.id===3 && data.body.column==='todo' && data.body.brief==='独立复核前只交付文本候选')
           return route.continue();
+        if (url.pathname==='/api/team' && log.repairs && data.area==='resource_center' &&
+            data.body.op==='repair' && data.body.id===1 && data.body.verifier===4) {
+          log.repairs.push(data.body);
+          return route.continue();
+        }
         // Inspect the proposed keys locally, never forward an activation.
         if (url.pathname === '/api/team' && data.area === 'command_center' && data.body.op === 'activate') {
           log.proposals.push(data.body.keys);
@@ -177,6 +182,37 @@ async function exercise(browser, origin, call, team, command, inspect) {
   assert.deepEqual((await inspect()).team.planning.groups,[4,1,3]);
 }
 
+async function checkVerifier(browser,origin,call,team,command,inspect){
+  await command('resume');
+  await team('resource_center',{op:'register',name:'builder',mode:'logical',unit:'slot',capacity:1,online:true,evidence:'isolated test'});
+  await team('resource_center',{op:'fault',pool:'builder',generation:1,cause:'offline',evidence:'isolated test'});
+  for (const role of [4,5]) {
+    await team('inbox',{op:'inbox_role',role,active:true,groups:['review']});
+    await call('seat',{op:role===4?'issue':'observe',actor:role});
+  }
+  const log={errors:[],repairs:[]};
+  const page=await client(browser,origin,call,1040,log);
+  await page.locator('#resourceTab').click();
+  const detail=page.locator('#resourceDetail');
+  await detail.getByRole('button',{name:'提请复验 #1',exact:true}).click();
+  const pick=page.locator('#team-verifier');
+  assert.deepEqual(await pick.locator('option').allTextContents(),['请选择岗位','岗位 4']);
+  await pick.selectOption('4');
+  await page.locator('#team-evidence').fill('isolated trial');
+  const [reply]=await Promise.all([page.waitForResponse(origin+'/api/team'),page.locator('#teamSubmit').click()]);
+  assert.equal(reply.status(),200);
+  const ticket=(await reply.json()).result.ticket;
+  assert(ticket>0);
+  await detail.getByText('岗位 4 持票 '+ticket,{exact:false}).first().waitFor();
+  await call('seat',{op:'revoke',actor:4});
+  await detail.getByText('暂无可指派',{exact:false}).first().waitFor();
+  assert.equal(await detail.getByRole('button',{name:'提请复验 #1',exact:true}).count(),0);
+  assert.equal(log.repairs.length,1);
+  assert.deepEqual(log.errors,[]);
+  assert.deepEqual((await inspect()).team.repair_verifiers,[]);
+  console.log('PASS browser: writable seat only, bound ticket and immediate removal on revocation.');
+}
+
 async function main() {
   assert.equal(process.argv.length,3,'Pass only a test host executable');
   const exe = fs.realpathSync(process.argv[2]);
@@ -235,6 +271,7 @@ async function main() {
     browser = await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true,
       args:['--disable-background-networking','--no-proxy-server','--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1']});
     await exercise(browser,origin,call,team,command,inspect);
+    if ((await inspect()).team.repair_verifiers) await checkVerifier(browser,origin,call,team,command,inspect);
   } finally {
     try { await browser?.close(); }
     finally {

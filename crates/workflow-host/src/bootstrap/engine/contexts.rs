@@ -437,11 +437,7 @@ mod tests {
             s.put(tx)
         })?;
         for idx in 0..2 {
-            for (text, role) in [
-                ("draft", "author"),
-                ("CLEAN", "judge"),
-                ("PASS\nok", "judge"),
-            ] {
+            for (text, role) in [("draft", 1), ("CLEAN", 2), ("PASS\nok", 2)] {
                 db.transact(|tx| {
                     let req = dispatch_checked(tx, idx, Some("test"))?;
                     let started = Office::get(tx)?;
@@ -452,7 +448,7 @@ mod tests {
                         &ResultFile {
                             run: req.run,
                             text: text.into(),
-                            thread: format!("{role}-{idx}"),
+                            thread: format!("00000000-0000-4000-8000-{role}{idx:011}"),
                             fault: String::new(),
                         },
                     )?;
@@ -536,7 +532,7 @@ mod tests {
                 .unwrap();
             s.put(tx)
         })?;
-        for (text, thread) in [("first\nsecond", "author"), ("CLEAN", "reviewer")] {
+        for (text, role) in [("first\nsecond", 1), ("CLEAN", 2)] {
             let req = db.transact(|tx| dispatch_checked(tx, 0, Some("test")))?;
             db.transact(|tx| {
                 receive(
@@ -545,7 +541,7 @@ mod tests {
                     &ResultFile {
                         run: req.run,
                         text: text.into(),
-                        thread: thread.into(),
+                        thread: format!("00000000-0000-4000-8000-{role:012}"),
                         fault: String::new(),
                     },
                 )
@@ -591,7 +587,7 @@ mod tests {
             lease(&app, &s, &mut first)?;
             first.run = next(&mut s).0;
             first.attempt = 1;
-            first.author = "author".into();
+            first.author = "00000000-0000-4000-8000-000000000001".into();
             first.candidate = "A".into();
             let task = TaskId(first.task);
             let project = app.inspect()?;

@@ -49,7 +49,7 @@ cargo run --locked -p workflow-host --bin workflow-lab -- s5a
 
 5.8.0 的 Web 工作台增加了[设计中心](docs/design/s75.md)。按来源查找或登记需求，比较经独立复核的方案，签认本版并生成逐条验收的待批草案。预演变更可查看哪些工单和证据需要重新核对。实施需要另行核准。
 
-下一轮设计评审　[S7.9 路线与工单](docs/design/s79.md) · [离线交互原型](docs/design/index.html#s79) · [逐单验收方案](docs/design/acceptance.md#s79-checks)。仅规划，未接入正式运行。
+[S7.9 路线与工单](docs/design/s79.md) · [离线交互原型](docs/design/index.html#s79) · [逐单验收方案](docs/design/acceptance.md#s79-checks) · [分轮实测记录](docs/design/s79-validation.md)。5.31 引入明确排程，5.32 增加原件、复核身份和[离线恢复检查](docs/design/s79-recovery.md)。运行版本请从工作台核对。
 
 看一个实际案例　[S7d 方案与原型](docs/design/s7d-proposal.md) · [五阶段验收记录](docs/design/s75-validation.md) · [交互原型源码](docs/design/index.html)
 

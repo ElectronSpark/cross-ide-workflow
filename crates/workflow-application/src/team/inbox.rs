@@ -333,6 +333,9 @@ impl Inbox {
     pub fn active(&self, actor: u64) -> bool {
         self.roles.get(&actor).is_some_and(|role| role.active)
     }
+    pub fn groups(&self, actor: u64) -> Option<&BTreeSet<String>> {
+        self.roles.get(&actor).map(|role| &role.groups)
+    }
     pub fn view(&self, actor: u64, now: u64) -> Value {
         let roles: Vec<_> = self
             .roles

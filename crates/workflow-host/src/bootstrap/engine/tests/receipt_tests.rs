@@ -1,0 +1,287 @@
+//! Original-file checks at the scheduler and Web command boundaries, using only synthetic workers.
+use super::*;
+
+fn recover(run: u64) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "op":"recover","request":"c".repeat(36),"id":1,"attempt":1,
+        "run":run,"reason":"已核对原操作与本机记录"
+    }))
+    .unwrap()
+}
+
+fn pending(db: &SqliteLedger, run: u64) {
+    let s = Office::snapshot(db).unwrap();
+    assert_eq!(s.items[0].state, "uncertain");
+    assert_eq!(s.native.pending(), Some(run));
+    assert_eq!(s.native.view("test", false, Some(1))["used"], 1);
+    assert!(s.items[0].candidate.is_empty());
+    let held = executor_seat(db).unwrap();
+    assert_eq!(held["run"], run);
+    assert_eq!(held["occupied"], 1);
+    assert!(audit_run(db, run).iter().all(|v| v["event"] != "receipt"));
+    assert!(
+        db.transact(|tx| dispatch_checked(tx, 0, Some("test")))
+            .is_err()
+    );
+}
+
+#[test]
+fn cross_epoch_cannot_substitute_a_same_number_result_or_marker_after_cold_open() {
+    let (temp, c, db) = setup();
+    let home = temp.path().join("pilot");
+    send(&db, &c, 1, "new", 0, 0).unwrap();
+    let r = launch(&db, 0);
+    let dir = simulated_worker(&home, &db, &r);
+    let result = dir.join("result.json");
+    let original = late_reply(r.run);
+    save(&result, &original).unwrap();
+    pump_epoch(&home, &c, &db, "new").unwrap();
+    drop(db);
+    let db = open(&home).unwrap();
+    let before = db.head().unwrap();
+    for (path, bytes) in [
+        (result.clone(), [original.as_slice(), b" "].concat()),
+        (dir.join("started"), b"138\n".to_vec()),
+        (dir.join("input.json"), b"{}".to_vec()),
+    ] {
+        let old = fs::read(&path).unwrap();
+        fs::write(&path, bytes).unwrap();
+        assert!(command(&home, &c, &db, &recover(r.run)).is_err());
+        pending(&db, r.run);
+        assert_eq!(db.head().unwrap(), before);
+        fs::write(path, old).unwrap();
+    }
+    command(&home, &c, &db, &recover(r.run)).unwrap();
+    let head = db.head().unwrap();
+    command(&home, &c, &db, &recover(r.run)).unwrap();
+    assert_eq!(db.head().unwrap(), head);
+    assert_eq!(executor_seat(&db).unwrap()["state"], "free");
+    assert_eq!(Office::snapshot(&db).unwrap().items[0].candidate, "late");
+    let ops = audit_run(&db, r.run);
+    assert_eq!(ops.len(), 4);
+    let proof = &ops[3]["facts"];
+    assert_eq!(ops[3]["event"], "receipt");
+    assert_eq!(proof["source"], "manual");
+    assert_eq!(proof["epoch"], "test");
+    assert_eq!(proof["actor"], 1);
+    assert_eq!(proof["fence"], 1);
+    assert_eq!(proof["input_sha256"], ops[0]["facts"]["input_sha256"]);
+    assert_eq!(proof["started_sha256"], ops[1]["facts"]["started_sha256"]);
+    assert_eq!(proof["result_sha256"], recovery::digest(&original));
+    assert_eq!(proof["result_sha256"], ops[2]["facts"]["result_sha256"]);
+    assert_eq!(
+        proof["reason_sha256"],
+        recovery::digest("已核对原操作与本机记录".as_bytes())
+    );
+    assert!(!proof.to_string().contains("已核对原操作与本机记录"));
+}
+
+#[test]
+fn manual_cannot_bypass_a_missing_sealed_or_malformed_worker_or_wrong_input() {
+    for problem in [
+        "absent",
+        "sealed",
+        "zero",
+        "changed-request",
+        "malformed",
+        "replaced-pid",
+        "unlogged",
+    ] {
+        let (temp, c, db) = setup();
+        let home = temp.path().join("pilot");
+        send(&db, &c, 1, "new", 0, 0).unwrap();
+        let r = launch(&db, 0);
+        let dir = if problem == "unlogged" {
+            original_files(&home, &r)
+        } else {
+            simulated_worker(&home, &db, &r)
+        };
+        let marker = dir.join("started");
+        match problem {
+            "absent" => fs::remove_file(marker).unwrap(),
+            "sealed" => fs::write(marker, b"sealed").unwrap(),
+            "zero" => fs::write(marker, b"0\n").unwrap(),
+            "changed-request" => fs::write(dir.join("input.json"), b"{}").unwrap(),
+            "replaced-pid" => fs::write(marker, b"138\n").unwrap(),
+            "unlogged" => (),
+            _ => fs::write(marker, b"137x\n").unwrap(),
+        }
+        save(&dir.join("result.json"), &late_reply(r.run)).unwrap();
+        pump(&home, &c, &db).unwrap();
+        let head = db.head().unwrap();
+        assert!(
+            command(&home, &c, &db, &recover(r.run)).is_err(),
+            "{problem}"
+        );
+        pending(&db, r.run);
+        assert_eq!(head, db.head().unwrap());
+    }
+}
+
+#[test]
+fn malformed_or_wrong_number_then_replaced_never_becomes_the_original() {
+    for late in [false, true] {
+        for wrong_number in [false, true] {
+            let (temp, c, db) = setup();
+            let home = temp.path().join("pilot");
+            send(&db, &c, 1, "new", 0, 0).unwrap();
+            let r = launch(&db, 0);
+            let dir = simulated_worker(&home, &db, &r);
+            if late {
+                expire_operation(&db);
+                pump(&home, &c, &db).unwrap();
+            }
+            let path = dir.join("result.json");
+            let bad = if wrong_number {
+                late_reply(r.run + 1)
+            } else {
+                vec![b'{']
+            };
+            save(&path, &bad).unwrap();
+            pump(&home, &c, &db).unwrap();
+            pending(&db, r.run);
+            assert!(command(&home, &c, &db, &recover(r.run)).is_err());
+            fs::write(&path, late_reply(r.run)).unwrap();
+            assert!(command(&home, &c, &db, &recover(r.run)).is_err());
+            pending(&db, r.run);
+        }
+    }
+}
+
+#[test]
+fn changed_input_cannot_be_treated_as_a_clean_seal_for_an_unused_retry() {
+    let (temp, c, db) = setup();
+    let home = temp.path().join("pilot");
+    send(&db, &c, 1, "new", 0, 0).unwrap();
+    let req = db
+        .transact(|tx| {
+            let mut s = Office::get(tx)?;
+            s.native
+                .apply(
+                    &json!({"op":"codex_budget","version":0,"limit":4,
+            "until":now()+600,"evidence":"isolated","groups":[1],"retry_unstarted":true}),
+                    "test",
+                    now(),
+                    &[1],
+                )
+                .unwrap();
+            s.put(tx)?;
+            dispatch_checked(tx, 0, Some("test"))
+        })
+        .unwrap();
+    let dir = home.join("runs").join(req.run.to_string());
+    fs::create_dir(&dir).unwrap();
+    save(&dir.join("input.json"), b"{}").unwrap();
+    expire_operation(&db);
+    let s = Office::snapshot(&db).unwrap();
+    assert!(
+        recovery::reconcile(&home, &db, 0, "test", &s.items[0], false)
+            .unwrap()
+            .is_none()
+    );
+    pending(&db, req.run);
+}
+
+#[test]
+fn legacy_pending_without_a_reserved_ticket_cannot_be_accepted_or_reissued() {
+    let (temp, c, db) = setup();
+    let home = temp.path().join("pilot");
+    send(&db, &c, 1, "new", 0, 0).unwrap();
+    grant_calls(&db, "test");
+    let r = db
+        .transact(|tx| {
+            let r = dispatch(tx, 0)?;
+            let mut s = Office::get(tx)?;
+            s.native.reserve_for(r.run, "test", 1)?;
+            s.put(tx)?;
+            Ok(r)
+        })
+        .unwrap();
+    let dir = simulated_worker(&home, &db, &r);
+    save(&dir.join("result.json"), &late_reply(r.run)).unwrap();
+    pump(&home, &c, &db).unwrap();
+    assert!(command(&home, &c, &db, &recover(r.run)).is_err());
+    pending(&db, r.run);
+}
+
+#[test]
+fn first_bad_arrival_seen_manually_is_quarantined_even_before_the_next_poll() {
+    let (temp, c, db) = setup();
+    let home = temp.path().join("pilot");
+    send(&db, &c, 1, "new", 0, 0).unwrap();
+    let r = launch(&db, 0);
+    let dir = simulated_worker(&home, &db, &r);
+    expire_operation(&db);
+    pump(&home, &c, &db).unwrap();
+    assert!(watch_until(&db, "test").unwrap().is_some());
+    let path = dir.join("result.json");
+    save(&path, b"{").unwrap();
+    assert!(command(&home, &c, &db, &recover(r.run)).is_err());
+    pending(&db, r.run);
+    assert_eq!(watch_until(&db, "test").unwrap(), None);
+    let log = audit_run(&db, r.run);
+    let event = log.last().unwrap();
+    assert_eq!(event["event"], "quarantined");
+    assert_eq!(event["facts"]["actor"], 1);
+    assert_eq!(event["facts"]["result_sha256"], recovery::digest(b"{"));
+    let head = db.head().unwrap();
+    drop(db);
+    let db = open(&home).unwrap();
+    fs::write(path, late_reply(r.run)).unwrap();
+    pump(&home, &c, &db).unwrap();
+    assert!(command(&home, &c, &db, &recover(r.run)).is_err());
+    pending(&db, r.run);
+    assert_eq!(db.head().unwrap(), head);
+}
+
+#[test]
+fn launched_worker_with_no_marker_and_no_result_stays_pending() {
+    let (temp, c, db) = setup();
+    let home = temp.path().join("pilot");
+    send(&db, &c, 1, "new", 0, 0).unwrap();
+    let r = launch(&db, 0);
+    let dir = simulated_worker(&home, &db, &r);
+    fs::remove_file(dir.join("started")).unwrap();
+    expire_operation(&db);
+    pump(&home, &c, &db).unwrap();
+    pending(&db, r.run);
+    assert!(!dir.join("started").exists());
+    assert_eq!(watch_until(&db, "test").unwrap(), None);
+}
+
+#[test]
+fn old_reservation_with_original_ticket_and_launch_can_still_be_confirmed() {
+    let (temp, c, db) = setup();
+    let home = temp.path().join("pilot");
+    send(&db, &c, 1, "new", 0, 0).unwrap();
+    grant_calls(&db, "test");
+    let r = db
+        .transact(|tx| {
+            let before = Office::get(tx)?;
+            let req = dispatch(tx, 0)?;
+            let mut s = Office::get(tx)?;
+            let job = &s.items[0];
+            let fence = seat::reserve(tx, &before, job)?;
+            s.native.reserve_for(req.run, "test", job.group)?;
+            operation(
+                tx,
+                job,
+                "reserved",
+                json!({"epoch":"test","fence":fence,
+            "used":1,"remaining":3,"version":2}),
+            )?;
+            operation(tx, job, "launched", json!({"wrapper":true}))?;
+            s.put(tx)?;
+            Ok(req)
+        })
+        .unwrap();
+    let dir = original_files(&home, &r);
+    save(&dir.join("result.json"), &late_reply(r.run)).unwrap();
+    pump_epoch(&home, &c, &db, "new").unwrap();
+    pending(&db, r.run);
+    command(&home, &c, &db, &recover(r.run)).unwrap();
+    let s = Office::snapshot(&db).unwrap();
+    assert_eq!(s.items[0].candidate, "late");
+    assert_eq!(s.native.pending(), None);
+    assert_eq!(s.native.view("new", false, Some(1))["enabled"], false);
+}

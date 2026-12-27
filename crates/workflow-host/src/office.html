@@ -3183,7 +3183,7 @@ function configureSeat(number,observe=false) {
   const choices = [["issue","发放临时密钥"],["revoke","撤销临时密钥"]];
   if (state?.team?.gateway) choices.splice(1,0,["observe","发放只读密钥"]);
   const note = state?.team?.gateway ? "只读密钥限通过本机协议查询本席摘要，不能读取正文、看板或写入。仅在临时进程中设置 WORKFLOW_PORT 和 WORKFLOW_SEAT，禁止打印密钥。" : "";
-  teamForm("seat","岗位密钥","重新发放会使同岗旧密钥失效。新密钥只显示一次，失焦即清除。"+note,{},[
+  teamForm("seat","岗位密钥","换发、撤销或改为只读会使同岗旧密钥和未结复验票失效，未签认的相关决定须修订。新密钥只显示一次，失焦即清除。"+note,{},[
     field("actor","岗位编号","number",{min:2,max:1000000,value:number,hint:"40004 为 Antigravity 保留岗位"}),
     field("op","办理方式","text",{choices,value:observe ? "observe" : "issue"})
   ],"确认办理");
@@ -3315,7 +3315,7 @@ function configureRole(role) {
     return;
   }
   teamForm("inbox",role ? "调整岗位 #"+role.role : "登记岗位",
-    "离组或停用会撤销相应的历史收件资格。重新加入只影响以后的投递。",base,
+    "离组或停用会撤销相应收件资格和未结复验票。复验须重新发证和指派，未签认的相关决定须修订。",base,
     role ? [active,groupField] : [actor("role","岗位编号"),active,groupField],"保存岗位");
 }
 $("seatManage").onclick = () => configureSeat();
@@ -3960,7 +3960,10 @@ function resourcePoolPanel(model,entry,orders) {
       el("small",(scope.parent ? "上级资源许可 "+scope.parent+" · " : "")+(scope.delegate ? "允许转授" : "禁止转授")+" · 到期 "+format(scope.until)))),"暂无使用授权");
   section("resourceIncidents","故障与维护",incidents.map(i=>
     record(el("strong","故障 "+i.id+" · "+i.cause),el("p",({open:"待处理",verifying:"待独立复验",verified:"已复验"})[i.state]+
-      " · 记录 "+i.log.length+" 条 · 受影响 "+ids(i.jobs)),el("small",i.log.at(-1)?.evidence))),"暂无故障记录");
+      " · 记录 "+i.log.length+" 条 · 受影响 "+ids(i.jobs)),el("small",i.log.at(-1)?.evidence),
+      expand("查看故障与复验记录",...i.log.map(row=>el("p",format(row.time)+" · "+
+        ({reported:"报告故障",repair:"提请复验",withdraw:"复验票失效",verify:row.passed?"复验通过":"复验退回"})[row.op]+
+        (row.verifier||row.actor?" · 岗位 "+(row.verifier||row.actor):"")+(row.ticket?" · 票号 "+row.ticket:"")+" · "+row.evidence))))),"暂无故障记录");
 }
 function resourceActions(container,pool,job) {
   if (!state.team?.resource_center) return;
@@ -3997,10 +4000,12 @@ function resourceActions(container,pool,job) {
   add("报告故障",()=>open("报告故障",lead+"。提交后会暂停该池的新分配，同因合并。",{op:"fault",...ref},
     [field("cause","故障原因","text",{limit:200}),note("现场证据")]));
   for(const i of incidents) {
-    if (i.state==="open" || i.until<=Date.now()/1000 || i.epoch!==state.team.gateway.epoch)
-      add("提请复验 #"+i.id,()=>open("提交修复依据",lead+" · "+i.cause+"。指派独立岗位一小时内复核。主控无法代签。",{op:"repair",id:i.id},
-        [actor("verifier","复验岗位号"),note("修复依据")]));
-    else container.append(el("small","故障 #"+i.id+" · 待岗位 "+i.verifier+" 验证，截止 "+new Date(i.until*1000).toLocaleString()));
+    if (i.state==="open" || !i.ticket || i.until<=Date.now()/1000 || i.epoch!==state.team.gateway.epoch) {
+      const choices=(state.team.repair_verifiers||[]).map(id=>[id,"岗位 "+id]);
+      if (!choices.length) container.append(el("small","故障 #"+i.id+" · 暂无可指派的复验岗位。请在协作收件登记并启用独立岗位，再发放可写密钥。"));
+      else add("提请复验 #"+i.id,()=>open("提交修复依据",lead+" · "+i.cause+"。指派独立岗位一小时内持票复核。补位请写明原因。主控无法代签。",{op:"repair",id:i.id},
+        [field("verifier","复验岗位号","number",{choices:[["","请选择岗位"],...choices]}),note("修复依据")]));
+    } else container.append(el("small","故障 #"+i.id+" · 待岗位 "+i.verifier+" 持票 "+i.ticket+" 验证，截止 "+new Date(i.until*1000).toLocaleString()));
   }
   for(const g of center.grants.filter(g=>g.valid&&g.scope.pool===pool.name))
     add("撤销许可 #"+g.id,()=>open("撤销使用许可",lead+" · "+ids(g.scope.jobs)+"。派生许可同步失效，原操作仍需结算。",{op:"revoke",id:g.id},[why()]));

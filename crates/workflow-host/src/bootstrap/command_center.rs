@@ -100,6 +100,10 @@ struct Center {
     extra: std::collections::BTreeMap<String, Value>,
 }
 
+pub(super) fn recovery_operations(tx: &dyn Tx) -> Result<Vec<Value>, Error> {
+    Ok(load(tx)?.operations)
+}
+
 // Inspect the original JSON before Value can discard duplicate fields.
 pub(super) fn order_audit_ok(tx: &dyn Tx) -> Result<bool, Error> {
     audit::valid(tx, &load(tx)?)

@@ -1,4 +1,5 @@
 //! 离线装配点。冷启动与业务事件可触发接续，没有常驻服务、真实身份或定时器。
+pub mod bootstrap;
 pub mod driver;
 pub mod integration;
 pub mod remediation;

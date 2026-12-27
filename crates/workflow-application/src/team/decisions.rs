@@ -155,19 +155,46 @@ impl Decisions {
     }
 
     pub fn recheck_roster(&mut self, inbox: &Inbox, now: u64) {
+        self.record_losses(now, |role| !inbox.active(role));
+    }
+
+    /// A replacement credential cannot inherit an unsigned review or vote.
+    pub fn lose_role(&mut self, actor: u64, now: u64) -> bool {
+        self.record_losses(now, |role| role == actor)
+    }
+
+    pub fn has_unsigned_evidence(&self, actor: u64, now: u64) -> bool {
+        self.requests
+            .values()
+            .filter_map(|history| history.last())
+            .any(|r| {
+                !r.revoked
+                    && r.accepted.is_none()
+                    && now < r.plan.deadline
+                    && (r.votes.contains_key(&actor)
+                        || r.checks.contains_key(&actor)
+                        || r.reviews.contains_key(&actor))
+            })
+    }
+
+    fn record_losses(&mut self, now: u64, lost: impl Fn(u64) -> bool) -> bool {
+        let mut changed = false;
         for request in self.requests.values_mut().filter_map(|h| h.last_mut()) {
             if request.revoked || request.accepted.is_some() || now >= request.plan.deadline {
                 continue;
             }
             let plan = &request.plan;
+            let previous = request.lost_roles.len();
             request.lost_roles.extend(
                 plan.voters
                     .iter()
                     .copied()
                     .chain([plan.blind, plan.operator])
-                    .filter(|&role| !inbox.active(role)),
+                    .filter(|&role| lost(role)),
             );
+            changed |= request.lost_roles.len() != previous;
         }
+        changed
     }
 
     // 新条目只能引用已经存在的、更小的编号，按创建顺序单遍核验全部上游。

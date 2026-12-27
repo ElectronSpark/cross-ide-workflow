@@ -20,6 +20,24 @@ pub(super) struct ResultFile {
     pub fault: String,
 }
 
+pub(super) fn canonical_session(id: &str) -> Option<String> {
+    if id.len() != 36 {
+        return None;
+    }
+
+    let mut nonzero = false;
+    for (i, byte) in id.bytes().enumerate() {
+        match i {
+            8 | 13 | 18 | 23 if byte == b'-' => {}
+            8 | 13 | 18 | 23 => return None,
+            _ if byte.is_ascii_hexdigit() => nonzero |= byte != b'0',
+            _ => return None,
+        }
+    }
+
+    nonzero.then(|| id.to_ascii_lowercase())
+}
+
 fn fingerprint(cfg: &Config, input: &[u8]) -> R<String> {
     let mut h = Sha256::new();
     h.update(serde_json::to_vec(cfg).map_err(err)?);
@@ -61,7 +79,7 @@ pub(super) fn seal_unstarted(home: &Path, run: u64) -> R<bool> {
         Err(e) => Err(err(e)),
     }
 }
-pub(super) fn launch(home: &Path, cfg: &Config, req: &Request) -> R<()> {
+pub(super) fn launch(home: &Path, cfg: &Config, req: &Request) -> R<u32> {
     let base = home.join("runs");
     regular_root(&base)?;
     let dir = base.join(req.run.to_string());
@@ -81,10 +99,11 @@ pub(super) fn launch(home: &Path, cfg: &Config, req: &Request) -> R<()> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(err)?;
+    let pid = child.id();
     std::thread::spawn(move || {
         let _ = child.wait();
     });
-    Ok(())
+    Ok(pid)
 }
 pub(super) fn agent(home: &Path, run: u64, expected: &str) -> R<()> {
     let cfg = Config::load(home)?;
@@ -227,11 +246,7 @@ fn execute(cfg: &Config, dir: &Path, req: &Request, out: &mut ResultFile) -> R<(
     if !done
         || out.text.is_empty()
         || out.text.len() > 32000
-        || out.thread.len() != 36
-        || !out
-            .thread
-            .bytes()
-            .all(|b| b == b'-' || b.is_ascii_hexdigit())
+        || canonical_session(&out.thread).is_none()
         || (!req.resume.is_empty() && req.resume != out.thread)
     {
         return Err("输出缺失、超限或复核会话原号不符".into());

@@ -24,31 +24,157 @@ fn key(j: &Job) -> String {
     format!("late-{}-{}-{}", j.id, j.attempt, j.run)
 }
 
-// Only an original, matching request with an actual process marker qualifies for a short watch.
-fn marker(home: &Path, j: &Job) -> Option<u32> {
-    let base = home.join("runs");
-    let dir = base.join(j.run.to_string());
-    regular_root(&base).ok()?;
-    regular_root(&dir).ok()?;
-    let expected = serde_json::to_vec(&make_request(j).ok()?).ok()?;
-    if codex::read_regular(&dir.join("input.json"), expected.len() as u64)? != expected {
-        return None;
-    }
-    let bytes = codex::read_regular(&dir.join("started"), 32)?;
-    std::str::from_utf8(&bytes)
-        .ok()?
-        .trim()
-        .parse()
-        .ok()
-        .filter(|n| *n > 0)
+fn receipt_ready(
+    input_matches: bool,
+    run_matches: bool,
+    started: Option<&[u8]>,
+    expected: &[u8],
+    sealed: bool,
+) -> bool {
+    input_matches
+        && run_matches
+        && !sealed
+        && !expected.is_empty()
+        && !expected.contains(&0)
+        && started == Some(expected)
 }
 
-pub(super) fn receipt(home: &Path, j: &Job) -> Option<ResultFile> {
-    regular_root(&home.join("runs")).ok()?;
-    let path = result_path(home, j);
-    regular_root(path.parent()?).ok()?;
-    let f: ResultFile = serde_json::from_slice(&codex::read_regular(&path, 262144)?).ok()?;
-    (f.run == j.run && complete(&f)).then_some(f)
+pub(super) fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+struct Observation {
+    file: Option<ResultFile>,
+    marker: Option<u32>,
+    can_seal: bool,
+    first_arrival: bool,
+    facts: Value,
+}
+
+fn absent(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+// Use the same bytes for the decision, the audit entry and the business result.
+// The receipt includes the thread and transport status, not just the candidate text.
+fn inspect(home: &Path, tx: &dyn Tx, s: &Office, j: &Job) -> E<Observation> {
+    let fence = seat::owned_fence(tx, s, j.run)?;
+    let expected = serde_json::to_vec(&make_request(j)?).map_err(|_| Error::InvalidData)?;
+    let operations = command_center::recovery_operations(tx)?;
+    let rows: Vec<_> = operations.iter().filter(|o| o["run"] == j.run).collect();
+    let event = |name: &str| {
+        rows.iter()
+            .find(|o| o["event"] == name)
+            .map(|o| &o["facts"])
+    };
+    let reserved = event("reserved").unwrap_or(&Value::Null);
+    let epoch = reserved["epoch"].as_str().unwrap_or_default();
+    let legacy = reserved.get("input_sha256").is_none();
+    // Older reservations can only use a real ticket plus the exact reconstructed request.
+    let owns = fence.is_some()
+        && reserved["fence"].as_u64() == fence
+        && !epoch.is_empty()
+        && s.native.same_epoch(epoch)
+        && (legacy || reserved["input_sha256"] == digest(&expected))
+        && rows.iter().all(|o| {
+            o["job"] == j.id
+                && o["group"] == j.group
+                && o["attempt"] == j.attempt
+                && o["phase"] == j.phase
+                && !matches!(
+                    o["event"].as_str(),
+                    Some("receipt" | "sealed" | "replacement")
+                )
+        })
+        && command_center::order_audit_ok(tx)?;
+
+    let base = home.join("runs");
+    let dir = base.join(j.run.to_string());
+    let input = dir.join("input.json");
+    let path = dir.join("result.json");
+    let root_ok = regular_root(&base).is_ok();
+    let readable = root_ok && regular_root(&dir).is_ok();
+    let read = |path: &Path, limit| {
+        if readable {
+            codex::read_regular(path, limit)
+        } else {
+            None
+        }
+    };
+    let bytes = read(&input, (expected.len() as u64).max(1_048_576));
+    let started = read(&dir.join("started"), 32);
+    let result = read(&path, 262144);
+    let present = result.is_some() || !absent(&path);
+    let input_matches = bytes.as_deref() == Some(expected.as_slice());
+    let pid = started
+        .as_deref()
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .and_then(|text| text.strip_suffix('\n'))
+        .and_then(|text| text.parse::<u32>().ok())
+        .filter(|n| *n != 0);
+    let canonical = pid.map(|n| format!("{n}\n")).unwrap_or_default();
+    let mut facts = json!({
+        "actor":0,"epoch":epoch,"fence":fence,"owns_ticket":owns,"present":present,
+        "legacy":legacy,
+        "input_sha256":bytes.as_deref().map(digest),
+        "started_sha256":started.as_deref().map(digest),
+        "result_sha256":result.as_deref().map(digest),
+        "input_matches":input_matches
+    });
+    // A replacement with the same run number is still a different original. Where a
+    // previous observation already saw a file, an unreadable file cannot be upgraded.
+    let launch = event("launched");
+    let bound = launch.is_some_and(|v| {
+        v["wrapper"] == true
+            && ((legacy && v.get("started_sha256").is_none())
+                || v["started_sha256"] == digest(canonical.as_bytes()))
+    }) && (j.state != "uncertain" || event("uncertain").is_some())
+        && ["uncertain", "quarantined"]
+            .into_iter()
+            .filter_map(event)
+            .all(|prior| {
+                prior["marker"] == true
+                    && prior["input_sha256"] == facts["input_sha256"]
+                    && prior["started_sha256"] == facts["started_sha256"]
+                    && (prior["present"] == false
+                        || (prior["result_sha256"].is_string()
+                            && prior["result_sha256"] == facts["result_sha256"]))
+            });
+    let marker = pid.filter(|_| {
+        owns && bound && input_matches && started.as_deref() == Some(canonical.as_bytes())
+    });
+    facts["marker"] = json!(marker.is_some());
+    let file = result
+        .as_deref()
+        .and_then(|raw| serde_json::from_slice::<ResultFile>(raw).ok())
+        .filter(|f| {
+            receipt_ready(
+                input_matches,
+                owns && bound
+                    && f.run == j.run
+                    && (j.phase != "review" || !f.fault.is_empty() || f.thread == j.reviewer),
+                started.as_deref(),
+                canonical.as_bytes(),
+                started.as_deref() == Some(b"sealed"),
+            ) && complete(f)
+        });
+    let can_seal = owns
+        && launch.is_none()
+        && !present
+        && root_ok
+        && (absent(&dir.join("started")) || started.as_deref() == Some(b"sealed"))
+        && (input_matches || ((readable || absent(&dir)) && absent(&input)));
+    let first_arrival = owns
+        && present
+        && event("uncertain").is_some_and(|v| v["present"] == false)
+        && event("quarantined").is_none();
+    Ok(Observation {
+        file,
+        marker,
+        can_seal,
+        first_arrival,
+        facts,
+    })
 }
 
 fn complete(f: &ResultFile) -> bool {
@@ -58,19 +184,40 @@ fn complete(f: &ResultFile) -> bool {
     }
     !f.text.trim().is_empty()
         && f.text.len() <= 32000
-        && f.thread.len() == 36
-        && f.thread.bytes().enumerate().all(|(i, b)| {
-            if matches!(i, 8 | 13 | 18 | 23) {
-                b == b'-'
-            } else {
-                b.is_ascii_hexdigit()
-            }
-        })
+        && codex::canonical_session(&f.thread).is_some()
 }
 
-pub(super) fn on_time(home: &Path, j: &Job) -> Option<ResultFile> {
-    marker(home, j)?;
-    receipt(home, j)
+fn quarantine(tx: &mut dyn Tx, s: &mut Office, idx: usize, facts: Value) -> E<()> {
+    let mut j = s.items[idx].clone();
+    operation(tx, &j, "quarantined", facts)?;
+    tx.put("schedule", &key(&j), b"[0,0]".to_vec())?;
+    j.error = "迟到回件或原操作凭据不符。保留原件，需人工核查".into();
+    persist(s, idx, j, "停止自动收取");
+    s.put(tx)
+}
+
+pub(super) fn manual(
+    home: &Path,
+    tx: &mut dyn Tx,
+    s: &mut Office,
+    idx: usize,
+    d: &Input,
+) -> E<bool> {
+    let mut seen = inspect(home, tx, s, &s.items[idx])?;
+    if let Some(f) = seen.file {
+        receive_classified(tx, idx, &f, case_label, Delivery::Manual(d), &seen.facts)?;
+        return Ok(true);
+    }
+    if !seen.first_arrival {
+        return Err(Error::Pending);
+    }
+    // A coordinator can see a bad first arrival before the next scheduler poll.
+    // Retain its raw digest, without recording a successful Web command.
+    seen.facts["actor"] = json!(1);
+    seen.facts["request"] = json!(d.request);
+    seen.facts["reason_sha256"] = json!(digest(d.reason.as_bytes()));
+    quarantine(tx, s, idx, seen.facts)?;
+    Ok(false)
 }
 
 fn valid(j: &Job, f: &ResultFile) -> bool {
@@ -116,20 +263,16 @@ pub(in crate::bootstrap) fn watch_until(db: &SqliteLedger, epoch: &str) -> R<Opt
 pub(super) fn collect(home: &Path, db: &SqliteLedger, idx: usize, epoch: &str) -> R<()> {
     db.transact(|tx| {
         let mut s = Office::get(tx)?;
-        let mut j = s.items[idx].clone();
+        let j = s.items[idx].clone();
         let Some((_, pid)) = watch(tx, &s, &j, epoch)? else {
             return Ok(());
         };
-        let file = receipt(home, &j);
-        let matched = marker(home, &j) == Some(pid);
-        if matched
-            && file.is_none()
-            && fs::symlink_metadata(result_path(home, &j))
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        {
+        let seen = inspect(home, tx, &s, &j)?;
+        let matched = seen.marker == Some(pid);
+        if matched && seen.facts["present"] == false {
             return Ok(());
         }
-        if let Some(f) = file
+        if let Some(f) = seen.file
             && matched
             && valid(&j, &f)
             && recovery_action(
@@ -141,13 +284,10 @@ pub(super) fn collect(home: &Path, db: &SqliteLedger, idx: usize, epoch: &str) -
         {
             s.log(format!("#{} · 原操作 {} 迟到回件核对通过", j.id, j.run));
             s.put(tx)?;
-            return receive_classified(tx, idx, &f, case_label, Delivery::Late);
+            return receive_classified(tx, idx, &f, case_label, Delivery::Late, &seen.facts);
         }
         // A subsequent replacement is never auto-consumed.
-        tx.put("schedule", &key(&j), b"[0,0]".to_vec())?;
-        j.error = "迟到回件或原操作凭据不符。保留原件，需人工核查".into();
-        persist(&mut s, idx, j, "停止自动收取");
-        s.put(tx)
+        quarantine(tx, &mut s, idx, seen.facts)
     })
     .map_err(err)
 }
@@ -161,36 +301,41 @@ pub(super) fn reconcile(
     j: &Job,
     present: bool,
 ) -> R<Option<Request>> {
-    let sealed = !present
-        && codex::seal_unstarted(home, j.run)?
-        && !result_path(home, j).try_exists().map_err(err)?;
-    let pid = if !present && !sealed {
-        marker(home, j)
-    } else {
-        None
-    };
     db.transact(|tx| {
         let mut s = Office::get(tx)?;
         if &s.items[idx] != j {
             return Err(Error::StaleVersion);
         }
         let same = !s.native.stale(epoch);
-        let owns = seat::owns(tx, &s, j.run)?;
+        let seen = inspect(home, tx, &s, j)?;
+        let mut facts = seen.facts;
+        let owns = facts["owns_ticket"] == true;
+        facts["same_epoch"] = json!(same);
+        if same && let Some(file) = seen.file {
+            receive_classified(tx, idx, &file, case_label, Delivery::OnTime, &facts)?;
+            return Ok(None);
+        }
+        // If a result disappeared since the outer check, do not seal or watch for
+        // another file under that number.
+        let present = present || facts["present"] == true;
+        facts["present"] = json!(present);
         let mut old = j.clone();
-        if sealed {
+        if !present
+            && seen.can_seal
+            && codex::seal_unstarted(home, j.run).map_err(|_| Error::InvalidData)?
+            && absent(&result_path(home, j))
+        {
             let mut grant = s.native.clone();
             let allowed = !s.paused
                 && !j.plan.held
                 && !j.plan.cancelled
                 && grant.retry_sealed(j.run, epoch, j.group)
                 && super::super::resource_center::can_replace(tx, &s, idx, &grant, epoch)?;
-            let retry = recovery_action(same, owns, "sealed_unstarted", allowed) == "retry_once";
-            operation(
-                tx,
-                j,
-                "sealed",
-                json!({"same_epoch":same, "owns_ticket":owns, "retry":retry}),
-            )?;
+            let retry = recovery_action(same, owns, "sealed_unstarted", allowed) == "retry_once"
+                && command_center::before_dispatch(tx, epoch)?;
+            facts["retry"] = json!(retry);
+            facts["started_sha256"] = json!(digest(b"sealed"));
+            operation(tx, j, "sealed", facts)?;
             if retry {
                 seat::release(tx, &s, j.run, false)?;
                 super::super::resource_center::release(tx, j, "sealed")?;
@@ -222,10 +367,11 @@ pub(super) fn reconcile(
                     j.run
                 ),
             };
-            receive_classified(tx, idx, &failed, case_label, Delivery::Sealed)?;
+            receive_classified(tx, idx, &failed, case_label, Delivery::Sealed, &Value::Null)?;
             return Ok(None);
         }
-        if let Some(pid) = pid
+        if !present
+            && let Some(pid) = seen.marker
             && recovery_action(same, owns, "missing", false) == "observe"
         {
             let entry = (now().saturating_add(120), pid);
@@ -243,14 +389,7 @@ pub(super) fn reconcile(
         }
         .into();
         old.owner = "指挥者 · 核对".into();
-        operation(
-            tx,
-            j,
-            "uncertain",
-            json!({
-                "same_epoch":same, "owns_ticket":owns, "present":present, "marker":pid.is_some()
-            }),
-        )?;
+        operation(tx, j, "uncertain", facts)?;
         persist(&mut s, idx, old, "超时待核");
         s.put(tx)?;
         Ok(None)

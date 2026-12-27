@@ -16,6 +16,7 @@ use workflow_application::{
 };
 mod contexts;
 pub(super) use contexts::verify_groups;
+mod identities;
 mod recovery;
 pub(super) use recovery::watch_until;
 mod seat;
@@ -175,6 +176,7 @@ fn dispatch_checked(tx: &mut dyn Tx, idx: usize, gate: Option<&str>) -> E<Reques
         j.owner = "Codex · 执行".into();
     } else {
         contexts::validate_work(tx, &s, &j)?;
+        identities::authorize(tx, &s, &j)?;
         j.state = "reviewing".into();
         j.owner = if j.phase == "check" {
             "Codex · 无材料自检"
@@ -184,6 +186,7 @@ fn dispatch_checked(tx: &mut dyn Tx, idx: usize, gate: Option<&str>) -> E<Reques
         .into();
     }
     j.run = next(&mut s).0;
+    let request = make_request(&j)?;
     if let Some(epoch) = gate {
         super::resource_center::reserve(tx, &s.items[idx], &j, epoch)?;
         let fence = seat::reserve(tx, &s, &j)?;
@@ -194,12 +197,14 @@ fn dispatch_checked(tx: &mut dyn Tx, idx: usize, gate: Option<&str>) -> E<Reques
             &j,
             "reserved",
             json!({
+                "input_sha256":recovery::digest(&serde_json::to_vec(&request).map_err(|_| Error::InvalidData)?),
                 "fence":fence,"epoch":epoch,"version":budget["version"],
+                "session_sha256":identities::fingerprint(&request.resume),"binding":j.binding,
                 "used":budget["used"],"remaining":budget["remaining"]
             }),
         )?;
+        tx.put("office", "receipt_version", b"1".to_vec())?;
     }
-    let request = make_request(&j)?;
     let event = format!("{} · 操作 {}", j.owner, j.run);
     persist(&mut s, idx, j, &event);
     super::scheduler::progress(tx, &s.items[idx])?;
@@ -251,12 +256,13 @@ fn case_label(note: &str) -> String {
 enum Delivery<'a> {
     OnTime,
     Late,
-    Manual(&'a str),
+    Manual(&'a Input),
     Sealed,
 }
 
+#[cfg(test)]
 fn receive(tx: &mut dyn Tx, idx: usize, f: &ResultFile) -> E<()> {
-    receive_classified(tx, idx, f, case_label, Delivery::OnTime)
+    receive_classified(tx, idx, f, case_label, Delivery::OnTime, &Value::Null)
 }
 fn receive_classified(
     tx: &mut dyn Tx,
@@ -264,13 +270,15 @@ fn receive_classified(
     f: &ResultFile,
     classify: fn(&str) -> String,
     delivery: Delivery<'_>,
+    proof: &Value,
 ) -> E<()> {
     let mut s = Office::get(tx)?;
     let mut j = s.items[idx].clone();
     if !matches!(j.state.as_str(), "running" | "reviewing" | "uncertain") || j.run != f.run {
         return Err(Error::StaleVersion);
     }
-    let valid = f.fault.is_empty() && !f.thread.is_empty() && !f.text.trim().is_empty();
+    let session = identities::fingerprint(&f.thread);
+    let valid = f.fault.is_empty() && session.is_some() && !f.text.trim().is_empty();
     seat::release(tx, &s, j.run, valid)?;
     s.native.settle(j.run, valid)?;
     super::resource_center::release(
@@ -284,12 +292,13 @@ fn receive_classified(
         },
     )?;
     let task = TaskId(j.task);
+    let fresh = identities::record(tx, &s, &j, f, session.as_deref())?;
     let app = contexts::for_job(tx, &s, j.id)?;
     j.error.clear();
     let event = if !f.fault.is_empty() {
         block(&mut j, &f.fault);
         "进程失败 · 未签收"
-    } else if f.thread.is_empty() || f.text.trim().is_empty() {
+    } else if !valid {
         block(&mut j, "无有效结果");
         "拒收"
     } else {
@@ -320,15 +329,7 @@ fn receive_classified(
                 "冻结候选"
             }
             "check" => {
-                if f.text != "CLEAN"
-                    || s.items.iter().any(|p| {
-                        p.author == f.thread
-                            || p.reviewer == f.thread
-                            || p.prior
-                                .iter()
-                                .any(|v| v["author"] == f.thread || v["reviewer"] == f.thread)
-                    })
-                {
+                if !fresh {
                     block(&mut j, "上下文污染或新身份未确认，未发送材料");
                     "隔离复核分支"
                 } else {
@@ -339,7 +340,7 @@ fn receive_classified(
                         .history()
                         .last()
                         .ok_or(Error::InvalidData)?;
-                    let id = j.run + 1000;
+                    let id = identities::reviewer_id(j.run)?;
                     let reviewer = judge(ActorId(id));
                     let context = ContextId(id);
                     if app.preflight(ADMIN, task, reviewer, context, Preflight::Clean, c.digest)?
@@ -422,10 +423,11 @@ fn receive_classified(
     let source = match delivery {
         Delivery::OnTime => Some(("on_time", None)),
         Delivery::Late => Some(("late", None)),
-        Delivery::Manual(request) => Some(("manual", Some(request))),
+        Delivery::Manual(command) => Some(("manual", Some(command))),
         Delivery::Sealed => None,
     };
-    if let Some((source, request)) = source {
+    if let Some((source, command)) = source {
+        let request = command.map(|d| &d.request);
         let payload = if f.fault.is_empty() {
             &f.text
         } else {
@@ -436,7 +438,12 @@ fn receive_classified(
             &s.items[idx],
             "receipt",
             json!({
+                "actor":u8::from(command.is_some()),"epoch":proof["epoch"],"fence":proof["fence"],
+                "input_sha256":proof["input_sha256"],"started_sha256":proof["started_sha256"],
+                "result_sha256":proof["result_sha256"],
+                "reason_sha256":command.map(|d|recovery::digest(d.reason.as_bytes())),
                 "source":source, "request":request, "transport_ok":valid,
+                "session_sha256":session,"binding":j.binding,
                 "valid":valid && j.state != "blocked", "next_state":j.state,
                 "digest":format!("{:x}", Sha256::digest(payload.as_bytes()))
             }),
@@ -469,12 +476,6 @@ pub(super) fn pump_epoch(home: &Path, cfg: &Config, db: &SqliteLedger, epoch: &s
     }
     let mut pending = if matches!(j.state.as_str(), "running" | "reviewing") {
         let present = result_present(home, j)?;
-        if !s.native.stale(epoch)
-            && present
-            && let Some(file) = recovery::on_time(home, j)
-        {
-            return db.transact(|tx| receive(tx, idx, &file)).map_err(err);
-        }
         if !present && now().saturating_sub(j.updated) <= 250 {
             return Ok(());
         }
@@ -490,6 +491,9 @@ pub(super) fn pump_epoch(home: &Path, cfg: &Config, db: &SqliteLedger, epoch: &s
             if !super::command_center::before_dispatch(tx, epoch)? {
                 return Ok(None);
             }
+            if j.phase == "review" && identities::hold_unproven(tx, idx, j)? {
+                return Ok(None);
+            }
             dispatch_checked(tx, idx, Some(epoch)).map(Some)
         })
         .map_err(err)?
@@ -498,7 +502,7 @@ pub(super) fn pump_epoch(home: &Path, cfg: &Config, db: &SqliteLedger, epoch: &s
     };
     // Only committed reservations reach the launcher. One optional retry per authorization.
     while let Some(req) = pending {
-        if codex::launch(home, cfg, &req).is_ok() {
+        if let Ok(pid) = codex::launch(home, cfg, &req) {
             // Only the wrapper was spawned. An audit error here must never trigger a retry.
             return db
                 .transact(|tx| {
@@ -507,7 +511,12 @@ pub(super) fn pump_epoch(home: &Path, cfg: &Config, db: &SqliteLedger, epoch: &s
                     if job.run != req.run || current.native.pending() != Some(req.run) {
                         return Err(Error::StaleVersion);
                     }
-                    operation(tx, job, "launched", json!({"wrapper":true}))
+                    operation(
+                        tx,
+                        job,
+                        "launched",
+                        json!({"wrapper":true,"started_sha256":recovery::digest(format!("{pid}\n").as_bytes())}),
+                    )
                 })
                 .map_err(err);
         }
@@ -827,8 +836,9 @@ pub(super) fn command(home: &Path, cfg: &Config, db: &SqliteLedger, bytes: &[u8]
                             && j.run == d.run
                     })
                     .ok_or(Error::StaleVersion)?;
-                let file = recovery::receipt(home, &s.items[idx]).ok_or(Error::Pending)?;
-                receive_classified(tx, idx, &file, case_label, Delivery::Manual(&d.request))?;
+                if !recovery::manual(home, tx, &mut s, idx, &d)? {
+                    return Ok(None);
+                }
                 s = Office::get(tx)?;
             }
             "accept" | "return" | "retry" | "split" => {
@@ -847,8 +857,9 @@ pub(super) fn command(home: &Path, cfg: &Config, db: &SqliteLedger, bytes: &[u8]
         }
         tx.put("web_requests", &d.request, data)?;
         s.put(tx)?;
-        Ok(reply.to_string())
+        Ok(Some(reply.to_string()))
     });
+    let result = result.and_then(|reply| reply.ok_or(Error::Pending));
     if result.is_ok() && matches!(d.op.as_str(), "backup" | "stop" | "restart") {
         let name = backup(db, home)?;
         if d.op == "backup" {

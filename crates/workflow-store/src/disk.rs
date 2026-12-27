@@ -215,17 +215,59 @@ impl Root {
                 Err(e) => return Err(e.into()),
             }
         }
-        let db = connect(&self.path(generation))?;
-        db.execute_batch("
+        let db = new_database(&self.path(generation), self.zero)?;
+        Ok((generation, db))
+    }
+}
+
+pub(super) fn new_directory(dir: &Path) -> Result<(), Fault> {
+    private(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(dir)?;
+    }
+    #[cfg(not(unix))]
+    fs::create_dir(dir)?;
+    regular(dir, true)
+}
+
+// Existing, newly allocated file. Neither a live identity nor a write lease is created here.
+pub(super) fn new_database(path: &Path, zero: Head) -> Result<Connection, Fault> {
+    let db = connect(path)?;
+    db.execute_batch("
             CREATE TABLE meta(id INTEGER PRIMARY KEY CHECK(id=1),lineage BLOB NOT NULL,seq INTEGER NOT NULL,digest BLOB NOT NULL);
             CREATE TABLE journal(seq INTEGER PRIMARY KEY CHECK(seq>0),payload TEXT NOT NULL);
             CREATE TABLE kv(bucket TEXT NOT NULL,k TEXT NOT NULL,v BLOB NOT NULL,PRIMARY KEY(bucket,k)) WITHOUT ROWID;")?;
-        db.execute(
-            "INSERT INTO meta VALUES (1,?,0,?)",
-            params![self.zero.lineage, self.zero.digest],
-        )?;
-        Ok((generation, db))
+    db.execute(
+        "INSERT INTO meta VALUES (1,?,0,?)",
+        params![zero.lineage, zero.digest],
+    )?;
+    Ok(db)
+}
+
+pub(super) fn replay_database(
+    db: &mut Connection,
+    zero: Head,
+    tip: Head,
+    segments: &[Segment],
+) -> Result<(), Fault> {
+    let tx = db.transaction()?;
+    let mut at = zero;
+    for s in segments {
+        at = s.replay(at, |head, raw, values| {
+            for (b, k, v) in values {
+                tx.execute(UPSERT, params![b, k, v])?;
+            }
+            journal::record(&tx, head, raw)?;
+            Ok(())
+        })?;
     }
+    if at != tip {
+        return Err(Fault::Gap);
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 fn save_new(path: &Path, data: &impl Serialize) -> Result<(), Fault> {
@@ -269,19 +311,12 @@ pub(crate) struct Book {
 impl SqliteLedger {
     /// 唯一创建入口。父目录由宿主提供，工程目录必须尚不存在。
     pub fn init(dir: &Path, project: &str) -> Result<Self, Fault> {
-        private(dir)?;
         if project.trim().is_empty() || project.trim() != project {
             return Err(Fault::WrongProject);
         }
         let lineage =
             Connection::open_in_memory()?.query_row("SELECT randomblob(16)", [], |r| r.get(0))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new().mode(0o700).create(dir)?;
-        }
-        #[cfg(not(unix))]
-        fs::create_dir(dir)?;
+        new_directory(dir)?;
         save_new(
             &dir.join("identity"),
             &Identity {
@@ -294,6 +329,54 @@ impl SqliteLedger {
         let (generation, db) = root.fresh(1)?;
         let zero = root.zero;
         Self::checked(root, generation, db, zero, None)
+    }
+
+    /// Probe a stopped ledger at its bound path without opening for repair.
+    /// The local lock is held for this inspection only. It is not a handover.
+    pub fn inspect_stopped(
+        dir: &Path,
+        project: &str,
+        trusted: Head,
+        bound: (&str, &str, &[u8]),
+    ) -> Result<(u64, Head, bool), Fault> {
+        let root = Root::lock(dir, project)?;
+        let current = root.current()?;
+        if trusted.lineage != current.head.lineage {
+            return Err(Fault::WrongProject);
+        }
+        if current.pending.is_some() {
+            return Ok((current.generation, current.head, true));
+        }
+        let path = root.path(current.generation);
+        regular(&path, false)?;
+        for suffix in ["-journal", "-wal", "-shm"] {
+            let mut side = path.as_os_str().to_owned();
+            side.push(suffix);
+            if PathBuf::from(side).try_exists()? {
+                return Err(Fault::Gap);
+            }
+        }
+        let db = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        db.busy_timeout(std::time::Duration::ZERO)?;
+        db.execute_batch(
+            "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;",
+        )?;
+        journal::verify_copy(&db, root.zero, current.head)?;
+        if current.head.revision == trusted.revision && current.head != trusted {
+            return Err(Fault::Corrupt);
+        }
+        let actual: Vec<u8> = db.query_row(
+            "SELECT v FROM kv WHERE bucket=? AND k=?",
+            params![bound.0, bound.1],
+            |row| row.get(0),
+        )?;
+        if actual != bound.2 {
+            return Err(Fault::WrongProject);
+        }
+        Ok((current.generation, current.head, false))
     }
 
     pub fn open(dir: &Path, project: &str) -> Result<Self, Fault> {
@@ -376,18 +459,7 @@ impl SqliteLedger {
         }
         let (generation, mut db) =
             root.fresh(current.generation.checked_add(1).ok_or(Fault::Corrupt)?)?;
-        let tx = db.transaction()?;
-        at = root.zero;
-        for s in segments {
-            at = s.replay(at, |head, raw, values| {
-                for (b, k, v) in values {
-                    tx.execute(UPSERT, params![b, k, v])?;
-                }
-                journal::record(&tx, head, raw)?;
-                Ok(())
-            })?;
-        }
-        tx.commit()?;
+        replay_database(&mut db, root.zero, tip, &segments)?;
         Self::checked(root, generation, db, tip, None)
     }
 }

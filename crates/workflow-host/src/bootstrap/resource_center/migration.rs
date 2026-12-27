@@ -80,7 +80,7 @@ impl Center {
         Ok(())
     }
 }
-pub(in crate::bootstrap) fn preflight(db: &SqliteLedger) -> R<()> {
+pub(in crate::bootstrap) fn preflight(db: &impl Ledger) -> R<()> {
     db.transact(verify)
         .map_err(|e| format!("原组、资源租约或通道原号不相符，禁止接续，保全当前库核对。{e:?}"))?;
     if engine::executor_seat(db)?["state"] == "conflict" {

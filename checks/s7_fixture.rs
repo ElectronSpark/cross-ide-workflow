@@ -13,13 +13,12 @@ fn pilot() -> (PathBuf, u64) {
     let root = PathBuf::from(env::var_os("WORKFLOW_S7_TEST_ROOT").expect("missing pilot root"))
         .canonicalize()
         .unwrap();
-    assert!(
-        root.file_name()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .starts_with("workflow-s7-pilot-")
-    );
+    assert!(root
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("workflow-s7-pilot-"));
     let cwd = env::current_dir().unwrap().canonicalize().unwrap();
     let run: u64 = cwd
         .parent()
@@ -33,7 +32,10 @@ fn pilot() -> (PathBuf, u64) {
     assert!((1..=0xffff_ffff_ffff).contains(&run));
     let runs = root.join("pilot").join("runs");
     assert_eq!(cwd, runs.join(run.to_string()).join("empty"));
-    assert_eq!(fs::read_to_string(root.join("fixture-only")).unwrap(), MARKER);
+    assert_eq!(
+        fs::read_to_string(root.join("fixture-only")).unwrap(),
+        MARKER
+    );
     (root, run)
 }
 
@@ -44,7 +46,10 @@ fn main() {
     assert_eq!(args.last().unwrap(), "-");
     assert!(args.iter().any(|x| x == "--json"));
     let mut prompt = String::new();
-    io::stdin().take(32_769).read_to_string(&mut prompt).unwrap();
+    io::stdin()
+        .take(32_769)
+        .read_to_string(&mut prompt)
+        .unwrap();
     assert!(prompt.len() <= 32_768);
     let labels: Vec<_> = ["S7-A1", "S7-A2", "S7-B1"]
         .iter()
@@ -62,7 +67,23 @@ fn main() {
         ("review", format!("PASS\\nverified-{}", labels[0]))
     } else if prompt.contains("CONTAMINATED") && prompt.contains("CLEAN") {
         assert!(labels.is_empty() && !prompt.contains("candidate-"));
-        ("check", "CLEAN".into())
+        let mode = fs::read_to_string(root.join("check-mode")).unwrap_or_default();
+        let dirty = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        match mode.as_str() {
+            "same" | "dirty" => thread = dirty.to_owned(),
+            "alias" => thread = dirty.to_uppercase(),
+            "fresh" | "" => {}
+            _ => panic!("unknown synthetic check mode"),
+        }
+        (
+            "check",
+            if mode == "dirty" {
+                "CONTAMINATED"
+            } else {
+                "CLEAN"
+            }
+            .into(),
+        )
     } else {
         assert_eq!(labels.len(), 1);
         let sample = root.join("design-sample");

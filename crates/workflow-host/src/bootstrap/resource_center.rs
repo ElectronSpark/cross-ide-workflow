@@ -5,7 +5,7 @@ pub(super) use admission::{ready, release, reserve};
 mod discovery;
 mod maintenance;
 mod migration;
-pub(super) use maintenance::assigned;
+pub(super) use maintenance::{assigned, withdraw_reviewer};
 pub(super) use migration::preflight;
 mod fair;
 mod grants;
@@ -116,6 +116,7 @@ enum Change {
     },
     VerifyRepair {
         id: u64,
+        ticket: u64,
         passed: bool,
         evidence: String,
     },
@@ -263,12 +264,9 @@ impl Center {
                 cause,
                 evidence,
             } => self.fault(s, epoch, pool, generation, cause, evidence),
-            Change::Repair {
-                id,
-                verifier,
-                evidence,
-            } => self.repair(id, verifier, evidence, epoch),
-            Change::VerifyRepair { .. } => Err("限本轮指派的独立复验岗位".into()),
+            Change::Repair { .. } | Change::VerifyRepair { .. } => {
+                Err("限本轮指派的独立复验岗位".into())
+            }
             Change::Rank {
                 job,
                 priority,
@@ -377,11 +375,28 @@ pub(super) fn apply(
     let mut c = Center::load(tx)?;
     let change = serde_json::from_value(b.clone()).map_err(|_| Error::InvalidData)?;
     let result = match change {
+        Change::Repair {
+            id,
+            verifier,
+            evidence,
+        } if actor == 1 => {
+            let reviewer = team::reviewer(tx, verifier, epoch)?;
+            let ticket = s.revision.checked_add(1).ok_or(Error::SequenceExhausted)?;
+            c.repair(id, ticket, evidence, &reviewer, epoch)
+        }
         Change::VerifyRepair {
             id,
+            ticket,
             passed,
             evidence,
-        } if actor != 1 => c.verify(id, passed, evidence, actor, epoch),
+        } if actor != 1 => c.verify(
+            id,
+            ticket,
+            passed,
+            evidence,
+            &team::reviewer(tx, actor, epoch)?,
+            epoch,
+        ),
         change if actor == 1 => c.edit(change, s, pilot, epoch),
         _ => Err("仅限指定岗位".into()),
     };

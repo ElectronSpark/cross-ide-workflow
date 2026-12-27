@@ -2,6 +2,8 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use workflow_application::team::{Clause, coverage, decisions::Decisions, inbox::Inbox};
+mod registry;
+pub(super) use registry::{Reviewer, reviewer};
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub(super) struct Plan {
     pub version: u64,
@@ -235,10 +237,36 @@ impl Team {
         team.decisions.recheck_roster(&team.inbox, now());
         Ok(team)
     }
-    fn apply_inbox(&mut self, actor: u64, body: &Value, time: u64) -> R<Value> {
-        let reply = self.inbox.apply(actor, body, time)?;
-        if body["op"] == "inbox_role" {
-            self.decisions.recheck_roster(&self.inbox, time);
+    fn save(&self, tx: &mut dyn Tx) -> Result<(), Error> {
+        tx.put(
+            "team",
+            "v1",
+            serde_json::to_vec(self).map_err(|_| Error::InvalidData)?,
+        )
+    }
+    fn apply_inbox(
+        &mut self,
+        tx: &mut dyn Tx,
+        actor: u64,
+        body: &Value,
+    ) -> Result<R<Value>, Error> {
+        let at = now();
+        let role = body["role"].as_u64().unwrap_or_default();
+        let prior = self.inbox.groups(role).cloned();
+        let reply = self.inbox.apply(actor, body, at);
+        if reply.is_ok() && body["op"] == "inbox_role" {
+            let current = self.inbox.groups(role).ok_or(Error::InvalidData)?;
+            let lost = prior.is_some_and(|old| !old.is_subset(current));
+            if !self.inbox.active(role) || lost {
+                let reason = if self.inbox.active(role) {
+                    "岗位离组"
+                } else {
+                    "岗位停用"
+                };
+                registry::membership_loss(tx, role, reason)?;
+                self.decisions.lose_role(role, at);
+            }
+            self.decisions.recheck_roster(&self.inbox, at);
         }
         Ok(reply)
     }
@@ -260,6 +288,7 @@ pub(super) fn view(db: &SqliteLedger, s: &Office, epoch: &str, cfg: &Config) -> 
     db.transact(|tx| {
         let team=Team::load(tx)?;
         let mut v=team.view(s,1);
+        v["repair_verifiers"]=json!(registry::available(tx, &team.inbox, epoch)?);
         v["planning"]=planning::view(s,epoch);
         v["portfolio"]=portfolio::view(tx,s,&v["board"])?;
         v["design"]=design::view(tx,s)?;
@@ -278,7 +307,7 @@ pub(super) fn view(db: &SqliteLedger, s: &Office, epoch: &str, cfg: &Config) -> 
     })
         .map_err(err)
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Seats(BTreeMap<u64, String>, BTreeSet<u64>);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -295,6 +324,7 @@ impl Seats {
         db: &SqliteLedger,
         home: &Path,
         cfg: &Config,
+        epoch: &str,
     ) -> R<Value> {
         let cmd: SeatChange = serde_json::from_slice(bytes).map_err(err)?;
         if cmd.actor == antigravity::ACTOR {
@@ -312,7 +342,14 @@ impl Seats {
             }
             return link.change(home, cfg, enable, cmd.guard);
         }
-        self.issue(bytes)
+        // The Web writer serializes seat changes and role requests. Never
+        // expose a replacement key before its invalidations have committed.
+        let mut next = self.clone();
+        let reply = next.issue(bytes)?;
+        db.transact(|tx| registry::update(tx, &cmd, epoch, self.0.contains_key(&cmd.actor)))
+            .map_err(err)?;
+        *self = next;
+        Ok(reply)
     }
     pub fn issue(&mut self, bytes: &[u8]) -> R<Value> {
         let cmd: SeatChange = serde_json::from_slice(bytes).map_err(err)?;
@@ -553,7 +590,7 @@ fn handle(
                 }
                 "gateway" => command_center::apply(tx, &mut s, &cmd.body, epoch)?,
                 "routes" if pilot => t.routes.apply(actor, &cmd.body, now(), epoch, s.paused),
-                "inbox" => t.apply_inbox(actor, &cmd.body, now()),
+                "inbox" => t.apply_inbox(tx, actor, &cmd.body)?,
                 "decisions" => {
                     t.decisions
                         .apply_with_roster(actor, &cmd.body, now(), Some(&t.inbox))
@@ -584,11 +621,7 @@ fn handle(
                 {
                     tx.put("office", "resource_schema", ROSTER_FLOOR.to_vec())?;
                 }
-                tx.put(
-                    "team",
-                    "v1",
-                    serde_json::to_vec(&t).map_err(|_| Error::InvalidData)?,
-                )?;
+                t.save(tx)?;
             }
             s.log(format!(
                 "协作 · 岗位 {actor} · {} · {}",

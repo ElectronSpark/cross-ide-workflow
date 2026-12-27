@@ -538,12 +538,15 @@ pub(super) fn serve(home: &Path, cfg: Config, db: SqliteLedger) -> R<bool> {
             incoming.recv().map_err(|_| "本机入口不可用，停止服务")?
         };
         let mut exit = None;
-        let before = matches!(call.route, Route::Team(..) | Route::Command(_))
-            .then(|| db.head())
-            .transpose()
-            .map_err(err)?;
+        let before = matches!(
+            call.route,
+            Route::Team(..) | Route::Command(_) | Route::Seat(_)
+        )
+        .then(|| db.head())
+        .transpose()
+        .map_err(err)?;
         let reply = match call.route {
-            Route::Seat(bytes) => match seats.change(&bytes, &mut link, &db, home, &cfg) {
+            Route::Seat(bytes) => match seats.change(&bytes, &mut link, &db, home, &cfg, epoch) {
                 Ok(v) => json_reply(200, v),
                 Err(e) => reject(400, &e),
             },

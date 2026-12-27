@@ -109,6 +109,18 @@ pub(crate) fn record(db: &Connection, head: Head, payload: &str) -> rusqlite::Re
 
 /// 只有完整历史与独立锚点吻合，才能修复落后的键值投影。
 pub(crate) fn verify(db: &Connection, zero: Head, witness: Head) -> Result<Head, Fault> {
+    check(db, zero, witness, true)
+}
+
+/// 隔离副本必须精确命中目标，回读时不允许自行修复损坏。
+pub(super) fn verify_copy(db: &Connection, zero: Head, trusted: Head) -> Result<(), Fault> {
+    if check(db, zero, trusted, false)? != trusted {
+        return Err(Fault::Gap);
+    }
+    Ok(())
+}
+
+fn check(db: &Connection, zero: Head, witness: Head, repair: bool) -> Result<Head, Fault> {
     let integrity: String = db.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
     if integrity != "ok" {
         return Err(Fault::Corrupt);
@@ -153,6 +165,9 @@ pub(crate) fn verify(db: &Connection, zero: Head, witness: Head) -> Result<Head,
     drop(rows);
     let count: usize = db.query_row("SELECT count(*) FROM kv", [], |r| r.get(0))?;
     if !equal || count != projection.len() {
+        if !repair {
+            return Err(Fault::Corrupt);
+        }
         db.execute("DELETE FROM kv", [])?;
         for ((b, k), v) in projection {
             db.execute(UPSERT, params![b, k, v])?;
