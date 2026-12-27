@@ -267,10 +267,48 @@
 .workbench .wb-count button{flex:1 1 86px;padding:6px}
 .workbench .wb-count b{display:block;font-size:20px}
 .workbench pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px}
+/* S7.9 离线评审 */
+@media(min-width:741px){.steps.short.plan79{grid-template-columns:repeat(4,minmax(0,1fr))}}
+@media(min-width:1101px){.zone{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:0 4px}.zone button{padding:6px 3px}}
+.s79{display:grid;gap:16px;min-width:0;overflow-wrap:anywhere}
+.s79 :where(section,div,select,label,details,button){min-width:0}
+.s79 .b79,.s79 .box79,.s79 .canvas79{border-radius:12px;border:1px solid var(--line);padding:16px}
+.s79 .b79{display:flex;flex-wrap:wrap;gap:12px;align-items:center;background:#163e46;color:#fff;padding:12px 16px}
+.s79 .b79 b{color:#a4f2d7;font-size:13px;letter-spacing:.08em}
+.s79 .b79 span{font-size:13px;flex:1}
+.s79 .b79 button{background:transparent;color:white;border-color:#70929a;font-size:13px;padding:4px 10px}
+.s79 .cols79,.s79 .pair79{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:16px}
+.s79 .pair79{grid-template-columns:repeat(2,minmax(0,1fr))}
+.s79 .stack79,.s79 .box79{display:grid;gap:9px;align-content:start}
+.s79 .box79 h3,.s79 p,.s79 .detail{margin:0}
+.s79 .box79{background:#f7faf9}
+.s79 .group79{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.s79 button{line-height:1.5;padding:7px 12px;max-width:100%;text-align:left}
+.s79 :is(button[aria-pressed=true],.selected79){color:#00584f;background:#dff5ee;border-color:#3a9785;box-shadow:inset 3px 0 #158171}
+.s79 .line79{display:flex;align-items:center;gap:10px;width:100%;padding:10px 12px}
+.s79 .line79 b{color:var(--sea);font-variant-numeric:tabular-nums;flex:none}
+.s79 .line79 span{flex:1}
+.s79 small,.s79 .field79{color:var(--muted);font-size:13px}
+.s79 .field79{display:grid;gap:3px;flex:1 1 140px;align-self:end}
+.s79 .field79 :is(input,select){padding:8px;border:1px solid #afc3c6;border-radius:7px;background:white;color:var(--ink);width:100%;min-width:0;font:inherit;font-size:15px;line-height:1.5}
+.s79 .canvas79{background-color:#f4f8f8;background-image:radial-gradient(#d4e3e3 1px,transparent 1px);background-size:14px 14px}
+.s79 .rail79{display:flex;align-items:stretch;gap:22px;margin:14px 0}
+.s79 .node79{flex:1;position:relative;display:grid;align-content:space-between;gap:9px;background:white;border-radius:10px;border:1px solid #c3d6d5;border-top:3px solid var(--sea);padding:12px}
+.s79 .node79[draggable=true]{cursor:grab}
+.s79 .node79+div:before{content:'→';position:absolute;color:var(--sea);top:calc(50% - 15px);left:-21px;font-weight:700;font-size:17px}
+.s79 .node79 button{padding:3px 10px;font-size:14px}
+.s79 summary{cursor:pointer;color:var(--sea);font-weight:650;padding:5px}
+.s79 .branch79{padding:5px 0 5px 14px;margin-left:8px;border-left:2px solid #cfe3df;display:grid;gap:6px}
+.s79 .number79{font-size:24px;line-height:1.25;color:var(--sea);font-weight:700}
+.s79 .bar79{border-radius:4px;width:100%;height:8px;background:#dee8e9;overflow:hidden}.s79 .bar79 i{display:block;height:100%;background:var(--sea)}
+.s79 .scroll79{max-height:380px;overflow:auto;padding:3px;scroll-padding:5px}
+.s79 input[type=checkbox]{accent-color:var(--sea);width:17px;height:17px;vertical-align:middle}
+@media(max-width:900px){.s79 .rail79{flex-direction:column}.s79 .node79+div:before{content:'↓';left:calc(50% - 8px);top:-28px}.s79 .node79{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between}}
+@media(max-width:740px){.s79 .cols79,.s79 .pair79{grid-template-columns:1fr}.s79 .box79,.s79 .canvas79{padding:11px}.s79 .b79 span{order:3;flex-basis:100%}.s79 .b79{justify-content:space-between}.s79 .line79{flex-wrap:wrap}.s79 .line79 span{flex-basis:55%}.s79 .field79{flex-basis:110px}.s79 .scroll79{max-height:310px}}
 </style>
 </head>
 <body>
-<header><div class="wrap bar"><div class="brand"><svg viewBox="0 0 36 36" fill="none" aria-hidden="true"><path d="M3 10 18 2l15 8-15 8z" fill="#95EBD3"/><path d="m3 18 15 8 15-8M3 26l15 8 15-8" stroke="#95EBD3" stroke-width="3.2" stroke-linejoin="round"/></svg>KMOrchestrator <span class="meta">第四版 · S3.5</span></div><div class="row"><span class="badge">仅离线演示</span><button class="export" id="export">导出反馈 <span id="count">0</span> ↓</button></div></div><nav id="zones" class="zone wrap" aria-label="设计分区"></nav></header>
+<header><div class="wrap bar"><div class="brand"><svg viewBox="0 0 36 36" fill="none" aria-hidden="true"><path d="M3 10 18 2l15 8-15 8z" fill="#95EBD3"/><path d="m3 18 15 8 15-8M3 26l15 8 15-8" stroke="#95EBD3" stroke-width="3.2" stroke-linejoin="round"/></svg>KMOrchestrator <span class="meta">第四版 · S7.9 设计</span></div><div class="row"><span class="badge">仅离线演示</span><button class="export" id="export">导出反馈 <span id="count">0</span> ↓</button></div></div><nav id="zones" class="zone wrap" aria-label="设计分区"></nav></header>
 <main class="wrap">
 <div class="between lede"><div><h1 id="headline">KMOrchestrator</h1><p id="standfirst">离线设计预览</p></div><div class="cover" id="cover"></div></div>
 <nav class="steps" aria-label="选择设计场景" id="nav"></nav>
@@ -876,7 +914,21 @@ const wbSteps=[
 pages.push(...wbSteps.map(([name,sub,title,intro,topic])=>[name,sub,title,intro,'s78',[topic,'验收方案']]));
 zones.push(['工作台与恢复','S7.8',wbSteps.map((_,i)=>wbPage+i)]);
 zoneTitles.push(['工作台与恢复 · 交互评审','S7.8 离线模拟　/　各例使用独立的合成记录。无真实审批、派发、抢占或重启，不启用 S7d。']);
-const zoneOrder=[bootZone,designZone,commandZone,resourceZone,wbZone,runZone,runZone+1,0,1,5,4,2,3];
+const suitePage=pages.length,suiteZone=zones.length;
+const suiteSteps=[
+ ['路线与原单','30 张 · 8 轮','先做哪一张？','按技术依赖试排。点击轮次和原号核对来源、前置与本轮退出条件。','排期与原单'],
+ ['流程设计器','#71 – 72','调整流程后，哪些实例会受影响？','在草案里拖放步骤，或用箭头调整次序。试着跳过独验，再查看预演结果。','图形工作流'],
+ ['Filter','#67 – 68','把同一组条件带到不同页面','按原号、建议等级和来源筛选。视图只保存条件，正式部署后每次打开都需重新核权。','Filter 与视图'],
+ ['层级与依赖','#69 – 70','什么挡住了这张工单？','展开工单与资源，从等待关系找到持有者。切换现场，比较哪些结果仍能复用。','层级与依赖'],
+ ['Sprint','#73','到期、达标、预算用尽，分别会怎样？','切换本轮的停止条件。观察在途操作、未交条款和连续工作线。','Sprint 与连续线'],
+ ['RAG','#74 – 75','为什么建议增加一步验证？','变更可见范围与资料时效，比较固定流程与检索建议。冻结后继续试验撤权。','RAG 与冻结'],
+ ['灾难恢复','#64 – 66','主工作台失效，怎样恢复？','选择故障范围，在独立入口样例逐项补齐证据。只读重建和正式交还分开处理。','独立灾难恢复'],
+ ['贯穿验收','#60 – 61','哪些结论现在还不能下？','切换取证来源，区分拒绝正确、隔离通过和正式运行证据。','贯穿验收']
+];
+pages.push(...suiteSteps.map(([name,sub,title,intro,topic],i)=>[name,sub,title,intro,i===6?'s79-recovery':'s79',['S7.9 · '+topic,'验收方案']]));
+zones.push(['流程与规划','S7.9',suiteSteps.map((_,i)=>suitePage+i)]);
+zoneTitles.push(['流程与规划 · S7.9','设计评审　/　#47–76 为登记时的原单，演练使用合成情景。所有修改只留在本页。']);
+const zoneOrder=[suiteZone,bootZone,designZone,commandZone,resourceZone,wbZone,runZone,runZone+1,0,1,5,4,2,3];
 const runButton=(key,label,main=false,disabled=false)=>'<button data-run="'+key+'" '+(main?'class="primary" ':'')+(disabled?'disabled':'')+'>'+label+'</button>';
 const runTicket=(label,state,kind,owner,next,actions='')=>'<section class="ticket '+(kind==='good'?'ready':kind==='plain'?'wait':'')+'"><div class="between"><strong>'+label+'</strong>'+pill(state,kind)+'</div><p>'+owner+'</p><small>'+next+'</small>'+actions+'</section>';
 function runFrame(heading,inner,keys){
@@ -1840,7 +1892,7 @@ const resourceLab=(()=>{
  }
  return {screen,act};
 })();
-const topics=[...new Set(pages.flatMap(p=>p[5]))];
+const topics=[...new Set(pages.slice(0,suitePage).flatMap(p=>p[5]))];
 const notes=Object.fromEntries(topics.map(t=>[t,{vote:'未评议',note:''}]));
 let page=bootPage, selected=2, filter=0, step=0, restart=false, fault='ok', subject=topics[0];
 const choices={p:'P1',mode:'逻辑预约',condition:'安全点已核实',stop:false,route:'组播',rule:'必需全数通过',reply:'一岗离线'};
@@ -1920,6 +1972,12 @@ function showPage(){
  $('headline').textContent=zoneTitles[zone][0];$('standfirst').textContent=zoneTitles[zone][1];
  $('nav').hidden=zones[zone][2].length===1;
  $('nav').classList.toggle('short',zone>=runZone);
+ $('nav').classList.toggle('plan79',zone===suiteZone);
+ if(zone===suiteZone){
+  for(const name of suiteSteps.map((_,i)=>pages[suitePage+i][5][0])){
+   if(!topics.includes(name)){topics.push(name);notes[name]={vote:'未评议',note:''};}
+  }
+ }
  $('nav').innerHTML=zones[zone][2].map((i,n)=>'<button data-page="'+i+'" aria-pressed="'+(i===page)+'"><span class="num">0'+(n+1)+'</span><span><strong>'+pages[i][0]+'</strong><small>'+pages[i][1]+'</small></span></button>').join('');
  $('title').textContent=p[2];$('intro').textContent=p[3];$('spec').href=p[4]+'.md';
  $('spec').textContent=page===runPage?'查看 S3 验收记录 ↗':'查看专题设计 ↗';
@@ -1941,6 +1999,7 @@ function showPage(){
  if(zone===commandZone)commandScreen();
  if(zone===resourceZone)resourceLab.screen();
  if(zone===wbZone)workbench.screen();
+ if(zone===suiteZone){studio79.screen();saveNote();}
  if(page===1){
  $('demo').innerHTML=split(pick('p','申请者基准优先级',['P0 未核准','P0 已核准','P1','P2','P3','P4'])+pick('mode','资源管理方式',['逻辑预约','只读观测','受控分配'])+pick('condition','当前条件',['安全点已核实','提交临界区','外部效果未知','独立复核中','信号或回读缺失'])+'<label class="check"><input type="checkbox" data-field="stop" '+(choices.stop?'checked':'')+'>存在有效停令</label>');
  schedule();
@@ -2333,6 +2392,192 @@ const workbench=(()=>{
  });
  return {screen,act,input,select,follow};
 })();
+const studio79=(()=>{
+ const spec79={"schema":"S79-review/1","state":"planning_only","baseline":"5.30.0","after":"S78E","nextReview":"S7D","areas":{"S79A":"设计与清单","S79B":"覆盖与交付","S79C":"原件恢复","S79D":"身份隔离","S79E":"调度与待办","S79F":"验证与历史","S79G":"实证与验收","S79H":"灾难恢复","S79I":"Filter 与视图","S79J":"层级与拓扑","S79K":"流程编排","S79L":"Sprint","S79M":"RAG"},"waves":[{"key":"随行取证","title":"首张自然获准工单","exit":"不加造测试工单。仅在下次真实业务仍运行 5.30 时取证。","tickets":[60]},{"key":"01","title":"恢复与信任","exit":"核清最新可证状态、停令、旧授权和独验身份，保全失败时停写。","tickets":[64,51,52,53,65,66]},{"key":"02","title":"原单与交付","exit":"从清单和基线追到应交条款、批准、关联原单与实证，缺口不被关单掩盖。","tickets":[47,63,48,49,50,57]},{"key":"03","title":"真实调度","exit":"区分建议与核定优先级，队首、许可、下一步和通知一致。","tickets":[62,54,55,76,56]},{"key":"04","title":"查询与关系","exit":"同一权限和水位下，Filter、工单树、资源树和依赖图互相可查。","tickets":[67,68,69,70]},{"key":"05","title":"流程与迭代","exit":"模板静态校验、版本冻结、运行实例与 Sprint 范围分别可追溯。","tickets":[71,72,73]},{"key":"06","title":"隔离验证","exit":"限定验证流程，失败可回查、重复不重派、超限有明确责任人。","tickets":[58,59]},{"key":"07","title":"检索与提案","exit":"在已授权的候选集检索，动态步骤需校验和冻结；失效可停止。","tickets":[74,75]},{"key":"08","title":"贯穿评估","exit":"一项目标核对真实接续、人工介入及重复效果。另行决定 S7d。","tickets":[61]}],"items":[{"id":47,"origin":42,"area":"S79A","suggested":"P0","title":"修复设计来源与清单编号大小写导致的双向导航断点","needs":[]},{"id":48,"origin":21,"area":"S79A","suggested":"P0","title":"接通设计草案、实施核准、执行单和验收条款","needs":[47,63]},{"id":49,"origin":13,"area":"S79B","suggested":"P0","title":"按应交条款核算覆盖，分开签收、集成、验证与发布","needs":[48]},{"id":50,"origin":13,"area":"S79B","suggested":"P1","title":"对账历史目标与验收缺口，区分正式、隔离和未验证","needs":[49,63]},{"id":51,"origin":15,"area":"S79C","suggested":"P0","title":"统一人工恢复与自动收件的原操作证据要求","needs":[]},{"id":52,"origin":20,"area":"S79D","suggested":"P0","title":"持久保存污染记录，防止复核会话换写法或重试复用","needs":[]},{"id":53,"origin":38,"area":"S79D","suggested":"P0","title":"核清岗位失权、密钥轮换和未结复验资格","needs":[52]},{"id":54,"origin":41,"area":"S79E","suggested":"P1","title":"将资源许可缺口带入原工单的统一行动入口","needs":[48,53]},{"id":55,"origin":35,"area":"S79E","suggested":"P1","title":"让队列提示与实际调度一致，显示挡住领取的原单","needs":[54,62]},{"id":56,"origin":29,"area":"S79E","suggested":"P1","title":"分开通知积压、实际待办和异常升级","needs":[54,55]},{"id":57,"origin":45,"area":"S79E","suggested":"P1","title":"纠正未授权转单在共用日志中显示已批准的歧义","needs":[48]},{"id":58,"origin":46,"area":"S79F","suggested":"P1","title":"减少维护者手工准备工作区、构建、回归和归档","needs":[49,51,71]},{"id":59,"origin":14,"area":"S79F","suggested":"P1","title":"将失败反例、历史缺陷与有限退修接回原单","needs":[50,58]},{"id":60,"origin":46,"area":"S79G","suggested":"P1","title":"补齐 5.30 正式冷升级后的自然业务执行证据","needs":[]},{"id":61,"origin":46,"area":"S79G","suggested":"P1","title":"用一项目标验收自主接续和人工介入次数","needs":[66,56,70,72,73,59,75]},{"id":62,"origin":37,"area":"S79E","suggested":"P0","title":"区分计划紧急度与真实调度优先级","needs":[49]},{"id":63,"origin":13,"area":"S79A","suggested":"P0","title":"补齐 S7.9 清单缺档与跨页检索","needs":[47]},{"id":64,"origin":46,"area":"S79H","suggested":"P0","title":"灾备资产清单与快照覆盖缺口","needs":[]},{"id":65,"origin":16,"area":"S79H","suggested":"P0","title":"主服务不可用时的独立恢复控制台","needs":[51,64]},{"id":66,"origin":40,"area":"S79H","suggested":"P0","title":"分级演练灾难恢复与安全交还","needs":[65,53]},{"id":67,"origin":42,"area":"S79I","suggested":"P1","title":"统一 Filter 结构化条件与查询权限","needs":[53,63,62]},{"id":68,"origin":29,"area":"S79I","suggested":"P1","title":"命名筛选、共享视图与脱敏报表","needs":[67]},{"id":69,"origin":39,"area":"S79J","suggested":"P1","title":"项目工单树和资源树双向下钻","needs":[49,67]},{"id":70,"origin":43,"area":"S79J","suggested":"P1","title":"等待拓扑、上游阻塞与最小重做范围","needs":[55,69]},{"id":71,"origin":22,"area":"S79K","suggested":"P0","title":"工作流定义版本化及实例绑定","needs":[48,51,53,76]},{"id":72,"origin":18,"area":"S79K","suggested":"P1","title":"图形编排、校验与差异预演","needs":[70,71]},{"id":73,"origin":4,"area":"S79L","suggested":"P1","title":"Sprint 生命周期、四种边界与连续工作线","needs":[68,71,76]},{"id":74,"origin":20,"area":"S79M","suggested":"P0","title":"先核权再检索的工作流知识库","needs":[52,53,67]},{"id":75,"origin":18,"area":"S79M","suggested":"P1","title":"动态节点生成可解释的计划并冻结引用","needs":[58,71,72,74]},{"id":76,"origin":35,"area":"S79E","suggested":"P0","title":"重排计划与旧版队首、挂起和授权范围兼容","needs":[55,57]}]};
+ const items=spec79.items,waves=spec79.waves;
+ const byId=id=>items.find(t=>t.id===id);
+ const wave=id=>waves.findIndex(w=>w.tickets.includes(id));
+ const ids=a=>a.map(id=>'#'+id).join('、');
+ const initial=['制作','页面回归','权限反例','独立复核','签收'];
+ const defaults=()=>({w:1,id:64,nodes:[...initial],freeze:null,term:'',prio:'全部',source:'全部',saved:null,
+  tree:0,asset:0,policy:3,limit:[false,false,true],rag:0,locked:null,revoked:false,level:3,proof:[false,false,false],case:0});
+ let a=defaults(),drag=null;
+ const btn=(id,label,active=null,off=false)=>'<button type="button" data-p79="'+id+'"'+(active===null?'':' aria-pressed="'+active+'"')+(off?' disabled':'')+'>'+label+'</button>';
+ const group=h=>'<div class="group79">'+h+'</div>';
+ const stack=h=>'<div class="stack79">'+h+'</div>';
+ const box=(title,h)=>'<section class="box79"><h3>'+title+'</h3>'+h+'</section>';
+ const cols=(l,r,equal=false)=>'<div class="'+(equal?'pair79':'cols79')+'">'+l+r+'</div>';
+ const field=(k,name,opts)=>'<label class="field79">'+name+'<select data-v79="'+k+'">'+opts.map(op=>'<option'+(op===a[k]?' selected':'')+'>'+op+'</option>').join('')+'</select></label>';
+ const check=(k,i,name)=>'<label><input type="checkbox" data-v79="'+k+i+'" '+(a[k][i]?'checked':'')+'> '+name+'</label>';
+ const opts=(k,arr)=>group(arr.map((t,i)=>btn(k+i,t,a[k]===i)).join(''));
+ const link=(n,label)=>btn('goto'+n,label+' ↗');
+ const line=(key,n,name,last,sel)=>btn(key,'<b>'+n+'</b><span>'+safe(name)+'</span><small>'+last+'</small>',sel).replace('<button','<button class="line79"');
+ const rows=(list,mode)=>list.map(t=>line(mode+t.id,'#'+t.id,t.title,'建议 '+t.suggested,a.id===t.id)).join('');
+ function original(id){
+  const t=byId(id),next=items.filter(x=>x.needs.includes(id));
+  return box('#'+id+' · '+spec79.areas[t.area],
+   group(pill(t.area,'cool')+pill('建议 '+t.suggested,t.suggested==='P0'?'risk':'plain')+pill('实际 P2 · 挂起'))+
+   '<b>'+safe(t.title)+'</b><p>转单来源 #'+t.origin+'　·　直接前置 '+(ids(t.needs)||'无')+'</p><p>直接影响 '+(ids(next.map(x=>x.id))||'无')+'</p><small>前置仅用于排期评审，转单来源不参与排序。</small>');
+ }
+ function schedule79(){
+  const w=waves[a.w];
+  return cols(stack(waves.map((v,i)=>line('wave'+i,i?v.key:'◇',i?v.title:'随行取证',v.tickets.length+' 单',a.w===i)).join('')),
+   stack('<div class="between"><h3>'+w.key+' · '+w.title+'</h3>'+link(2,'筛选 30 张原单')+'</div><p>'+w.exit+'</p>'+
+    rows(w.tickets.map(byId),'job')+original(a.id)))+
+   detail('队首 #47 仍然挂起 · #76 待核准改序','计划首项 #64 先查备份覆盖。5.30 沿旧序办理，设计排期不改变队首，不继承批准。#60 仅随自然获准的 5.30 业务取证。',true);
+ }
+ function designer(){
+  const nodes=a.nodes,review=nodes.indexOf('独立复核'),invalid=review<0?'缺少独立复核':nodes[0]!=='制作'||nodes.at(-1)!=='签收'?'必须从制作开始，签收结束':review!==nodes.length-2?'独验必须在两项检查之后':'';
+  const delta=initial.filter((n,i)=>nodes.indexOf(n)!==i).map(n=>n+' '+(initial.indexOf(n)+1)+' → '+(nodes.includes(n)?nodes.indexOf(n)+1:'移除'));
+  return '<div class="canvas79"><div class="between">'+pill('示例 · 批准按钮改动','cool')+group(btn('skip',review<0?'恢复独验':'移除独验')+btn('undo','还原草案'))+'</div><div class="rail79">'+
+   nodes.map((n,i)=>'<div class="node79" draggable="true" data-step79="'+i+'"><small>0'+(i+1)+' · '+(n==='独立复核'?'独验岗':n==='签收'?'主控':'执行岗')+'</small><b>'+n+'</b>'+group(
+    btn('up'+i,'←',null,i===0).replace('<button','<button aria-label="前移'+n+'"')+btn('down'+i,'→',null,i===nodes.length-1).replace('<button','<button aria-label="后移'+n+'"'))+'</div>').join('')+
+   '</div><small>成功沿箭头前进　·　验证失败 → 退修一次 → 仍失败则转人工　·　操作结果不明 → 冻结原号</small></div>'+
+   cols(box('当前实例 · v1','<p>'+initial.join(' → ')+'</p>'+pill('旧实例保留 v1','good')+'<small>示例 A 正在检查页面。新版本不能自动替换它。</small>'),
+    box('草案 · v2',group(pill(invalid?'校验不通过':'样例顺序有效',invalid?'bad':'good')+btn('preview','冻结预演',null,!!invalid||!delta.length))+
+    '<p>'+(invalid||'差异')+'　'+(delta.join('，')||'与原版一致')+'</p><small>'+(a.freeze?'已冻结的评审副本 · '+a.freeze.join(' → '):'仅对新实例预演。冻结不代表发布或批准。')+'</small>'),true);
+ }
+ function results(){
+  const q=a.term.trim().toLowerCase(),res=items.filter(t=>(!q||(q.startsWith('#')?String(t.id)===q.slice(1):[t.id,t.title,t.area,spec79.areas[t.area]].some(x=>String(x).toLowerCase().includes(q))))
+   &&(a.prio==='全部'||t.suggested===a.prio)&&(a.source==='全部'||(t.id<62)===(a.source==='原有')));
+  return '<div class="between"><b>命中 '+res.length+' / 30</b><small>全部挂起　·　实际 P2　·　数字迭代 1</small></div>'+
+   (res.length?'<div class="stack79 scroll79">'+rows(res,'see')+'</div>':detail('没有匹配原单','清空条件后再试，不显示上一次的详情。'));
+ }
+ function filters(){
+  return group('<label class="field79">原号 / 标题 / 主题<input type="search" data-q79 maxlength="80" placeholder="#64 或 恢复" value="'+safe(a.term)+'"></label>'+
+   field('prio','建议优先级',['全部','P0','P1'])+field('source','登记范围',['全部','原有','新增'])+btn('clear','清空条件'))+
+   cols('<div class="stack79" id="r79">'+results()+'</div>',box('我的视图 · 限本页',group(btn('save','保存条件')+btn('load','重开',null,!a.saved)+btn('out','导出条件',null,!a.saved))+
+    '<p>'+(a.saved?'评审视图　·　'+safe(a.saved.term||'所有标题')+' / '+a.saved.prio+' / '+a.saved.source:'保存一组筛选，再清空并重开。')+'</p>'+
+    '<small>点结果回到排期中的原号。导出仅含保存的条件，不传递权限、结果集或授权。</small>'+link(3,'查看层级样例')),true);
+ }
+ function layers(){
+  const change=a.asset,t=a.tree,
+   tree=(name,children)=>'<details open><summary>'+name+'</summary><div class="branch79">'+children+'</div></details>';
+  return cols(box('工单树 · 合成',tree('示例工程 / 本轮目标',tree('T10 · 审批按钮',btn('tree0','T11　页面验证',t===0)+btn('tree1','T12　术语核对',t===1))+btn('tree2','T20　回归测试',t===2))+'<small>原单 3 项，关联项不重复计入。展开只改变显示。</small>'),
+   box('资源树 · 合成',tree('本机 / 验证环境',tree('浏览器池 · 总量 1',btn('resource','B01　'+['T20 持有','已归还','配置变化'][change],t!==1))+tree('快捷引用',btn('alias','浏览器别名 → B01',t!==1)))+'<small>别名指向同一资源。容量按规范 ID 去重。</small>'),true)+
+   box('等待路径与重做范围',opts('asset',['席位被占用','原配置归还','环境已改变'])+
+   (t===1?detail('T12 → 已核术语表','不依赖浏览器，可保留已有核对结果。'):
+    t===2?detail(change?'T20 → 已交还 B01':'T20 → 持有 B01 → T11 等待',change?'沿回执核对归还，不重新执行已完成的测试。':'已有持有者，未发现闭环。不能强制收回。'):
+    detail(['T11 → 等待 B01 → 持有者 T20','T11 → B01 可用 → 重核资格','T11 → B01 配置变化 → 重做页面验证'][change],
+     ['B01 可用 0 / 1。归还前不预占其他资源。','可复用匹配的检查点。核权和整组预留仍要通过。','仅重建页面环境并重做受影响检查，T12 结果保留。'][change],change!==1))+
+    group(link(1,'预演流程')+link(4,'核对 Sprint')));
+ }
+ function sprint(){
+  const mode=['时间','目标','预算','混合'],names=['已到截止时间','必需条款已齐','预算已用尽'];
+  const stop=names.filter((_,i)=>a.limit[i]&&(a.policy===3||a.policy===i));
+  const metric=(label,val,pct)=>box(label,'<div class="number79">'+val+'</div><div class="bar79"><i style="width:'+pct+'%"></i></div>');
+  return group(pill('示例 S-01 · 范围已冻结','cool')+opts('policy',mode))+
+   cols(box('模拟当前事实',names.map((x,i)=>check('limit',i,x)).join('')+'<small>混合模式触及任一边界即停新领。同时命中的原因一并保留。</small>'),
+    stack(cols(metric('条款通过',a.limit[1]?'3 / 3':'2 / 3',a.limit[1]?100:67),metric('已结 + 预扣',a.limit[2]?'5 + 1 / 6':'3 + 1 / 6',a.limit[2]?100:67),true)+
+    detail(stop.length?'停止新领 · '+stop.join('、'):'本轮边界尚未触发', (a.limit[1]?'目标达标，核清在途后复盘。':'仍欠 1 条。'+(stop.length?'按原号提议退回积压或结转。':'实领时仍核资源与通道额度。'))+
+     ' 1 笔在途继续对账，不重复预扣。',!!stop.length&&!a.limit[1])))+
+   detail('连续线 · 不参加 S-01','可独立推进。全局停令、共同资源和通道授权仍然生效。旧迭代 1 不自动转成 Sprint。');
+ }
+ function retrieval(){
+  const k=a.rag,f=a.locked,blocked=f==='extra'&&(k===1||a.revoked);
+  const head=['可用依据 · 规范 G3 / v2','无可见依据','索引过期','没有合格命中','检索授权已撤回'][k];
+  return opts('rag',['可用','独验自检前','索引滞后','无命中','已撤权'])+
+   cols(box('1　先核权，再检索','<small>本工程　→　岗位隔离　→　有效版本　→　本地词项排序</small>'+pill(head,k?'risk':'good')+
+    '<p>'+['本版批准按钮变更涉及权限。建议另加撤权反例，预计消耗 1 次检查。','自检前不提供待审材料，停在无材料自检。','退回结构化查询。示例中只核清固定模板。','使用仍有效的固定模板，不生成新步骤。','不再显示原片段。重新核定受影响的范围。'][k]+'</p>'),
+   box('2　差异与冻结',group(btn('pin','冻结样例',null,!!f||k===1||k===4)+btn('unpin','另拟一版',null,!f))+
+    '<b>'+(blocked?'已冻结 · 引用不可用，暂停受影响步骤。恢复可见后仍需另拟并复核。':f==='extra'?'已冻结 · 模板 v1 + 撤权反例 · G3 / v2':f==='fixed'?'已冻结 · 固定模板 v1':k===1||k===4?'待核，禁止自动切换':k?'可预演固定模板 v1':'拟加 1 项，保留全部必需关口')+'</b>'+
+    '<small>样例仅演示版本引用。恢复时不重新排序或改派。重新提案须独立核验。</small>'),true)+
+   detail('硬性关口始终生效','检索结果只作建议。即使材料中要求删除独验，也必须拒绝。不调用外部模型，不启动向量服务。');
+ }
+ function recovery(){
+  const names=['代理断连','工作区损坏','宿主崩溃','账本损坏','整机丢失'];
+  const tests=[
+   ['定位原操作','核对回件和实际效果','排除重复派发'],
+   ['保全未提交成果','新目录核对基线与候选','核对原任务和资源'],
+   ['旧写者已隔离','确认未决提交终局','核对停令与原操作'],
+   ['可信目标与全备齐全','增量连续且无缺尾','旧写者已隔离且在途已对账'],
+   ['独立副本与工具可用','空白环境还原到可信水位','旧机复归仍被拒写且已对账']
+  ][a.level];
+  const missing=tests.filter((_,i)=>!a.proof[i]);
+  return group(names.map((n,i)=>btn('level'+i,'H-L'+(i+1)+' '+n,a.level===i)).join(''))+
+   cols(box('故障范围 · '+names[a.level],'<p>'+['回原号核对回件，避免补发。','仅重建受损任务环境。','独立入口核实原库与唯一写者。','在副本核实目标水位，禁止以旧签收覆盖新事实。','模拟主机与本地副本一同损坏。'][a.level]+'</p>'+pill('只读演练 · 无交权动作','cool')),
+    box('依次核对证据',tests.map((t,i)=>check('proof',i,t)).join('')+
+    detail(missing.length?'阻断 · 尚缺 '+missing.length+' 项':'样例证据齐备 · 待独立复验',missing.length?'下一项　'+missing[0]:'单列未决、停令和实测时间。逐项核准后才能交还，不自动恢复派发。',!!missing.length)),true)+
+   detail('现有快照 1138 仅可证当时的 46 单','其后新增的 30 单需要另核备份覆盖。恢复点目标和恢复时限待定，不能把未知填成零。',true);
+ }
+ function evidence(){
+  const examples=[
+   ['登记时 · 仅规划','30 张挂起 · 0 张开工','缺少自然业务取证。正式工单存在不证明新能力可用。'],
+   ['模拟 · 正确拒绝','撤权时阻止一次重派','只证明该反例受到阻断。不能据此宣称已完成恢复。'],
+   ['模拟 · 隔离恢复','原号回件 1 次 · 重复效果 0 次','核对冻结流程、授权、预算及后继领取。仍不属于 5.30 正式业务。'],
+   ['正式验收要求 · 未验','用户决策 / 人工传话 / 故障接管 分开计数','沿一项目标从原件追踪到签收与后继，核对真实执行、重复效果和介入次数。']
+  ][a.case];
+  return opts('case',['当前基线','拒绝样例','恢复样例','正式判据'])+
+   box(examples[0],'<b>'+examples[1]+'</b><p>'+examples[2]+'</p>')+
+   cols(original(60),original(61),true)+
+   group('<a href="acceptance.md#s79-checks" target="_blank" rel="noopener">逐单验收方案 ↗</a>'+link(0,'返回排期')+pill('S7d 另行决定','risk'));
+ }
+ function screen(){
+  const i=page-suitePage;
+  $('demo').innerHTML='<div class="s79"><div class="b79"><b>S7.9　/　0'+(i+1)+'</b><span>离线评审　·　不连接宿主，不签收或派发</span>'+btn('reset','重置样例')+'</div>'+
+   [schedule79,designer,filters,layers,sprint,retrieval,recovery,evidence][i]()+'</div>';
+ }
+ function move(i,j){
+  if(i<0||j<0||i>=a.nodes.length||j>=a.nodes.length)return;
+  a.nodes.splice(j,0,a.nodes.splice(i,1)[0]);
+ }
+ const demo=$('demo');
+ demo.addEventListener('click',e=>{
+  const el=e.target.closest('[data-p79]');
+  if(zone!==suiteZone||!el||el.disabled)return;
+  const [,key,num]=el.dataset.p79.match(/^([a-z]+)(\d*)$/),n=+num;
+  let focus=el.dataset.p79;
+  switch(key){
+   case 'goto':page=suitePage+n;showPage();return;
+   case 'reset':a=defaults();break;
+   case 'wave':a.w=n;a.id=waves[n].tickets[0];break;
+   case 'job':a.id=n;break;
+   case 'see':a.id=n;a.w=wave(n);page=suitePage;showPage();return;
+   case 'up':case 'down':{const j=n+(key==='up'?-1:1);move(n,j);focus=key+j;break;}
+   case 'undo':a.nodes=[...initial];break;
+   case 'skip':if(a.nodes.includes('独立复核'))a.nodes.splice(a.nodes.indexOf('独立复核'),1);else a.nodes.splice(-1,0,'独立复核');break;
+   case 'preview':a.freeze=[...a.nodes];break;
+   case 'clear':a.term='';a.prio=a.source='全部';break;
+   case 'save':a.saved={term:a.term,prio:a.prio,source:a.source};break;
+   case 'load':Object.assign(a,a.saved);break;
+   case 'out':downloadJSON({format:'s79-demo-filter/v1',criteria:a.saved},'s79-filter.json');return;
+   case 'tree':case 'asset':case 'policy':case 'case':a[key]=n;break;
+   case 'rag':a.rag=n;if(n===4&&a.locked==='extra')a.revoked=true;break;
+   case 'resource':case 'alias':a.tree=0;break;
+   case 'pin':a.locked=a.rag?'fixed':'extra';break;
+   case 'unpin':a.locked=null;a.revoked=false;break;
+   case 'level':a.level=n;a.proof=[false,false,false];break;
+   default:return;
+  }
+  const folded=[...demo.querySelectorAll('.s79 details')].map(d=>!d.open);
+  screen();
+  if(key!=='reset')demo.querySelectorAll('.s79 details').forEach((d,i)=>{if(folded[i])d.open=false;});
+  demo.querySelector('[data-p79="'+focus+'"]')?.focus({preventScroll:true});
+ });
+ demo.addEventListener('input',e=>{
+  if(zone!==suiteZone||!e.target.matches('[data-q79]'))return;
+  a.term=e.target.value;$('r79').innerHTML=results();
+ });
+ demo.addEventListener('change',e=>{
+  const k=e.target.dataset.v79;if(zone!==suiteZone||!k)return;
+  if(k==='source'||k==='prio')a[k]=e.target.value;
+  else a[k.slice(0,-1)][+k.at(-1)]=e.target.checked;
+  screen();demo.querySelector('[data-v79="'+k+'"]')?.focus({preventScroll:true});
+ });
+ demo.addEventListener('dragstart',e=>{
+  const node=e.target.closest('[data-step79]');if(!node)return;
+  drag=+node.dataset.step79;e.dataTransfer.setData('text/plain',String(drag));
+ });
+ demo.addEventListener('dragover',e=>{if(drag!==null&&e.target.closest('[data-step79]'))e.preventDefault();});
+ demo.addEventListener('drop',e=>{
+  const node=e.target.closest('[data-step79]');if(drag===null||!node)return;
+  e.preventDefault();move(drag,+node.dataset.step79);drag=null;screen();
+ });
+ demo.addEventListener('dragend',()=>{drag=null;});
+ return {screen};
+})();
+if(location.hash==='#s79')page=suitePage;
+window.addEventListener('hashchange',()=>{if(location.hash==='#s79'){page=suitePage;showPage();}});
 showPage();saveNote();workbench.follow();
 </script>
 </body>

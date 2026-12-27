@@ -1,0 +1,110 @@
+{
+  "schema": "S79-review/1",
+  "state": "planning_only",
+  "baseline": "5.30.0",
+  "after": "S78E",
+  "nextReview": "S7D",
+  "areas": {
+    "S79A": "设计与清单",
+    "S79B": "覆盖与交付",
+    "S79C": "原件恢复",
+    "S79D": "身份隔离",
+    "S79E": "调度与待办",
+    "S79F": "验证与历史",
+    "S79G": "实证与验收",
+    "S79H": "灾难恢复",
+    "S79I": "Filter 与视图",
+    "S79J": "层级与拓扑",
+    "S79K": "流程编排",
+    "S79L": "Sprint",
+    "S79M": "RAG"
+  },
+  "waves": [
+    {
+      "key": "随行取证",
+      "title": "首张自然获准工单",
+      "exit": "不加造测试工单。仅在下次真实业务仍运行 5.30 时取证。",
+      "tickets": [60]
+    },
+    {
+      "key": "01",
+      "title": "恢复与信任",
+      "exit": "核清最新可证状态、停令、旧授权和独验身份，保全失败时停写。",
+      "tickets": [64, 51, 52, 53, 65, 66]
+    },
+    {
+      "key": "02",
+      "title": "原单与交付",
+      "exit": "从清单和基线追到应交条款、批准、关联原单与实证，缺口不被关单掩盖。",
+      "tickets": [47, 63, 48, 49, 50, 57]
+    },
+    {
+      "key": "03",
+      "title": "真实调度",
+      "exit": "区分建议与核定优先级，队首、许可、下一步和通知一致。",
+      "tickets": [62, 54, 55, 76, 56]
+    },
+    {
+      "key": "04",
+      "title": "查询与关系",
+      "exit": "同一权限和水位下，Filter、工单树、资源树和依赖图互相可查。",
+      "tickets": [67, 68, 69, 70]
+    },
+    {
+      "key": "05",
+      "title": "流程与迭代",
+      "exit": "模板静态校验、版本冻结、运行实例与 Sprint 范围分别可追溯。",
+      "tickets": [71, 72, 73]
+    },
+    {
+      "key": "06",
+      "title": "隔离验证",
+      "exit": "限定验证流程，失败可回查、重复不重派、超限有明确责任人。",
+      "tickets": [58, 59]
+    },
+    {
+      "key": "07",
+      "title": "检索与提案",
+      "exit": "在已授权的候选集检索，动态步骤需校验和冻结；失效可停止。",
+      "tickets": [74, 75]
+    },
+    {
+      "key": "08",
+      "title": "贯穿评估",
+      "exit": "一项目标核对真实接续、人工介入及重复效果。另行决定 S7d。",
+      "tickets": [61]
+    }
+  ],
+  "items": [
+    {"id":47,"origin":42,"area":"S79A","suggested":"P0","title":"修复设计来源与清单编号大小写导致的双向导航断点","needs":[]},
+    {"id":48,"origin":21,"area":"S79A","suggested":"P0","title":"接通设计草案、实施核准、执行单和验收条款","needs":[47,63]},
+    {"id":49,"origin":13,"area":"S79B","suggested":"P0","title":"按应交条款核算覆盖，分开签收、集成、验证与发布","needs":[48]},
+    {"id":50,"origin":13,"area":"S79B","suggested":"P1","title":"对账历史目标与验收缺口，区分正式、隔离和未验证","needs":[49,63]},
+    {"id":51,"origin":15,"area":"S79C","suggested":"P0","title":"统一人工恢复与自动收件的原操作证据要求","needs":[]},
+    {"id":52,"origin":20,"area":"S79D","suggested":"P0","title":"持久保存污染记录，防止复核会话换写法或重试复用","needs":[]},
+    {"id":53,"origin":38,"area":"S79D","suggested":"P0","title":"核清岗位失权、密钥轮换和未结复验资格","needs":[52]},
+    {"id":54,"origin":41,"area":"S79E","suggested":"P1","title":"将资源许可缺口带入原工单的统一行动入口","needs":[48,53]},
+    {"id":55,"origin":35,"area":"S79E","suggested":"P1","title":"让队列提示与实际调度一致，显示挡住领取的原单","needs":[54,62]},
+    {"id":56,"origin":29,"area":"S79E","suggested":"P1","title":"分开通知积压、实际待办和异常升级","needs":[54,55]},
+    {"id":57,"origin":45,"area":"S79E","suggested":"P1","title":"纠正未授权转单在共用日志中显示已批准的歧义","needs":[48]},
+    {"id":58,"origin":46,"area":"S79F","suggested":"P1","title":"减少维护者手工准备工作区、构建、回归和归档","needs":[49,51,71]},
+    {"id":59,"origin":14,"area":"S79F","suggested":"P1","title":"将失败反例、历史缺陷与有限退修接回原单","needs":[50,58]},
+    {"id":60,"origin":46,"area":"S79G","suggested":"P1","title":"补齐 5.30 正式冷升级后的自然业务执行证据","needs":[]},
+    {"id":61,"origin":46,"area":"S79G","suggested":"P1","title":"用一项目标验收自主接续和人工介入次数","needs":[66,56,70,72,73,59,75]},
+    {"id":62,"origin":37,"area":"S79E","suggested":"P0","title":"区分计划紧急度与真实调度优先级","needs":[49]},
+    {"id":63,"origin":13,"area":"S79A","suggested":"P0","title":"补齐 S7.9 清单缺档与跨页检索","needs":[47]},
+    {"id":64,"origin":46,"area":"S79H","suggested":"P0","title":"灾备资产清单与快照覆盖缺口","needs":[]},
+    {"id":65,"origin":16,"area":"S79H","suggested":"P0","title":"主服务不可用时的独立恢复控制台","needs":[51,64]},
+    {"id":66,"origin":40,"area":"S79H","suggested":"P0","title":"分级演练灾难恢复与安全交还","needs":[65,53]},
+    {"id":67,"origin":42,"area":"S79I","suggested":"P1","title":"统一 Filter 结构化条件与查询权限","needs":[53,63,62]},
+    {"id":68,"origin":29,"area":"S79I","suggested":"P1","title":"命名筛选、共享视图与脱敏报表","needs":[67]},
+    {"id":69,"origin":39,"area":"S79J","suggested":"P1","title":"项目工单树和资源树双向下钻","needs":[49,67]},
+    {"id":70,"origin":43,"area":"S79J","suggested":"P1","title":"等待拓扑、上游阻塞与最小重做范围","needs":[55,69]},
+    {"id":71,"origin":22,"area":"S79K","suggested":"P0","title":"工作流定义版本化及实例绑定","needs":[48,51,53,76]},
+    {"id":72,"origin":18,"area":"S79K","suggested":"P1","title":"图形编排、校验与差异预演","needs":[70,71]},
+    {"id":73,"origin":4,"area":"S79L","suggested":"P1","title":"Sprint 生命周期、四种边界与连续工作线","needs":[68,71,76]},
+    {"id":74,"origin":20,"area":"S79M","suggested":"P0","title":"先核权再检索的工作流知识库","needs":[52,53,67]},
+    {"id":75,"origin":18,"area":"S79M","suggested":"P1","title":"动态节点生成可解释的计划并冻结引用","needs":[58,71,72,74]},
+    {"id":76,"origin":35,"area":"S79E","suggested":"P0","title":"重排计划与旧版队首、挂起和授权范围兼容","needs":[55,57]}
+  ]
+}
