@@ -413,10 +413,13 @@ pub(super) fn pump_epoch(home: &Path, cfg: &Config, db: &SqliteLedger, epoch: &s
         && j.state == "queued"
         && s.native.ready_for(epoch, j.group)
     {
-        Some(
-            db.transact(|tx| dispatch_checked(tx, idx, Some(epoch)))
-                .map_err(err)?,
-        )
+        db.transact(|tx| {
+            if !super::command_center::before_dispatch(tx, epoch)? {
+                return Ok(None);
+            }
+            dispatch_checked(tx, idx, Some(epoch)).map(Some)
+        })
+        .map_err(err)?
     } else {
         None
     };

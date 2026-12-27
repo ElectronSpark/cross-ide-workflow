@@ -566,6 +566,7 @@ body:has(dialog[open]){overflow:hidden}
           </dl>
           <p id="codexReason" hidden class="notice warn"></p>
           <div id="codexPending" hidden class="notice warn between"></div>
+          <p class="small">这里设置上限属于独立新批，会全新替换原范围、余量与期限。按问卷批准范围启用或收窄，请到「指挥与审批」。</p>
           <div class="row">
             <button id="codexBudget" data-team class="primary">设置派发上限</button>
             <button id="codexStop" data-team class="danger">撤销派发授权</button>
@@ -1086,6 +1087,7 @@ function connection() {
   if (!validAGGuard(ag) || !ag.active) $("agEnable").disabled = true;
   const codex = state?.team?.gateway?.codex;
   if (codex && (codex.pending != null || codex.cooldown*1000 > Date.now())) $("codexBudget").disabled = true;
+  if ($("permitPanel")) updatePermitControls();
   $("teamSubmit").disabled = !online || !state?.team || sending || ($("teamDialog").open && !!edit?.locked);
   $("teamCancel").disabled = sending;
   $("refresh").disabled = sending || Boolean(pairing);
@@ -1556,6 +1558,7 @@ $("teamForm").onsubmit = async event => {
   try {
     if (edit.ballot) body.answers = collectBallot(edit.ballot);
     for (const spec of fields) if (!spec.input.disabled) body[spec.name] = parseField(spec);
+    if (edit.permit) preparePermit(body,edit.permit);
     if (conversation && !state.items.some(item => item.id === body.job))
       throw Error("请填写当前项目中已有的原工单号。");
     if (area === "design" && body.op === "freeze" && body.clear !== true)
@@ -1604,12 +1607,14 @@ $("teamForm").onsubmit = async event => {
       }
       return;
     }
-    if (edit?.ballot) edit.locked = true;
+    if (edit?.ballot || edit?.permit) edit.locked = true;
     $("teamDialog").close();
     if (ag) result(body.op === "ag_enable" ? "Antigravity 接入已启用。请复制提示词，在受信工程中核验本机接口。" : "已撤销 Antigravity 接入。");
     else if (seat && ["issue","observe"].includes(body.op)) revealSeat(body.actor,response.seat,body.op === "observe");
     else if (area === "command_center" && body.op === "ballot")
       result("已记录 "+body.answers.length+" 题答复。未勾选项保持原状。批准不会自动启用派发，请逐项核对原件。");
+    else if (area === "command_center" && Object.hasOwn(permitActions,body.op))
+      result(permitActions[body.op]+"已记录。请核对当前通道、原工单和实际预扣情况。");
     else if (conversation) {
       if (commandJob !== body.job) $("commandQuery").value = "";
       commandJob = body.job;
@@ -1779,6 +1784,156 @@ function collectBallot(questions) {
     return answer;
   });
 }
+const permitActions = {activate:"启用已批准范围",narrow:"收窄授权",withdraw:"撤销授权"};
+function permitScope() {
+  const {gateway,command_center:model} = state.team;
+  const codex = gateway.codex;
+  const now = Math.floor(Date.now()/1000);
+  const live = codex.same_epoch === true && codex.remaining > 0 && codex.until > now;
+  const op = live ? "narrow" : "activate";
+  const ranges = [];
+  const blocked = state.paused ? "已暂停派发。" :
+    hasPendingWork() || ["conflict","held","legacy","uncertain"].includes(state.executor_seat?.state) ?
+      "当前有在途或待核操作，请先核对原件。" :
+    codex.cooldown > now ? "通道冷却至 "+format(codex.cooldown)+"。" : "";
+  if (blocked) return {op,ranges,reason:blocked+"仍可撤销后续授权。"};
+  const unfinished = new Map();
+  for (const job of state.items) {
+    if (job.state !== "done" && !unfinished.has(job.group)) unfinished.set(job.group,job);
+  }
+  const groups = [], keys = [], answers = [];
+  let limit = live ? codex.remaining : 30;
+  let until = live ? codex.until : now+86400;
+  for (const group of live ? codex.groups : unfinished.keys()) {
+    const job = unfinished.get(group);
+    if (!job) break;
+    if (!live) {
+      const request = model.requests.find(r => r.active && r.group === group && r.job === job.id);
+      if (!request || !canApprove(request)) break;
+      const answer = model.answers.findLast(a => a.key === request.key && a.choice !== "explain");
+      if (answer?.choice !== "approve" || !(answer.until > now) || !(answer.limit > 0) ||
+          (answer.epoch != null && answer.epoch !== gateway.epoch)) break;
+      keys.push(request.key);
+      answers.push(answer.id);
+      limit = Math.min(limit,answer.limit);
+      until = Math.min(until,answer.until);
+    }
+    groups.push(group);
+    ranges.push({groups:[...groups],keys:[...keys],answers:[...answers],limit,until});
+  }
+  const reason = live ? "有效余量不能重复核准。只能收窄原有范围、次数和期限，或撤销后续授权。" :
+    ranges.length ? "可按队首顺序启用。多个目标共用最小次数上限和最早截止时间。" :
+    "队首暂无可启用的批准。请核对未完目标、申请、最近裁定、期限和复核前置。";
+  return {op,ranges,reason};
+}
+function updatePermitControls() {
+  const {op,ranges,reason} = permitScope();
+  const codex = state.team.gateway.codex;
+  text("permitHint",reason);
+  show("permitActivate",op === "activate");
+  show("permitNarrow",op === "narrow");
+  $("permitActivate").disabled = !online || sending || op !== "activate" || !ranges.length;
+  $("permitNarrow").disabled = !online || sending || op !== "narrow" || !ranges.length;
+  $("permitWithdraw").disabled = !online || sending || (op !== "narrow" && codex.pending == null);
+}
+function permitDialog(op) {
+  if (!online || sending || $("teamDialog").open) return;
+  const {epoch,codex} = state.team.gateway;
+  const available = permitScope();
+  const withdraw = op === "withdraw";
+  if (!withdraw && (op !== available.op || !available.ranges.length)) return result(available.reason,"warn");
+  const fields = [];
+  const {ranges} = available;
+  if (!withdraw) fields.push(
+    field("scope","目标范围（按顺序连续选择）","number",{wide:true,value:1,
+      choices:ranges.map((r,i) => [i+1,ids(r.groups)])}),
+    field("limit","本机派发次数上限","number"),
+    field("until","授权截止时间","date",{horizon:86400})
+  );
+  fields.push(field("evidence","订阅与执行能力核对依据","long",{limit:200,hint:"最多 200 字，勿填写凭据或账号信息。"}));
+  teamForm("command_center",permitActions[op],
+    state.project+" · 已绑定的 Codex · 入口代次 "+epoch+" · 通道版本 "+codex.version+"\n"+
+    (withdraw ? "停止目标 "+ids(codex.groups)+" 的后续派发。已发操作保留原预扣，仍须沿原号核对回件。" :
+      available.reason+"制作、自检和独验分别占一次。模型调用可能联网并使用订阅额度。"),
+    {op},fields,"确认"+permitActions[op]);
+  const confirm = el("input");
+  confirm.id = "permitConfirmed";
+  confirm.type = "checkbox";
+  confirm.required = true;
+  const check = el("label",null,"wide permission");
+  check.append(confirm,el("span",withdraw ? "我已核对绑定入口、订阅与执行能力情况，确认撤销后续授权。" :
+    "我已核对当前订阅可用、绑定入口具备执行能力，并确认上述目标、次数和期限。"));
+  $("teamFields").append(check);
+  edit.permit = {confirm,ranges,epoch,version:codex.version};
+  if (withdraw) return;
+  const [scope,limit,until] = fields;
+  const hint = el("small");
+  scope.box.append(hint);
+  until.input.step = 1;
+  scope.input.onchange = () => {
+    const range = ranges[Number(scope.input.value)-1];
+    limit.input.max = range.limit;
+    const end = localTime(range.until)+":"+String(new Date(range.until*1000).getSeconds()).padStart(2,"0");
+    until.input.max = end;
+    if (!until.input.value || until.input.value > end) until.input.value = end;
+    hint.textContent = (op === "activate" ? "依据答复 "+ids(range.answers) : "按当前剩余额度")+
+      " · 共用上限 "+range.limit+" 次 · 最晚 "+format(range.until);
+  };
+  scope.input.onchange();
+}
+function preparePermit(body,permit) {
+  const {epoch,codex} = state.team.gateway;
+  if (!permit.confirm.checked) throw Error("请明确确认已核对订阅与执行能力。");
+  if (permit.epoch !== epoch || permit.version !== codex.version)
+    throw Error("入口代次或通道版本已变，请关闭后核对最新授权。");
+  if (body.op === "withdraw") return;
+  const {op,ranges} = permitScope();
+  const range = ranges[body.scope-1];
+  if (body.op !== op || !range || JSON.stringify(range) !== JSON.stringify(permit.ranges[body.scope-1]))
+    throw Error("申请、通道或有效范围已变化，请关闭后重新核对。");
+  if (!Number.isInteger(body.limit) || body.limit < 1 || body.limit > range.limit || body.until > range.until)
+    throw Error("次数和截止时间不能超过所选范围的有效上限。");
+  delete body.scope;
+  if (op === "activate") body.keys = range.keys;
+  else body.groups = range.groups;
+}
+function permitPanel(model) {
+  const {epoch,codex} = state.team.gateway;
+  const labels = {...permitActions,codex_budget:"通道独立新批",codex_stop:"通道撤销",invalidate:"授权失效"};
+  const controls = toolsRow();
+  for (const [op,id] of [["activate","permitActivate"],["narrow","permitNarrow"],["withdraw","permitWithdraw"]]) {
+    const button = teamButton(permitActions[op],() => permitDialog(op),op === "withdraw" ? "danger" : "primary");
+    button.id = id;
+    controls.append(button);
+  }
+  const hint = el("p",null,"small");
+  hint.id = "permitHint";
+  const panel = group("panel padded stack",
+    group("between",el("h2","Codex 派发授权"),badge(dispatchStatus(state),codex.enabled ? "good" : "warn")),
+    fieldList(["入口代次",epoch],["通道版本","v"+codex.version],["核准目标",ids(codex.groups)],
+      ["本机剩余",codex.remaining == null ? "尚未核准" : codex.remaining+" 次"],
+      ["有效期至",format(codex.until)],["在途操作",codex.pending == null ? "无" : "#"+codex.pending]),
+    hint,controls);
+  panel.id = "permitPanel";
+  function changeRow(change) {
+    const row = record(group("between",el("strong","#"+change.id+" · "+labels[change.op]),el("time",format(change.time))),
+      fieldList(["记录来源","岗位 "+change.actor+" · 入口 "+change.epoch+" · 通道 v"+change.version],
+        ["目标范围",ids(change.groups)],["变更额度",change.limit+" 次 · 截止 "+format(change.until)],
+        ["引用答复",ids(change.answers)],["核对依据",change.evidence]));
+    row.dataset.permit = change.id;
+    return row;
+  }
+  const [latest,...earlier] = model.permits.slice().reverse();
+  if (latest) panel.append(group("fragment stack tight",el("h3","最近一次变更"),changeRow(latest)));
+  if (earlier.length) {
+    const history = el("details",null,"revision");
+    history.id = "permitHistory";
+    history.open = !!$("permitHistory")?.open;
+    history.append(el("summary","历史变更 · "+earlier.length+" 次"),group("fragment stack",...earlier.map(changeRow)));
+    panel.append(history);
+  }
+  return panel;
+}
 function renderCommandExtras(model) {
   const center = $("approvalCenter");
   const requests = model.requests;
@@ -1918,6 +2073,10 @@ function renderCommandExtras(model) {
   if (past.length) history.append(group("fragment stack",...past.map(requestRow)));
   else history.append(el("p","暂无历史申请。","small"));
   center.replaceChildren(pending,history);
+  if (Array.isArray(model.permits) && state.team.gateway?.codex) {
+    center.append(permitPanel(model));
+    updatePermitControls();
+  }
 }
 function renderCommandCenter(model) {
   show("commandTab",!!model);
@@ -2793,7 +2952,7 @@ $("codexBudget").onclick = () => {
   const unfinished = [...new Set(state.items.filter(item=>item.state!=="done").map(item=>item.group))];
   if (!unfinished.length) return result("请先建立待办目标，再设置派发上限。","warn");
   teamForm("gateway","设置派发上限",
-    "请先核对订阅和执行能力。本次核准会替换此前范围，默认只填队首目标。制作、自检和独验分别预占一次，模型请求可能联网并使用账号额度。",
+    "这是独立新批，会全新替换此前的范围、次数与期限。请先核对订阅和执行能力。默认只填队首目标。制作、自检和独验分别预占一次，模型请求可能联网并使用账号额度。",
     {op:"codex_budget",version},[
       field("groups","核准目标编号","ids",{wide:true,value:[unfinished[0]],
         hint:"未完成目标有 "+unfinished.join("、")+"。多个目标用逗号分隔，不能跳过前置项。"}),

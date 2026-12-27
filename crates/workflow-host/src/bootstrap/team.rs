@@ -493,17 +493,7 @@ fn handle(
                 "portfolio" => portfolio::apply(tx, &s, &cmd.body)?,
                 "design" => design::apply(tx, &mut s, &cmd.body)?,
                 "command_center" => command_center::apply(tx, &mut s, &cmd.body, epoch)?,
-                "gateway" => {
-                    // 组首签收后，后续未完成项依然属于原组。
-                    let mut unfinished: Vec<_> = s
-                        .items
-                        .iter()
-                        .filter(|j| j.state != "done")
-                        .map(|j| j.group)
-                        .collect();
-                    unfinished.dedup();
-                    s.native.apply(&cmd.body, epoch, now(), &unfinished)
-                }
+                "gateway" => command_center::apply(tx, &mut s, &cmd.body, epoch)?,
                 "routes" if pilot => t.routes.apply(actor, &cmd.body, now(), epoch, s.paused),
                 "inbox" => t.inbox.apply(actor, &cmd.body, now()),
                 "decisions" => t.decisions.apply(actor, &cmd.body, now()),

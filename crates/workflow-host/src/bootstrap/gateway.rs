@@ -56,6 +56,9 @@ pub(super) struct Budget {
     retry_left: u8,
 }
 impl Budget {
+    pub(super) fn same_epoch(&self, epoch: &str) -> bool {
+        self.epoch == epoch
+    }
     pub(super) fn pending(&self) -> Option<u64> {
         self.pending
     }
@@ -206,7 +209,7 @@ impl Budget {
     }
     pub fn view(&self, epoch: &str, paused: bool, group: Option<u64>) -> Value {
         let reason = self.reason(epoch, group);
-        json!({"enabled":reason.is_empty()&&!paused,"reason":if paused{"已暂停新派发"}else{reason},
+        json!({"same_epoch":self.same_epoch(epoch),"enabled":reason.is_empty()&&!paused,"reason":if paused{"已暂停新派发"}else{reason},
           "pending":self.pending,"until":self.until,"remaining":self.remaining,"used":self.used,
           "groups":self.groups,"retry_left":self.retry_left,
           "failures":self.failures,"version":self.version,"cooldown":self.cooldown})

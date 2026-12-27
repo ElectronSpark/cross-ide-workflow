@@ -1,0 +1,232 @@
+//! One shared native budget. A child scope replaces (and consumes) its parent's balance.
+use super::*;
+
+fn bounded(
+    parent: &[u64],
+    child: &[u64],
+    remaining: u64,
+    limit: u64,
+    expires: u64,
+    until: u64,
+    now: u64,
+) -> bool {
+    if child.is_empty()
+        || !parent.starts_with(child)
+        || limit == 0
+        || limit > remaining
+        || now >= until
+        || until > expires
+    {
+        return false;
+    }
+
+    let mut rest = parent;
+    while let Some((value, tail)) = rest.split_first() {
+        if *value == 0 || tail.contains(value) {
+            return false;
+        }
+        rest = tail;
+    }
+
+    true
+}
+
+fn list(v: &Value) -> R<Vec<u64>> {
+    serde_json::from_value(v.clone()).map_err(|_| "目标列表无效".into())
+}
+
+fn permits_live(c: &Center, decisions: &Value, ids: &[u64], at: u64, epoch: &str) -> bool {
+    if ids.is_empty() {
+        return true;
+    }
+    let (rows, _) = routing::project(c, decisions);
+    ids.iter().all(|id| {
+        let Some(a) = c.answers.iter().find(|a| a["id"] == *id) else {
+            return false;
+        };
+        a["choice"] == "approve"
+            && a["epoch"] == epoch
+            && a["until"].as_u64().is_some_and(|t| t > at)
+            && rows.iter().any(|r| {
+                r["key"] == a["key"]
+                    && r["references"] == a["references"]
+                    && r["references"]
+                        .as_array()
+                        .is_some_and(|links| links.iter().all(|x| x["valid"] == true))
+            })
+    })
+}
+
+fn eligible(c: &Center, b: &Value, unfinished: &[u64], at: u64) -> R<(Vec<u64>, Vec<u64>)> {
+    let keys = b["keys"].as_array().ok_or("请指定申请")?;
+    let mut groups = Vec::new();
+    let mut ids = Vec::new();
+    for key in keys {
+        let row = c
+            .requests
+            .iter()
+            .find(|r| r["key"] == *key && r["active"] == true && r["kind"] == "dispatch")
+            .ok_or("请重新核对派发申请")?;
+        let answer = c
+            .answers
+            .iter()
+            .rev()
+            .find(|a| a["key"] == *key && a["choice"] != "explain")
+            .ok_or("请先明确答复")?;
+        let group = row["group"].as_u64().ok_or("目标无效")?;
+        if unfinished.get(groups.len()) != Some(&group)
+            || answer["group"] != group
+            || answer["version"] != row["version"]
+            || !bounded(
+                &[group],
+                &[group],
+                answer["limit"].as_u64().unwrap_or_default(),
+                b["limit"].as_u64().unwrap_or_default(),
+                answer["until"].as_u64().unwrap_or_default(),
+                b["until"].as_u64().unwrap_or_default(),
+                at,
+            )
+        {
+            return Err("请从队首逐项选取，不能扩大次数或期限".into());
+        }
+        groups.push(group);
+        ids.push(answer["id"].as_u64().ok_or("答复编号无效")?);
+    }
+    if groups.is_empty() {
+        return Err("请选择明确答复的申请".into());
+    }
+    Ok((groups, ids))
+}
+
+pub(super) fn change(
+    c: &mut Center,
+    s: &mut Office,
+    decisions: &Value,
+    b: &Value,
+    epoch: &str,
+) -> R<Value> {
+    let at = now();
+    let mut unfinished: Vec<_> = s
+        .items
+        .iter()
+        .filter(|j| j.state != "done")
+        .map(|j| j.group)
+        .collect();
+    unfinished.dedup();
+    let gate = s.native.view(epoch, s.paused, unfinished.first().copied());
+    let version = &gate["version"];
+    let op = b["op"].as_str().ok_or("缺少核准操作")?;
+    let mut ids = Vec::new();
+    let evidence = if op == "codex_stop" {
+        "主控撤销原通道".to_owned()
+    } else {
+        field(b, "evidence", 200)?
+    };
+    let cmd = match op {
+        // The existing controller-only channel explicitly issues a *new* parent decision.
+        "codex_budget" | "codex_stop" => b.clone(),
+        "withdraw" | "invalidate" => json!({"op":"codex_stop","version":version}),
+        "activate" | "narrow" => {
+            if s.paused || s.native.pending().is_some() {
+                return Err("暂停或在途时不可改批".into());
+            }
+            let remaining = gate["remaining"].as_u64().unwrap_or_default();
+            let expires = gate["until"].as_u64().unwrap_or_default();
+            let valid = remaining > 0 && expires > at && s.native.same_epoch(epoch);
+            let groups = if op == "activate" {
+                if valid {
+                    return Err("请先撤销或收窄当前额度".into());
+                }
+                let (groups, answers) = eligible(c, b, &unfinished, at)?;
+                ids = answers;
+                groups
+            } else {
+                let groups = list(&b["groups"])?;
+                if !valid
+                    || !bounded(
+                        &list(&gate["groups"])?,
+                        &groups,
+                        remaining,
+                        b["limit"].as_u64().unwrap_or_default(),
+                        expires,
+                        b["until"].as_u64().unwrap_or_default(),
+                        at,
+                    )
+                {
+                    return Err("不能改变代次、扩大范围、延长或补满余额".into());
+                }
+                if let Some(last) = c.permits.last() {
+                    ids = list(&last["answers"])?;
+                    ids.retain(|id| {
+                        c.answers.iter().any(|a| {
+                            a["id"] == *id
+                                && a["group"].as_u64().is_some_and(|g| groups.contains(&g))
+                        })
+                    });
+                }
+                groups
+            };
+            if !permits_live(c, decisions, &ids, at, epoch) {
+                return Err("答复或签认依据发生变化".into());
+            }
+            json!({"op":"codex_budget","version":version,"groups":groups,"evidence":evidence,
+                "limit":b["limit"],"until":b["until"],"retry_unstarted":false})
+        }
+        _ => return Err("不支持的通道操作".into()),
+    };
+    let result = s.native.apply(&cmd, epoch, at, &unfinished)?;
+    let current = s.native.view(epoch, s.paused, unfinished.first().copied());
+    let id = c.permits.len() + 1;
+    c.permits.push(json!({"id":id,"op":op,"groups":current["groups"],"answers":ids,
+        "actor":if op=="invalidate"{0}else{1},"epoch":epoch,"time":at,"version":result["version"],"limit":current["remaining"],
+        "until":current["until"],"evidence":evidence,"pending":gate["pending"],"used":gate["used"],"retry":current["retry_left"]}));
+    Ok(result)
+}
+
+// Same transaction as the actual reservation. No cached UI state authorizes a new process.
+pub(super) fn before_dispatch(tx: &mut dyn Tx, epoch: &str) -> Result<bool, Error> {
+    let mut c = load(tx)?;
+    let Some(last) = c.permits.last() else {
+        return Ok(true);
+    };
+    let ids = list(&last["answers"]).map_err(|_| Error::InvalidData)?;
+    let d = team::decisions(tx)?;
+    if permits_live(&c, &d, &ids, now(), epoch) {
+        return Ok(true);
+    }
+    let mut s = Office::get(tx)?;
+    change(
+        &mut c,
+        &mut s,
+        &d,
+        &json!({"op":"invalidate","evidence":"启动前核对未通过，停止后续领取"}),
+        epoch,
+    )
+    .map_err(|_| Error::InvalidData)?;
+    s.log("关联依据已变化，沿原号等待核对");
+    save(tx, &c)?;
+    s.put(tx)?;
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn child_uses_one_balance() {
+        assert!(bounded(&[1, 2], &[1], 3, 3, 100, 100, 50));
+        for child in [&[2][..], &[], &[1, 1], &[1, 2, 3]] {
+            assert!(!bounded(&[1, 2], child, 3, 3, 100, 99, 50));
+        }
+        assert!(!bounded(&[1, 2], &[1], 3, 4, 100, 99, 50));
+        assert!(!bounded(&[1, 2], &[1], 3, 1, 100, 99, 99));
+        assert!(!bounded(&[1, 2], &[1], 3, 1, 100, 101, 50));
+        assert!(!permits_live(
+            &Center::default(),
+            &Value::Null,
+            &[1],
+            now(),
+            "other"
+        ));
+    }
+}

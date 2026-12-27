@@ -2,6 +2,10 @@
 use super::*;
 mod ballot;
 mod needs;
+mod permits;
+pub(super) fn before_dispatch(tx: &mut dyn Tx, epoch: &str) -> Result<bool, Error> {
+    permits::before_dispatch(tx, epoch)
+}
 mod routing;
 
 fn query_kind(text: &str) -> &'static str {
@@ -39,6 +43,8 @@ struct Center {
     links: Vec<Value>,
     #[serde(default)]
     answers: Vec<Value>,
+    #[serde(default)]
+    permits: Vec<Value>,
     #[serde(flatten)]
     extra: std::collections::BTreeMap<String, Value>,
 }
@@ -73,6 +79,21 @@ pub(super) fn check_call(bytes: &[u8]) -> R<()> {
             revision: u64,
             reason: String,
         },
+        Activate {
+            keys: Vec<String>,
+            limit: u64,
+            until: u64,
+            evidence: String,
+        },
+        Narrow {
+            groups: Vec<u64>,
+            limit: u64,
+            until: u64,
+            evidence: String,
+        },
+        Withdraw {
+            evidence: String,
+        },
         Ballot {
             answers: Vec<Entry>,
         },
@@ -102,7 +123,9 @@ fn load(tx: &dyn Tx) -> Result<Center, Error> {
 pub(super) fn view(tx: &dyn Tx, _s: &Office, _epoch: &str) -> Result<Value, Error> {
     let center = load(tx)?;
     let (requests, bundles) = routing::project(&center, &team::decisions(tx)?);
-    Ok(json!({"turns":center.turns,"requests":requests,"bundles":bundles,"answers":center.answers}))
+    Ok(
+        json!({"turns":center.turns,"requests":requests,"bundles":bundles,"answers":center.answers,"permits":center.permits}),
+    )
 }
 
 pub(super) fn observe(db: &SqliteLedger, epoch: &str) -> R<()> {
@@ -239,18 +262,25 @@ pub(super) fn apply(
     let mut c = load(tx)?;
     needs::refresh(&mut c, s, epoch);
     let reply = match b["op"].as_str() {
+        Some("activate" | "narrow" | "withdraw" | "codex_budget" | "codex_stop") => {
+            permits::change(&mut c, s, &team::decisions(tx)?, b, epoch)
+        }
         Some("ballot") => ballot::record(&mut c, &team::decisions(tx)?, b, epoch),
         Some("reference") => routing::bind(&mut c, &team::decisions(tx)?, b),
         _ => converse(&mut c, s, b, epoch),
     };
     if reply.is_ok() {
-        tx.put(
-            "office",
-            "command_center",
-            serde_json::to_vec(&c).map_err(|_| Error::InvalidData)?,
-        )?;
+        save(tx, &c)?;
     }
     Ok(reply)
+}
+
+fn save(tx: &mut dyn Tx, c: &Center) -> Result<(), Error> {
+    tx.put(
+        "office",
+        "command_center",
+        serde_json::to_vec(c).map_err(|_| Error::InvalidData)?,
+    )
 }
 
 #[cfg(test)]
