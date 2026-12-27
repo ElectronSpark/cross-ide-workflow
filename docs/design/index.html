@@ -203,6 +203,22 @@
  .zone button{letter-spacing:-.35px}
 }
 @media print{.zone{display:none}.ticket,.gateway,.journey .detail{break-inside:avoid}}
+
+/* S7.5 设计中心 · 合成案例 */
+.studio textarea{display:block;width:100%;resize:vertical;margin-top:6px}
+.studio .mshot{margin:14px 0}
+.studio .mstage{min-height:140px}
+.studio .mwindow{width:min(100%,440px)}
+.studio .mwindow b,.studio .mwindow small{display:block;margin-top:6px}
+.studio .ticket{min-width:0}
+.studio .mlog{margin-top:10px}
+.studio .mlog span{white-space:pre-wrap;min-width:0}
+.studio summary{cursor:pointer;color:var(--sea);font-weight:600;margin-top:12px}
+.studio .mctrl button[aria-pressed=true]{background:var(--sea);color:white}
+@media(min-width:1101px){.zone button span{margin-left:4px}}
+@media(min-width:741px) and (max-width:1100px){.zone{grid-template-columns:repeat(5,minmax(0,1fr))}}
+@media(min-width:481px) and (max-width:740px){.zone{grid-template-columns:repeat(5,minmax(0,1fr))}}
+@media(max-width:480px){.zone{grid-template-columns:repeat(3,minmax(0,1fr))}.zone button:last-child{grid-column:1/-1}}
 </style>
 </head>
 <body>
@@ -767,7 +783,19 @@ pages.push(
 );
 zones.push(['自托管','S3.5',[bootPage,bootPage+1,bootPage+2]]);
 zoneTitles.push(['自托管演练','S3.5 · S4 暂缓。本机宿主单独提供 Web 控制台。此原型只用合成数据，不连接服务或调用 Codex。']);
-const zoneOrder=[bootZone,runZone,runZone+1,0,1,5,4,2,3];
+const designPage=pages.length,designZone=zones.length;
+const designSteps=[
+ ['需求与版本','需求池 · 版本差异','哪些需求进入这一版？','选择需求，查看来源、边界和修订依据。演练只推进 R-17。'],
+ ['方案与原型','比较 · 试用反馈','原岗失联时，谁可以接手？','对照两种办理方式，切换现场试用原型。记录意见后可提交选案。'],
+ ['独验与签认','反例 · 冻结基线','谁能核验和签认这一版？','模拟独立复核者先自检，再按送审版本查反例。主控签认后才冻结设计基线。'],
+ ['实施与验收','条款 · 计划草案','每项条款怎样实施和验收？','签认后才能生成两份计划。计划停在草案，不建单、不预扣、不启动。'],
+ ['变更与历史','影响 · 原版留存','收紧交接条件会影响什么？','先查看影响，再另起修订。旧版签认和计划保留原貌，新版须重新评审。']
+];
+// 页面末尾的常规评审复用已有主题。原型试用记录另按版次和方案保存。
+pages.push(...designSteps.map(step=>[...step,'s75',['三端入口与能力','验收方案']]));
+zones.push(['设计中心','S7.5',designSteps.map((_,i)=>designPage+i)]);
+zoneTitles.push(['设计中心 · 三端动态岗位','S7.5 离线演练　/　S7d 仅设计。所有身份、回件和决定均为模拟，未接入任何执行入口。']);
+const zoneOrder=[bootZone,designZone,runZone,runZone+1,0,1,5,4,2,3];
 const runButton=(key,label,main=false,disabled=false)=>'<button data-run="'+key+'" '+(main?'class="primary" ':'')+(disabled?'disabled':'')+'>'+label+'</button>';
 const runTicket=(label,state,kind,owner,next,actions='')=>'<section class="ticket '+(kind==='good'?'ready':kind==='plain'?'wait':'')+'"><div class="between"><strong>'+label+'</strong>'+pill(state,kind)+'</div><p>'+owner+'</p><small>'+next+'</small>'+actions+'</section>';
 function runFrame(heading,inner,keys){
@@ -1135,7 +1163,144 @@ function bootAction(key){
  (current||$('demo').querySelector('.primary:not(:disabled)')||$('demo').querySelector('[data-boot="reset"]')).focus({preventScroll:true});
 }
 
-const topics=pages.flatMap(p=>p[5]);
+// S7.5 的记录只驻留在本页。冻结后的修订追加新版本，不覆盖原选案和意见。
+const designOptions=[
+ ['A · 逐次确认','由指挥者在原单核对每次换岗。','容易追溯，夜间可能等待人工确认。','逐次确认单'],
+ ['B · 预定候选','按事先核准的候选顺序列出可接手岗。','减少临时查找，候选过期时须重新核准。','候选顺序与有效期']
+];
+const designTrials=['原岗仍失联','接手岗已撤权','原岗已释放且授权有效'];
+const designVersion=(version,reason)=>({
+ version,reason,option:0,feedback:[],events:[],submitted:false,verified:false,signed:false,plan:null
+});
+const designHistory=[designVersion(2,'旧版未区分失联与释放。补入原号待核，防止重复领取。')];
+const studio={requirement:0,trial:0,draft:'',notice:''};
+const designBtn=(key,label,main=false,disabled=false,pressed=null)=>
+ '<button data-design="'+key+'"'+(main?' class="primary"':'')+(disabled?' disabled':'')+
+ (pressed===null?'':' aria-pressed="'+pressed+'"')+'>'+label+'</button>';
+const designNext=i=>designBtn('step'+i,'前往'+designSteps[i][0]+' →',true);
+const designStatus=v=>v.plan?'计划未启动':v.signed?'设计已签认':v.verified?'待用户签认':v.submitted?'待独验':'草案';
+function designRequirements(v){
+ const pool='<div class="mtools"><b>需求池 · 2 项</b>'+
+  designBtn('r17','R-17　原号换岗',false,false,!studio.requirement)+
+  designBtn('r18','R-18　跨端自动唤醒',false,false,!!studio.requirement)+'</div>';
+ const revisions='<ol class="hpath"><li><strong>v1 · 已退回</strong>只检查接手岗资格。反例为原岗离线后仍交回有效结果。</li>'+
+  designHistory.map(item=>'<li><strong>v'+item.version+' · '+designStatus(item)+'</strong>'+item.reason+'</li>').join('')+'</ol>';
+ const active='<div><div class="mcap"><h3>R-17　原号换岗</h3>'+pill('本版范围','good')+'</div>'+
+  '<p>来源为三端岗位规划。指挥者要看到原岗权限、在途和候选能力，确认同一时刻至多一岗持有办理权。</p>'+
+  revisions+detail('本版验收条款','C1　逐端核对身份与能力，撤权后旧资格失效。<br>C2　在途未清禁止接手，迟到回件只结算一次。'+(v.version>=3?'交接前另核第二人记录。':''))+
+  '<p class="msummary">制作岗不可兼任同版独验。排除实际接入、跨厂商派发与发布。</p>'+
+  '<div class="mctrl">'+designNext(1)+'</div></div>';
+ const deferred=runTicket('R-18　跨端自动唤醒 · v1','暂缓','plain','来源为接入建议。尚缺逐端唤醒与撤权证据。','单独核准设备及入口后再评议。本版没有对应的实施计划。');
+ return '<div class="gateway">'+pool+(studio.requirement?deferred:active)+'</div>';
+}
+function designPrototype(v){
+ const options=designOptions.map(([label,process,cost],i)=>
+  runTicket(label,v.option===i?'当前原型':'备选',v.option===i?'good':'plain',process,cost,
+   '<div class="mctrl">'+designBtn('option'+i,'试用方案 '+(i?'B':'A'),false,v.submitted||!!studio.draft.trim(),v.option===i)+'</div>')).join('');
+ const result=['保留原号待核。失联不能证明原岗已释放，禁止补派。','拒绝接手。候选需重新核权，旧资格失效。',
+  '可提交'+designOptions[v.option][3]+'供核对。'+(v.version>=3?'附第二人复核记录。':'')+'仍须在原单核准，当前没有派发。'][studio.trial];
+ const preview='<div class="mshot"><div class="browserbar"><i></i><i></i><i></i><small>原单 #17 · '+designOptions[v.option][0]+'</small></div>'+
+  '<div class="mstage"><div class="mwindow">'+group(designTrials,studio.trial,'trial')+
+  '<b id="designResult" aria-live="polite">'+result+'</b></div></div></div>';
+ const feedback=v.feedback.map((entry,i)=>'<li><b>'+String(i+1).padStart(2,'0')+'</b><span>'+designOptions[entry.option][0]+' / '+designTrials[entry.trial]+'　'+safe(entry.text)+'</span></li>').join('');
+ return '<div class="tickets dual">'+options+'</div>'+preview+
+  (v.submitted?detail('本版已送审','保留本版反馈。'+(v.version===2?'如需修改，请到变更与历史另开修订。':'本例只演练一次换版。')):
+  '<label for="designNote"><b>用户反馈</b>　<small>按当前方案与现场记录。切换前请先保存，刷新前请导出设计记录。</small></label>'+
+  '<textarea id="designNote" rows="2" maxlength="1200" placeholder="例如，希望同时看到原岗最后一次回件的时间。">'+safe(studio.draft)+'</textarea>')+
+  '<ol class="mlog">'+feedback+'</ol><div class="mctrl">'+(v.submitted?designNext(2):
+  designBtn('save','保存此条反馈')+designBtn('freeze','提交选案并送独验',true))+'</div>';
+}
+function designReview(v){
+ if(!v.submitted)return detail('尚无送审稿','请先比较方案与试用原型，再提交本版的设计、反馈和条款。',true)+'<div class="mctrl">'+designNext(1)+'</div>';
+ return '<div class="tickets dual">'+runTicket('独验岗乙 · 模拟复核单 #8'+v.version,v.verified?'独验通过':'待复核',v.verified?'good':'plain',
+  '先空载自检，再核查送审稿。失联、撤权均应禁止接手。'+(v.version>=3?'缺第二人记录也应拒绝。':''),
+  '制作岗甲即使换端也不能自验。','<div class="mctrl">'+designBtn('author','模拟作者自验',false,v.verified)+
+  designBtn('verify','模拟独验通过',true,v.verified)+'</div>')+
+  runTicket('用户签认',v.signed?'已签认':'待签认',v.signed?'good':'plain',
+  'R-17 v'+v.version+' / '+designOptions[v.option][0]+' / '+v.feedback.length+' 条意见。','只确认本版设计，不授予执行、合入或发布权。',
+  '<div class="mctrl">'+designBtn('sign','模拟用户签认',true,!v.verified||v.signed)+'</div>')+'</div>'+
+  detail('模拟取舍依据',v.choice)+
+  '<div class="mctrl">'+(v.signed?designNext(3):designBtn('step4','查看变更影响'))+'</div>';
+}
+function designPlan(v){
+ return [
+  ['C1','候选资格','逐端核对身份、能力与'+designOptions[v.option][3]+'，登记授权期限。','撤权后重放旧资格，应拒绝并留存逐端拒绝记录。'],
+  ['C2','独占交接','沿原号核清在途和释放记录。'+(v.version>=3?'交接前再核第二人记录。':''),
+   '模拟失联与迟到回件，核对原号只结算一次、没有双领。'+(v.version>=3?'缺第二人记录时须拒绝，留存拒绝回执。':'')]
+ ];
+}
+function designPlans(v){
+ const rows=(v.plan||designPlan(v)).map(([id,name,implementation,check])=>'<div class="mcap"><h3>'+id+'　'+name+'</h3>'+
+  pill(v.plan?'未启动':'条款预览',v.plan?'risk':'plain')+'</div><div class="tickets dual">'+
+  runTicket('实施计划 · 工单草案','I-'+id,'cool',implementation,'实施岗 · 隔离副本')+
+  runTicket('验收计划','T-'+id,'cool',check,'独验岗 · 独立环境')+'</div>').join('<br>');
+ return rows+detail(v.plan?'已生成两份计划草案':v.signed?'可生成计划草案':'未签认，不生成计划',
+  '两项条款均须具备实施与验收依据。执行前另核范围、资源、停令和授权。当前工单、派发与预扣均为零。',!v.signed)+
+  '<div class="mctrl">'+designBtn('plan','生成两份计划',true,!v.signed||!!v.plan)+(v.plan?designNext(4):!v.signed?designNext(2):'')+'</div>';
+}
+function designChanges(v){
+ const history=designHistory.map(item=>'<details'+(item===v?' open':'')+'><summary>R-17 v'+item.version+' · '+designStatus(item)+' · '+designOptions[item.option][0]+'</summary>'+
+  '<p>'+item.reason+'</p><ol class="mlog">'+item.events.map((event,i)=>'<li><b>'+String(i+1).padStart(2,'0')+'</b><span>'+safe(event)+'</span></li>').join('')+'</ol>'+
+  (item.plan?item.plan.map(([id,name,impl,test])=>detail(id+' · '+name,impl+' '+test)).join(''):'')+'</details>').join('');
+ return '<div class="tickets dual">'+runTicket('C1 · 候选资格','条款保留','good','原有核权条件不变。','沿用条款来源，仍按新版核对证据。')+
+  runTicket('C2 · 独占交接','需重验','risk','增加交接前第二人复核。','原型、I-C2、T-C2 须更新，旧版签认和独验结论不可移用。')+'</div>'+
+  '<div class="mctrl">'+(v.version===2?designBtn('revise','另起 v3 修订',true):designNext(1))+'</div>'+
+  '<p class="msummary">版本历史 · v1 因失联反例退回。以下记录仅存于本页。</p>'+history;
+}
+function designScreen(){
+ const v=designHistory.at(-1);
+ $('demo').innerHTML='<div class="journey studio"><div class="mactive"><div class="row">'+pill('S7d 仅设计','cool')+
+  '<b>R-17　v'+v.version+'</b>'+pill(designStatus(v),v.signed?'good':'risk')+'</div>'+designBtn('export','导出设计记录')+'</div>'+
+  [designRequirements,designPrototype,designReview,designPlans,designChanges][page-designPage](v)+
+  '<p class="toast" id="designNotice" role="status">'+safe(studio.notice)+'</p>'+
+  '<p class="msummary">本案例的原型意见和版本历史随「导出设计记录」下载。页末常规评审仍随页首的「导出反馈」下载。</p></div>';
+ studio.notice='';
+}
+function designAction(key){
+ const v=designHistory.at(-1);
+ const record=text=>{v.events.push(text);studio.notice=text;};
+ if(key.startsWith('step')){
+  page=designPage+Number(key.at(-1));showPage();$('nav').querySelector('[aria-pressed=true]').focus();return;
+ }
+ if(key==='r17'||key==='r18')studio.requirement=Number(key==='r18');
+ if(key.startsWith('option')&&!v.submitted&&!studio.draft.trim())v.option=Number(key.at(-1));
+ if(key.startsWith('trial')){
+  if(studio.draft.trim())studio.notice='请先保存或清空反馈，再切换现场。';
+  else studio.trial=Number(key.at(-1));
+ }
+ if((key==='save'||key==='freeze')&&!v.submitted){
+  if(studio.draft.trim()){
+   v.feedback.push({option:v.option,trial:studio.trial,text:studio.draft});
+   record(designOptions[v.option][0]+' / '+designTrials[studio.trial]+'　'+studio.draft);
+   studio.draft='';
+  }else if(key==='save')studio.notice='请填写试用意见。';
+  if(key==='freeze'){
+   v.submitted=true;
+   v.choice=v.option?'优先减少临时查找，接受候选到期后重新核准的成本。':'优先逐次留证，暂缓维护预定名单，接受等待人工确认的成本。';
+   record('送审 v'+v.version+' · '+designOptions[v.option][0]+'，附 '+v.feedback.length+' 条试用意见。'+v.choice);
+   page=designPage+2;showPage();$('nav').querySelector('[aria-pressed=true]').focus();return;
+  }
+ }
+ if(key==='author'&&v.submitted&&!v.verified)record('拒绝自验。制作岗甲与复核岗须独立。');
+ if(key==='verify'&&v.submitted&&!v.verified){v.verified=true;record('模拟复核单 #8'+v.version+' 已签收，乙岗自检与反例复核通过，仍待用户签认。');}
+ if(key==='sign'&&v.verified&&!v.signed){v.signed=true;record('模拟主控签认，冻结本版设计基线。没有启动执行。');}
+ if(key==='plan'&&v.signed&&!v.plan){v.plan=designPlan(v);record('已生成实施与验收计划草案，未启动。');}
+ if(key==='revise'&&v.version===2){
+  if(studio.draft.trim())studio.notice='尚有未保存的试用意见，请先回到方案与原型保存。';
+  else{
+   const next=designVersion(3,'C2 新增第二人复核。保留 v2 原件，重新选案、独验与签认。');
+   next.option=v.option;designHistory.push(next);studio.trial=0;studio.notice=next.reason;
+  }
+ }
+ if(key==='export'){
+  downloadJSON({format:'workflow-design-studio/v1',sample:'S7d',requirement:'R-17',versions:designHistory},'workflow-design-studio.json');
+  studio.notice='已请求下载设计记录。仅包含已保存的意见。';
+ }
+ designScreen();
+ const selector=key.startsWith('trial')?'[data-trial="'+studio.trial+'"]':'[data-design="'+key+'"]:not(:disabled)';
+ ($('demo').querySelector(selector)||$('demo').querySelector('.primary:not(:disabled)'))?.focus({preventScroll:true});
+}
+const topics=[...new Set(pages.flatMap(p=>p[5]))];
 const notes=Object.fromEntries(topics.map(t=>[t,{vote:'未评议',note:''}]));
 let page=bootPage, selected=2, filter=0, step=0, restart=false, fault='ok', subject=topics[0];
 const choices={p:'P1',mode:'逻辑预约',condition:'安全点已核实',stop:false,route:'组播',rule:'必需全数通过',reply:'一岗离线'};
@@ -1232,6 +1397,7 @@ function showPage(){
  if(page===entryPage)entryScreen();
  if(page===entryPage+1)phaseScreen();
  if(zone===bootZone)[orderScreen,versionScreen,rescueScreen][page-bootPage]();
+ if(zone===designZone)designScreen();
  if(page===1){
  $('demo').innerHTML=split(pick('p','申请者基准优先级',['P0 未核准','P0 已核准','P1','P2','P3','P4'])+pick('mode','资源管理方式',['逻辑预约','只读观测','受控分配'])+pick('condition','当前条件',['安全点已核实','提交临界区','外部效果未知','独立复核中','信号或回读缺失'])+'<label class="check"><input type="checkbox" data-field="stop" '+(choices.stop?'checked':'')+'>存在有效停令</label>');
  schedule();
@@ -1262,12 +1428,17 @@ $('zones').addEventListener('click',e=>{
  $('zones').querySelector('[aria-pressed=true]').focus({preventScroll:true});
 });
 $('demo').addEventListener('input',e=>{
+ if(e.target.id==='designNote'){
+  studio.draft=e.target.value;
+  $('demo').querySelectorAll('[data-design^="option"]').forEach(button=>button.disabled=!!studio.draft.trim());
+ }
  if(e.target.id==='find'){term=e.target.value;focusCase='';showCases();}
  if(e.target.id==='historySearch'){h.query=e.target.value;hResults();}
 });
 $('demo').addEventListener('click',e=>{
  const b=e.target.closest('button');if(!b||b.disabled)return;
  const d=b.dataset;
+ if(zone===designZone&&('design'in d||'trial'in d)){designAction(d.design??'trial'+d.trial);return;}
  if('boot'in d){bootAction(d.boot);return;}
  if('run'in d){
   [deliveryAction,dualAction,gapAction][page-runPage](d.run);
@@ -1329,11 +1500,14 @@ $('demo').addEventListener('change',e=>{
  if(page===1){schedule();loadNote(pages[1][5][key==='mode'?2:key==='p'?0:1]);}
  if(page===2){comm();loadNote(pages[2][5][key==='route'?0:1]);}
 });
-$('export').addEventListener('click',()=>{
- const result={format:'workflow-design-feedback/v1',design:'第四版设计稿',topics:topics.map(t=>({topic:t,...notes[t]}))};
+function downloadJSON(result,filename){
  const a=document.createElement('a');
  const url=URL.createObjectURL(new Blob([JSON.stringify(result,null,2)],{type:'application/json;charset=utf-8'}));
- a.href=url;a.download='workflow-design-feedback.json';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);
+ a.href=url;a.download=filename;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);
+}
+$('export').addEventListener('click',()=>{
+ const result={format:'workflow-design-feedback/v1',design:'第四版设计稿',topics:topics.map(t=>({topic:t,...notes[t]}))};
+ downloadJSON(result,'workflow-design-feedback.json');
  $('tip').textContent='已请求浏览器下载 '+topics.length+' 项评审表，未填写的主题标为未评议。';
 });
 showPage();saveNote();

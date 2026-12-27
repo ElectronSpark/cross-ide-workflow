@@ -222,6 +222,7 @@ pub(super) fn view(db: &SqliteLedger, s: &Office, epoch: &str, cfg: &Config) -> 
         let team=Team::load(tx)?;
         let mut v=team.view(s,1);
         v["portfolio"]=portfolio::view(tx,s,&v["board"])?;
+        v["design"]=design::view(tx)?;
         let head = s.items.iter().find(|j| j.state != "done").map(|j| j.group);
         v["gateway"]=json!({"epoch":epoch,"codex":s.native.view(epoch,s.paused,head),
             "routes":team.routes.view_at(now(),epoch,s.paused),
@@ -435,7 +436,7 @@ fn handle(
     if actor != 1
         && matches!(
             cmd.area.as_str(),
-            "board" | "gateway" | "routes" | "portfolio"
+            "board" | "gateway" | "routes" | "portfolio" | "design"
         )
     {
         return Err("非主控岗位".into());
@@ -483,6 +484,7 @@ fn handle(
             match cmd.area.as_str() {
                 "board" => board(&mut s, &cmd.body),
                 "portfolio" => portfolio::apply(tx, &s, &cmd.body)?,
+                "design" => design::apply(tx, &cmd.body)?,
                 "gateway" => {
                     // 组首签收后，后续未完成项依然属于原组。
                     let mut unfinished: Vec<_> = s
@@ -501,7 +503,7 @@ fn handle(
             }
         };
         if reply.is_ok() {
-            if cmd.area != "board" && cmd.area != "portfolio" {
+            if !matches!(cmd.area.as_str(), "board" | "portfolio" | "design") {
                 tx.put(
                     "team",
                     "v1",

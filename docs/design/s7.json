@@ -27,11 +27,56 @@
     "checks": "S7c"
   },
   {
+    "id": "S75A",
+    "phase": "S7.5a",
+    "title": "需求池与设计对象",
+    "summary": "记录需求、排除范围和验收条款，查重并保留逐版历史。",
+    "depends": "S7c",
+    "source": "docs/design/s75.md",
+    "checks": "S7.5a"
+  },
+  {
+    "id": "S75B",
+    "phase": "S7.5b",
+    "title": "工作台设计中心",
+    "summary": "在正式 Web 工作台比较多份备选方案、文本原型及逐版反馈。",
+    "depends": "S7.5a",
+    "source": "docs/design/s75.md",
+    "checks": "S7.5b"
+  },
+  {
+    "id": "S75C",
+    "phase": "S7.5c",
+    "title": "设计复核与基线冻结",
+    "summary": "核对独立复核依据和方案取舍，由主控签认本版基线。",
+    "depends": "S7.5b",
+    "source": "docs/design/s75.md",
+    "checks": "S7.5c"
+  },
+  {
+    "id": "S75D",
+    "phase": "S7.5d",
+    "title": "待核准实施工单与验收计划",
+    "summary": "从冻结基线逐条关联实施工单草案与验收计划，不自动进入执行队列。",
+    "depends": "S7.5c",
+    "source": "docs/design/s75.md",
+    "checks": "S7.5d"
+  },
+  {
+    "id": "S75E",
+    "phase": "S7.5e",
+    "title": "设计变更与影响分析",
+    "summary": "按条款追踪变更对工单与验收计划的影响，保留历次基线与证据。",
+    "depends": "S7.5d",
+    "source": "docs/design/s75.md",
+    "checks": "S7.5e"
+  },
+  {
     "id": "S7D",
     "phase": "S7d",
     "title": "跨 IDE 动态岗位",
-    "summary": "核实三端身份、可用性和换岗。",
-    "depends": "S7c",
+    "summary": "S7.5 仅以此为设计案例。三端身份、可用性和换岗另待实施授权。",
+    "depends": "S7.5e",
     "source": "docs/design/s7.md",
     "checks": "S7d"
   },

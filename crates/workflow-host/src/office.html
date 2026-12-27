@@ -193,18 +193,20 @@ body:has(dialog[open]){overflow:hidden}
 #agCopyStatus:empty{display:none}
 #agCheck{font-size:13px;color:var(--secondary)}
 @media print{#seatDialog{display:none!important}}
-@media(max-width:1050px){
+@media(max-width:1120px){
   .tabs{gap:17px}
+}
+@media(max-width:1050px){
   .team-columns{grid-template-columns:repeat(3,minmax(0,1fr))}
 }
-@media(max-width:930px){
+@media(max-width:1000px){
   .tabs svg{display:none}
 }
 @media(max-width:870px){
   .split{grid-template-columns:minmax(260px,36fr) minmax(0,64fr);gap:12px}
   .pair{grid-template-columns:1fr}
   .padded{padding:18px}.filters{padding:12px}.project{max-width:26vw}
-  .tabs{gap:19px}.welcome{gap:28px}.heading p{font-size:13px}
+  .tabs{gap:10px}.welcome{gap:28px}.heading p{font-size:13px}
   .list button{padding:12px 14px}.segmented button{font-size:12px}
 }
 @media(max-width:680px){
@@ -216,7 +218,7 @@ body:has(dialog[open]){overflow:hidden}
   .mast{min-height:62px;gap:6px}.mast .row{gap:7px}
   .mast .project,.mast time,.tabs svg{display:none}
   .brand{font-size:17px}.brand svg{height:29px;width:29px}
-  .tabs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px}
+  .tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px}
   .tabs button{font-size:13px;padding-inline:0}
   main{padding-top:18px}.heading{gap:13px;margin-bottom:16px}
   .heading .primary,.heading button{font-size:13px;padding:8px 11px}
@@ -272,6 +274,9 @@ body:has(dialog[open]){overflow:hidden}
       </button>
       <button data-page="decisions" data-team-nav hidden>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7C9 5 6 4 2 5v14q6-2 10 1 4-3 10-1V5c-4-1-7 0-10 2v13"/></svg>决定与知识
+      </button>
+      <button data-page="design" id="designTab" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 7 9-5 9 5-9 5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg>设计中心
       </button>
       <button data-page="gateway" id="gatewayTab" hidden>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v4m8-4v4M5 9h14v2a7 7 0 0 1-14 0V9Zm7 9v3"/></svg>入口与通道
@@ -422,6 +427,30 @@ body:has(dialog[open]){overflow:hidden}
         <div class="team-head"><h2>知识条目</h2><input id="knowledgeQuery" type="search" aria-label="搜索知识" placeholder="搜编号、范围或摘要"></div>
         <div id="knowledgeList" class="stack"></div>
       </section>
+    </div>
+  </section>
+  <section id="design" aria-labelledby="designTitle" hidden>
+    <div class="heading between">
+      <div><h1 id="designTitle">设计中心</h1><p>按来源编号查重。已有需求请沿原号修订，保留逐版记录。</p></div>
+      <button id="designCreate" class="primary" data-team>登记需求</button>
+    </div>
+    <div class="split">
+      <aside class="panel" aria-label="需求池">
+        <div class="filters">
+          <h2>需求池</h2>
+          <input id="designQuery" type="search" aria-label="搜索需求" placeholder="搜编号、来源或历版内容">
+          <small id="designMatches" role="status"></small>
+        </div>
+        <div id="designList" class="list"></div>
+      </aside>
+      <article id="designDetail" class="panel padded detail stack" tabindex="-1" aria-label="需求详情">
+        <div id="designHead" class="team-head" hidden>
+          <label for="designRevision">版本历史</label>
+          <select id="designRevision"></select>
+          <button id="designRevise" data-team>修订需求</button>
+        </div>
+        <div id="designBody" class="stack"></div>
+      </article>
     </div>
   </section>
   <section id="gateway" aria-labelledby="gatewayTitle" hidden>
@@ -997,7 +1026,7 @@ function connection() {
   if (!validAGGuard(ag) || !ag.active) $("agEnable").disabled = true;
   const codex = state?.team?.gateway?.codex;
   if (codex && (codex.pending != null || codex.cooldown*1000 > Date.now())) $("codexBudget").disabled = true;
-  $("teamSubmit").disabled = !online || !state?.team || sending;
+  $("teamSubmit").disabled = !online || !state?.team || sending || ($("teamDialog").open && !!edit?.locked);
   $("teamCancel").disabled = sending;
   $("refresh").disabled = sending || Boolean(pairing);
   $("reconnect").disabled = sending || Boolean(pairing);
@@ -1447,7 +1476,7 @@ function rejection(message) {
 }
 $("teamForm").onsubmit = async event => {
   event.preventDefault();
-  if (!edit || !online || sending || !$("teamForm").reportValidity()) return;
+  if (!edit || edit.locked || !online || sending || !$("teamForm").reportValidity()) return;
   const {area,expected,fixed,fields} = edit;
   const ag = area === "seat" && fixed.actor === AG_ACTOR;
   const currentAG = state.team?.gateway?.antigravity;
@@ -1493,6 +1522,11 @@ $("teamForm").onsubmit = async event => {
       const message = rejection(response.error);
       if (reply.status === 412 || (reply.status === 409 &&
           /版本.*(?:冲突|变化|不符|过期)|请求号冲突|修订不匹配|StaleVersion/.test(message))) {
+        if (area === "design") {
+          edit.locked = true;
+          notice("teamError","版本已变。请先复制本次内容，关闭后查看最新记录，勿直接重交。");
+          return;
+        }
         $("teamDialog").close();
         result("操作冲突。"+message+" 请核对刷新后的记录再操作。","warn");
       } else {
@@ -1506,9 +1540,19 @@ $("teamForm").onsubmit = async event => {
     else if (seat && ["issue","observe"].includes(body.op)) revealSeat(body.actor,response.seat,body.op === "observe");
     else {
       const id = response.result?.id;
+      if (area === "design" && body.op === "create" && id) {
+        $("designQuery").value = "";
+        designId = id;
+        designRevision = null;
+      }
       result($("teamTitle").textContent+"已完成"+(id ? " · 编号 #"+id : "")+"。");
     }
   } catch {
+    if (area === "design" && edit) {
+      edit.locked = true;
+      notice("teamError","回执未确认。请先复制内容，关闭后核对原件，不要重交。操作号 "+data.request);
+      return;
+    }
     $("teamDialog").close();
     const next = ag ? "请核对 Antigravity 的接入状态。" : seat ? "如发放结果不明，请先撤销该岗位密钥。" : "操作号 "+data.request;
     result("未收到明确回执，勿重复提交。"+next,"warn");
@@ -1941,6 +1985,103 @@ function renderDecisions() {
 $("decisionQuery").oninput = renderDecisions;
 $("knowledgeQuery").oninput = renderDecisions;
 
+// Keep historical reads pinned across refreshes. Only the latest version can be revised.
+let designId = null, designRevision = null;
+function designEditor(item) {
+  const current = item?.versions.at(-1);
+  const fixed = current ? {op:"revise",id:item.id,revision:current.revision} : {op:"create"};
+  const fields = [];
+  if (!current) fields.push(field("source","来源编号","text",{limit:96,hint:"沿用来源的稳定编号，登记后固定。"}));
+  fields.push(
+    field("title","需求标题","text",{limit:120,value:current?.title,wide:!!current}),
+    field("need","需求","long",{limit:2000,value:current?.need}),
+    field("exclude","排除项","long",{limit:2000,value:current?.exclude}),
+    field("criteria","可测验收条款","long",{limit:2000,value:current?.criteria,
+      hint:"每行按「C1 | 可测条件」填写，例如「C1 | 刷新后仍能查到原需求」。编号 C1 至 C9999 不重复，共 1 至 20 条，每条最多 200 字，合计最多 2000 字。修订保留原号，删除后不得挪用旧号。"})
+  );
+  if (current) fields.push(field("reason","修订理由","long",{limit:500}));
+  teamForm("design",current ? "修订需求 #"+item.id : "登记需求",
+    current ? "来源 "+item.source+" · 基于第 "+current.revision+" 版修订，原版保留。" :
+      "先按来源编号核对已有记录。登记需求不会创建工单或派发任务。",
+    fixed,fields,current ? "保存新版本" : "登记需求");
+}
+function renderDesignDetail(item) {
+  const body = $("designBody");
+  const history = $("designRevision");
+  show("designHead",!!item);
+  if (!item) {
+    history.replaceChildren();
+    history.onchange = null;
+    $("designRevise").onclick = null;
+    body.replaceChildren(el("p",query("designQuery") ? "调整搜索条件以查看需求。" : "登记首条需求后，可在这里核对验收条款和版本历史。","empty"));
+    return;
+  }
+  const current = item.versions.at(-1);
+  const version = item.versions.find(v => v.revision === designRevision) || current;
+  const latest = version === current;
+  history.replaceChildren(...item.versions.slice().reverse().map(v =>
+    new Option("第 "+v.revision+" 版"+(v === current ? " · 最新" : ""),String(v.revision))));
+  history.value = String(version.revision);
+  history.onchange = () => {
+    designRevision = +history.value === current.revision ? null : +history.value;
+    renderDesignDetail(item);
+  };
+  show("designRevise",latest);
+  $("designRevise").onclick = latest ? () => designEditor(item) : null;
+  const criteria = el("dl",null,"facts");
+  for (const line of version.criteria.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const split = line.indexOf("|");
+    criteria.append(el("dt",line.slice(0,split).trim(),"mono"),el("dd",line.slice(split+1).trim()));
+  }
+  body.replaceChildren(
+    group("row",badge("需求 #"+item.id),badge("第 "+version.revision+" 版"+(latest ? " · 最新" : " · 历史只读"),latest ? "good" : "info")),
+    el("h2",version.title),
+    fieldList(["来源编号",item.source],["记录时间",format(version.time)],["版本摘要",version.digest]),
+    evidence("需求",version.need),evidence("排除项",version.exclude),
+    group("fragment stack tight",el("h3","可测验收条款"),criteria)
+  );
+  if (version.reason) body.append(evidence("修订理由",version.reason));
+}
+function renderDesign() {
+  const records = state.team?.design?.records;
+  show("designTab",!!records);
+  if (!records) {
+    if (!$("design").hidden) page("work");
+    if (edit?.area === "design" && $("teamDialog").open) $("teamDialog").close();
+    designId = designRevision = null;
+    $("designQuery").value = "";
+    text("designMatches","");
+    $("designList").replaceChildren();
+    renderDesignDetail(null);
+    return;
+  }
+  const term = query("designQuery");
+  const exact = /^#([0-9]+)$/.exec($("designQuery").value.trim());
+  const rows = records.filter(row => exact ? row.id === Number(exact[1]) :
+    matches({id:row.id,source:row.source},term) || row.versions.some(({title,need,exclude,criteria,reason}) =>
+      matches({title,need,exclude,criteria,reason},term))).reverse();
+  const item = rows.find(row => row.id === designId) || rows[0];
+  if (item && item.id !== designId) {
+    designId = item.id;
+    designRevision = null;
+  }
+  text("designMatches","显示 "+rows.length+" / "+records.length+" 条需求");
+  replaceList("design",rows.map(row => {
+    const current = row.versions.at(-1);
+    return listButton("#"+row.id,current.title,badge("第 "+current.revision+" 版"),row.source,row.id === designId,
+      () => {
+        if (designId !== row.id) designRevision = null;
+        designId = row.id;
+        renderDesign();
+        showDetail("design");
+      });
+  }),term ? "没有符合条件的需求" : "暂无需求");
+  renderDesignDetail(item);
+}
+$("designCreate").onclick = () => designEditor();
+$("designQuery").oninput = renderDesign;
+
 // Antigravity is a dedicated local seat. Its credentials never pass through this page.
 const AG_ACTOR = 40004;
 function validAGGuard(ag) {
@@ -2053,6 +2194,7 @@ $("observeSeat").onclick = () => configureSeat(undefined,true);
 function renderTeam() {
   const model = state.team;
   for (const button of all("[data-team-nav]")) button.hidden = !model;
+  renderDesign();
   show("gatewayTab",Boolean(model?.gateway));
   if (model?.gateway) renderGateway(model.gateway);
   else {
