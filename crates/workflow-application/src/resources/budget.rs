@@ -78,6 +78,10 @@ pub(super) struct Book {
 }
 
 impl Book {
+    pub(super) fn unresolved(&self) -> bool {
+        self.calls.values().any(|call| call.actual.is_none())
+    }
+
     pub(super) fn pending(&self, t: Ticket) -> bool {
         self.calls
             .values()

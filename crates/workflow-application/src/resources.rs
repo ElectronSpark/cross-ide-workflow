@@ -13,6 +13,24 @@ use std::collections::{BTreeMap, BTreeSet};
 
 type Result<T> = std::result::Result<T, String>;
 
+/// A frozen projection is insufficient while reservation, release, or billing is unresolved.
+pub fn check_handover(tx: &dyn crate::Tx) -> std::result::Result<(), crate::Error> {
+    let Some(state) = crate::read::<Arbiter>(tx, "resources", "arbiter")? else {
+        return Ok(());
+    };
+    if state.issuer != tx.lineage()
+        || state.stopped
+        || state.budget.unresolved()
+        || state.jobs.values().any(|j| {
+            j.holds()
+                && (j.uncertain || j.phase != Phase::Running || j.gate != Gate::Safe || j.revoked)
+        })
+    {
+        return Err(crate::Error::InvalidData);
+    }
+    Ok(())
+}
+
 /// 用独立仲裁账本的单写事务串行化各工程。整个闭包遭拒时不写任何变动。
 pub fn transact<T>(
     ledger: &impl crate::Ledger,

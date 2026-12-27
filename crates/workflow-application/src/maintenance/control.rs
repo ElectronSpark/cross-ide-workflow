@@ -14,6 +14,7 @@ pub enum Outcome {
     Queued,
     Pending,
     Confirmed([u8; 32]),
+    Cancelled,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -55,6 +56,8 @@ pub struct Control {
     arbiter: Arbiter,
     binding: Option<(Ticket, Scope, u64, Change)>,
     intents: BTreeMap<u64, Intent>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    unsent_releases: BTreeMap<u64, [u8; 32]>,
 }
 
 impl Control {
@@ -88,6 +91,7 @@ impl Control {
             arbiter,
             binding: None,
             intents: BTreeMap::new(),
+            unsent_releases: BTreeMap::new(),
         })
     }
 
@@ -216,18 +220,62 @@ impl Control {
     /// 只在外部已独立核对释放证明后收束原预留。撤权时不把清理记成正常完工。
     pub fn confirm_release(&mut self, id: u64, ticket: Ticket) -> Result<()> {
         require(
+            self.intents
+                .get(&id)
+                .is_some_and(|e| e.ticket == ticket && matches!(e.state, Outcome::Confirmed(_))),
+            "未决或错号的占用不能回收",
+        )?;
+        self.release_binding(ticket)
+    }
+
+    /// 独立岗须在当前快照上核实未发送和实际释放，包含尚未登记任何意图的预留。
+    pub fn cancel_unsent(
+        &mut self,
+        ticket: Ticket,
+        actor: u64,
+        witnessed: [u8; 32],
+        release_receipt: [u8; 32],
+    ) -> Result<()> {
+        require(
+            actor == self.independent
+                && actor != self.writer_actor
+                && actor != self.executor_actor
+                && witnessed == self.fingerprint()?
+                && release_receipt != [0; 32]
+                && !self.unsent_releases.values().any(|r| *r == release_receipt)
+                && self
+                    .intents
+                    .values()
+                    .all(|e| e.ticket != ticket || e.state == Outcome::Queued),
+            "缺少独立核准、释放证明或已有发送记录",
+        )?;
+        self.release_binding(ticket)?;
+        self.unsent_releases.insert(ticket.job, release_receipt);
+        Ok(())
+    }
+
+    fn release_binding(&mut self, ticket: Ticket) -> Result<()> {
+        require(
             self.writer
                 && self.binding.is_some_and(|(t, ..)| t == ticket)
-                && self.intents.get(&id).is_some_and(|e| {
-                    e.ticket == ticket && matches!(e.state, Outcome::Confirmed(_))
-                }),
-            "未决或错号的占用不能回收",
+                && !self
+                    .intents
+                    .values()
+                    .any(|e| e.ticket == ticket && e.state == Outcome::Pending),
+            "无当前写权、票据不符或同票仍有在途",
         )?;
         let mut a = self.arbiter.clone();
         a.finish(ticket, false)?;
         release(&mut a, ticket)?;
         self.arbiter = a;
         self.binding = None;
+        for e in self
+            .intents
+            .values_mut()
+            .filter(|e| e.ticket == ticket && e.state == Outcome::Queued)
+        {
+            e.state = Outcome::Cancelled;
+        }
         Ok(())
     }
 
@@ -463,6 +511,56 @@ pub(super) fn exercise(log: &mut Vec<String>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsent_release_requires_current_independent_approval_and_a_free_ticket() {
+        for queued in [false, true] {
+            for revoked in [false, true] {
+                let (mut m, t, scope, action) = fixture().unwrap();
+                if queued {
+                    m.enqueue(1, t, scope, 3, action, 0).unwrap();
+                }
+                let stale = m.fingerprint().unwrap();
+                if revoked {
+                    m.revoke().unwrap();
+                } else {
+                    m.fail(Failure::Executor).unwrap();
+                }
+                assert!(m.prepare(1, 1).is_err());
+                let current = m.fingerprint().unwrap();
+                assert!(m.cancel_unsent(t, 9, stale, [5; 32]).is_err());
+                assert!(m.cancel_unsent(t, 2, current, [5; 32]).is_err());
+                assert!(m.cancel_unsent(t, 9, current, [0; 32]).is_err());
+                assert_eq!(current, m.fingerprint().unwrap());
+                m.cancel_unsent(t, 9, current, [5; 32]).unwrap();
+                assert!(m.binding.is_none() && !m.arbiter.writable(t));
+                assert!(m.status(1) == queued.then_some(Outcome::Cancelled));
+                m.arbiter
+                    .submit(request(2, Priority::P2, "merge"), None)
+                    .unwrap();
+                assert!(acquire(&mut m.arbiter).unwrap().fence > t.fence);
+            }
+        }
+    }
+
+    #[test]
+    fn earlier_queued_intent_cannot_release_later_pending_operation() {
+        let (mut m, t, scope, action) = fixture().unwrap();
+        m.enqueue(1, t, scope, 3, action, 0).unwrap();
+        m.stop(true).unwrap();
+        m.stop(false).unwrap();
+        m.enqueue(2, t, scope, 3, action, 1).unwrap();
+        assert!(m.prepare(2, 1).unwrap());
+        m.revoke().unwrap();
+        let before = m.fingerprint().unwrap();
+        assert!(m.cancel_unsent(t, 9, before, [5; 32]).is_err());
+        assert!(m.confirm_release(1, t).is_err());
+        assert_eq!(before, m.fingerprint().unwrap());
+        m.reconcile(2, [6; 32]).unwrap();
+        let checked = m.fingerprint().unwrap();
+        assert!(m.cancel_unsent(t, 9, checked, [5; 32]).is_err());
+        m.confirm_release(2, t).unwrap();
+    }
 
     #[test]
     fn pending_merge_blocks_substitution_and_replay_on_other_number() {

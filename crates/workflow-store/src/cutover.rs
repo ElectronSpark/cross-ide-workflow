@@ -10,6 +10,7 @@ const RECEIPTS: &str = "cutover_receipts";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Authority {
+    lineage: [u8; 16],
     pub instance: u64,
     pub generation: u64,
     pub term: u64,
@@ -36,7 +37,7 @@ struct State {
     min_reader: u32,
     max_writer: u32,
     barrier: Option<Plan>,
-    stopped: bool,
+    stops: std::collections::BTreeSet<u64>,
     mapping: Option<[u8; 32]>,
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,7 +63,16 @@ fn save(tx: &mut dyn Tx, state: &State) -> Result<()> {
         serde_json::to_vec(state).map_err(|_| Error::InvalidData)?,
     )
 }
+fn cancelled(tx: &dyn Tx, p: Plan) -> Result<bool> {
+    let key = p.operation.to_string();
+    let Some(raw) = tx.get("cutover_cancelled", &key)? else {
+        return Ok(false);
+    };
+    require(decode::<Plan>(&raw)? == p)?;
+    Ok(true)
+}
 fn saved(tx: &dyn Tx, plan: Plan) -> Result<Option<Receipt>> {
+    require(!cancelled(tx, plan)?)?;
     let row = tx.get(RECEIPTS, &plan.operation.to_string())?;
     let rec: Option<Receipt> = row.as_deref().map(decode).transpose()?;
     require(rec.as_ref().is_none_or(|r| r.plan == plan))?;
@@ -105,15 +115,28 @@ impl Replica {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct Stop {
+    lineage: [u8; 16],
+    order: u64,
+}
+struct Fenced<'a>(&'a Gate<'a>, Authority, u32);
+impl Ledger for Fenced<'_> {
+    fn transact<T>(&self, op: impl FnOnce(&mut dyn Tx) -> Result<T>) -> Result<T> {
+        self.0.write(self.1, self.2, op)
+    }
+}
 pub struct Gate<'a>(&'a SqliteLedger);
 impl<'a> Gate<'a> {
     pub fn start(ledger: &'a SqliteLedger, instance: u64, readable: u32) -> Result<Self> {
         ledger.transact(|tx| {
             require(instance != 0 && readable >= 1 && tx.get(STATE, "live")?.is_none())?;
+            let lineage = tx.lineage();
             save(
                 tx,
                 &State {
                     writer: Authority {
+                        lineage,
                         instance,
                         generation: 1,
                         term: 1,
@@ -122,7 +145,7 @@ impl<'a> Gate<'a> {
                     min_reader: 1,
                     max_writer: readable,
                     barrier: None,
-                    stopped: false,
+                    stops: Default::default(),
                     mapping: None,
                 },
             )
@@ -136,7 +159,7 @@ impl<'a> Gate<'a> {
     pub fn status(&self) -> Result<(Authority, bool, Option<Plan>)> {
         self.0.transact(|tx| {
             let s = read(tx)?;
-            Ok((s.writer, s.stopped, s.barrier))
+            Ok((s.writer, !s.stops.is_empty(), s.barrier))
         })
     }
     /// Only for trusted, transactional ledger commands. No external effects.
@@ -151,7 +174,7 @@ impl<'a> Gate<'a> {
             workflow_application::control::check_global(tx)?;
             require(
                 s.writer == ticket
-                    && !s.stopped
+                    && s.stops.is_empty()
                     && s.barrier.is_none()
                     && (1..=s.max_writer).contains(&format),
             )?;
@@ -164,35 +187,43 @@ impl<'a> Gate<'a> {
     }
     /// A stop is always accepted. Only an independently verified control path
     /// may lift it, and never while an earlier handoff remains pending.
-    pub fn stop(&self) -> Result<()> {
+    pub fn stop(&self) -> Result<Stop> {
         self.0.transact(|tx| {
             let mut s = read(tx)?;
-            if s.stopped {
-                return Ok(());
-            }
-            s.stopped = true;
-            save(tx, &s)
+            let order = tx
+                .revision()
+                .checked_add(1)
+                .ok_or(Error::SequenceExhausted)?;
+            require(s.stops.insert(order))?;
+            save(tx, &s)?;
+            Ok(Stop {
+                lineage: tx.lineage(),
+                order,
+            })
         })
     }
-    pub fn resume(&self, observed: Head) -> Result<()> {
+    pub fn resume(&self, stop: Stop, observed: Head) -> Result<()> {
         require(self.0.head().map_err(|_| Error::StoreUnavailable)? == observed)?;
         self.0.transact(|tx| {
             let mut s = read(tx)?;
             require(
                 s.barrier.is_none()
-                    && s.stopped
                     && observed.revision == tx.revision()
-                    && observed.lineage == tx.lineage(),
+                    && observed.lineage == tx.lineage()
+                    && stop.lineage == tx.lineage()
+                    && s.stops.remove(&stop.order),
             )?;
-            s.stopped = false;
             save(tx, &s)
         })
+    }
+    pub fn port(&self, ticket: Authority, format: u32) -> impl Ledger + '_ {
+        Fenced(self, ticket, format)
     }
     pub fn freeze(&self, p: Plan) -> Result<()> {
         self.0.transact(|tx| {
             let mut s = read(tx)?;
             require(
-                !s.stopped
+                s.stops.is_empty()
                     && s.writer == p.source
                     && p.operation != 0
                     && p.candidate != 0
@@ -213,10 +244,21 @@ impl<'a> Gate<'a> {
     pub fn cancel(&self, p: Plan) -> Result<()> {
         self.0.transact(|tx| {
             let mut s = read(tx)?;
+            if cancelled(tx, p)? {
+                return Ok(());
+            }
             require(s.barrier == Some(p) && s.writer == p.source)?;
+            tx.put(
+                "cutover_cancelled",
+                &p.operation.to_string(),
+                serde_json::to_vec(&p).map_err(|_| Error::InvalidData)?,
+            )?;
             s.barrier = None;
             save(tx, &s)
         })
+    }
+    pub fn is_cancelled(&self, p: Plan) -> Result<bool> {
+        self.0.transact(|tx| cancelled(tx, p))
     }
     pub fn lookup(&self, p: Plan) -> Result<Option<Authority>> {
         self.0.transact(|tx| Ok(saved(tx, p)?.map(|r| r.target)))
@@ -234,7 +276,7 @@ impl<'a> Gate<'a> {
                     && replica.tip == Some(anchor)
                     && s.barrier == Some(p)
                     && s.writer == p.source
-                    && !s.stopped
+                    && s.stops.is_empty()
                     && s.min_reader <= p.reads_through,
             )?;
             // Compare every bucket, including command-only results and pending effects.
@@ -247,8 +289,10 @@ impl<'a> Gate<'a> {
             }
             require(replica.view.len() == count)?;
             workflow_application::control::check_handover(tx)?;
+            workflow_application::resources::check_handover(tx)?;
             let inc = |n: u64| n.checked_add(1).ok_or(Error::InvalidData);
             s.writer = Authority {
+                lineage: tx.lineage(),
                 instance: p.candidate,
                 generation: inc(s.writer.generation)?,
                 term: inc(s.writer.term)?,
@@ -314,13 +358,27 @@ fn scenario(ledger: &SqliteLedger, manifest: [u8; 32]) -> Result<Vec<String>> {
     require(gate.freeze(move_plan).is_err() && gate.commit(restart, &copy).is_err())?;
     require(gate.write(old, 1, |_| Ok(())).is_err())?;
     sync(&mut copy)?;
-    gate.stop()?;
+    let stop = gate.stop()?;
     require(gate.commit(restart, &copy).is_err())?;
     let stopped = sync(&mut copy)?;
-    require(gate.commit(restart, &copy).is_err() && gate.resume(stopped).is_err())?;
+    require(gate.commit(restart, &copy).is_err() && gate.resume(stop, stopped).is_err())?;
     gate.cancel(restart)?;
-    require(gate.resume(stopped).is_err())?;
-    gate.resume(sync(&mut copy)?)?;
+    require(gate.resume(stop, stopped).is_err())?;
+    gate.resume(stop, sync(&mut copy)?)?;
+    require(
+        gate.is_cancelled(restart)?
+            && gate.freeze(restart).is_err()
+            && gate
+                .freeze(Plan {
+                    candidate: 9,
+                    ..restart
+                })
+                .is_err(),
+    )?;
+    let restart = Plan {
+        operation: 13,
+        ..restart
+    };
     gate.freeze(restart)?;
     sync(&mut copy)?;
     require(gate.lookup(restart)?.is_none())?;
@@ -424,6 +482,10 @@ mod tests {
         copy.follow(&db).unwrap();
         assert!(gate.commit(plan, &copy).is_err());
         gate.cancel(plan).unwrap();
+        let plan = Plan {
+            operation: 2,
+            ..plan
+        };
         gate.write(source, 1, |tx| {
             tx.put("pending", "example", b"null".to_vec())
         })
@@ -442,6 +504,26 @@ mod tests {
         assert!(SqliteLedger::open(&path, "effects").is_err());
         drop(db);
         assert!(SqliteLedger::open(&temp.path().join("unknown"), "effects").is_err());
+    }
+
+    #[test]
+    fn lineages_and_independent_stops() {
+        let root = tempfile::tempdir().unwrap();
+        let a = SqliteLedger::init(&root.path().join("a"), "demo").unwrap();
+        let b = SqliteLedger::init(&root.path().join("b"), "demo").unwrap();
+        let first = Gate::start(&a, 1, 1).unwrap();
+        let second = Gate::start(&b, 1, 1).unwrap();
+        let ticket = first.status().unwrap().0;
+        assert!(second.write(ticket, 1, |_| Ok(())).is_err());
+        let s1 = first.stop().unwrap();
+        let previous = a.head().unwrap();
+        let s2 = first.stop().unwrap();
+        assert!(first.resume(s1, previous).is_err());
+        first.resume(s1, a.head().unwrap()).unwrap();
+        assert!(first.resume(s1, a.head().unwrap()).is_err());
+        assert!(first.write(ticket, 1, |_| Ok(())).is_err());
+        first.resume(s2, a.head().unwrap()).unwrap();
+        first.write(ticket, 1, |_| Ok(())).unwrap();
     }
 
     #[test]
@@ -481,21 +563,10 @@ mod tests {
     #[test]
     fn process_boundary() {
         const NAME: &str = "WORKFLOW_TEST_CUTOVER";
-        let plan = Plan {
-            source: Authority {
-                instance: 1,
-                generation: 1,
-                term: 1,
-                fence: 1,
-            },
-            operation: 4,
-            candidate: 2,
-            reads_through: 1,
-            change: Change::Restart,
-        };
         if let Some(dir) = std::env::var_os(NAME) {
             let db = SqliteLedger::open(std::path::Path::new(&dir), "process-test").unwrap();
             let gate = Gate::open(&db).unwrap();
+            let plan = gate.status().unwrap().2.unwrap();
             let mut copy = Replica::default();
             copy.follow(&db).unwrap();
             if std::env::var_os("WORKFLOW_TEST_AFTER").is_some() {
@@ -508,7 +579,15 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let dir = tmp.path().join("db");
             let db = SqliteLedger::init(&dir, "process-test").unwrap();
-            Gate::start(&db, 1, 1).unwrap().freeze(plan).unwrap();
+            let g = Gate::start(&db, 1, 1).unwrap();
+            let plan = Plan {
+                source: g.status().unwrap().0,
+                operation: 4,
+                candidate: 2,
+                reads_through: 1,
+                change: Change::Restart,
+            };
+            g.freeze(plan).unwrap();
             drop(db);
             let mut cmd = Command::new(std::env::current_exe().unwrap());
             cmd.args(["--exact", "cutover::tests::process_boundary"])
