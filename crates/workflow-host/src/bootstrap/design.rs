@@ -1,5 +1,6 @@
 //! Controller-only, versioned design records. No write to the execution queue.
 use super::*;
+mod options;
 use std::collections::BTreeSet;
 
 fn criteria_lines(input: &str) -> Option<Vec<String>> {
@@ -43,6 +44,12 @@ struct Version {
     reason: String,
     digest: String,
     time: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    job: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proposal: Option<Value>,
     // Preserve fields written by a newer host if a previous version is used for recovery.
     #[serde(flatten)]
     extensions: std::collections::BTreeMap<String, Value>,
@@ -156,6 +163,9 @@ impl Version {
             reason,
             digest,
             time,
+            job: None,
+            request: None,
+            proposal: None,
             extensions: Default::default(),
         })
     }
@@ -207,12 +217,49 @@ fn load(tx: &dyn Tx) -> Result<Register, Error> {
 }
 
 pub(super) fn view(tx: &dyn Tx) -> Result<Value, Error> {
-    serde_json::to_value(load(tx)?).map_err(|_| Error::InvalidData)
+    let book = load(tx)?;
+    let mut view = serde_json::to_value(&book).map_err(|_| Error::InvalidData)?;
+    for (i, r) in book.records.iter().enumerate() {
+        for (k, v) in r.versions.iter().enumerate() {
+            let brief = v
+                .request
+                .clone()
+                .or_else(|| options::brief(v).ok())
+                .unwrap_or_default();
+            view["records"][i]["versions"][k]["brief"] = json!(brief);
+        }
+    }
+    Ok(view)
 }
 
-pub(super) fn apply(tx: &mut dyn Tx, b: &Value) -> Result<R<Value>, Error> {
+fn change(data: &mut Register, s: &mut Office, b: &Value) -> R<Value> {
+    if b["op"] == "create" {
+        return data.update(b, now());
+    }
+    let r = data
+        .records
+        .iter_mut()
+        .find(|r| r.id == b["id"])
+        .ok_or("设计不存在")?;
+    let v = r.versions.last_mut().ok_or("设计没有版本")?;
+    if b["revision"] != v.revision {
+        return Err("设计版本冲突".into());
+    }
+    if b["op"] == "revise" {
+        if let Some(id) = v.job
+            && !s.items.iter().any(|j| j.id == id && j.state == "done")
+        {
+            return Err("原设计工单尚未签收，请先核对原单".into());
+        }
+        return data.update(b, now());
+    }
+    options::update(s, v, b, now())?;
+    Ok(json!({"id":r.id,"revision":v.revision,"job":v.job}))
+}
+
+pub(super) fn apply(tx: &mut dyn Tx, s: &mut Office, b: &Value) -> Result<R<Value>, Error> {
     let mut data = load(tx)?;
-    let reply = data.update(b, now());
+    let reply = change(&mut data, s, b);
     if reply.is_ok() {
         tx.put(
             "office",

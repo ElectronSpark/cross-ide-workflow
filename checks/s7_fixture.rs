@@ -65,7 +65,12 @@ fn main() {
         ("check", "CLEAN".into())
     } else {
         assert_eq!(labels.len(), 1);
-        ("work", format!("candidate-{}", labels[0]))
+        let sample = root.join("design-sample");
+        if labels[0] == "S7-A2" && sample.is_file() {
+            ("work", fs::read_to_string(sample).unwrap())
+        } else {
+            ("work", format!("candidate-{}", labels[0]))
+        }
     };
     // 仅记合成进程调用。重复调用也会留下第二行，测试据此判重。
     let mut log = OpenOptions::new()

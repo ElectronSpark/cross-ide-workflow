@@ -454,6 +454,23 @@ struct Input {
     detail: String,
     reason: String,
 }
+pub(super) fn design_order(s: &mut Office, title: String, text: &str) -> R<u64> {
+    if text.lines().any(|l| l.trim().starts_with("- ")) || s.items.iter().any(|j| j.detail == text)
+    {
+        return Err("请核对设计说明格式与已有工单".into());
+    }
+    let id = s.items.len() as u64 + 1;
+    enqueue(
+        s,
+        &Input {
+            title,
+            detail: text.into(),
+            ..Default::default()
+        },
+    )
+    .map_err(err)?;
+    Ok(id)
+}
 fn enqueue(s: &mut Office, d: &Input) -> E<()> {
     let title = d.title.trim();
     let detail = d.detail.trim();

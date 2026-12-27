@@ -484,7 +484,7 @@ fn handle(
             match cmd.area.as_str() {
                 "board" => board(&mut s, &cmd.body),
                 "portfolio" => portfolio::apply(tx, &s, &cmd.body)?,
-                "design" => design::apply(tx, &cmd.body)?,
+                "design" => design::apply(tx, &mut s, &cmd.body)?,
                 "gateway" => {
                     // 组首签收后，后续未完成项依然属于原组。
                     let mut unfinished: Vec<_> = s

@@ -52,6 +52,29 @@ def verify(p):
     print('a: source dedup, 2 revisions, stale and retired rejected, replay, no dispatch, cold reopen')
 
 
+def options(p):
+    p.action('pause')
+    mutate(p, 'create', title='Draft', source='design', need='a\\n- b', exclude='execute', criteria='C1 | safe')
+    target = dict(id=1, revision=1)
+    mutate(p, 'request', want=409, **target)
+    p.action('resume')
+    p.issue(90)
+    mutate(p, 'request', actor=90, want=409, **target)
+    mutate(p, 'request', **target)
+    mutate(p, 'request', want=409, **target)
+    raw = designs(p)[0]['versions'][0]
+    assert raw['job'] == 1
+    job, = p.status()['items']
+    assert raw['digest'] in job['detail'] and raw['brief']==job['detail'] and job['attempt']==0
+    mutate(p, 'import', job=1, want=409, **target)
+    mutate(p, 'import', job=2, want=409, **target)
+    mutate(p, 'feedback', option='A', note='<svg>', want=409, **target)
+    assert not list((p.path/'runs').iterdir())
+    print('b: single bound design order, no model, no unreviewed import, pause and separation')
+
+
 if __name__ == '__main__':
     with trial(Path(sys.argv[1])) as host:
         verify(host)
+    with trial(Path(sys.argv[1])) as host:
+        options(host)
