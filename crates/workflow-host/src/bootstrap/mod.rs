@@ -23,7 +23,10 @@ mod team;
 mod web;
 
 const PROJECT: &str = "workflow-35";
-const BUILD: &str = "5.29.0";
+const BUILD: &str = "5.30.0";
+// Resource layout 1 with a reader requirement. A 5.25 reader would silently
+// discard a seat withdrawal and could permit an obsolete decision to pass.
+const ROSTER_FLOOR: &[u8] = b"1+roster";
 const PRODUCT: &str = "KMOrchestrator（KanaMemoryOrchestrator）";
 const FORMAT: u32 = 1;
 type R<T> = Result<T, String>;
@@ -143,7 +146,9 @@ impl Office {
         let raw: Value = serde_json::from_slice(&data).map_err(|_| Error::InvalidData)?;
         let floor = tx.get("office", "resource_schema")?;
         if raw.get("serial_s77").is_some() != floor.is_some()
-            || floor.as_deref().is_some_and(|f| f != b"1")
+            || floor
+                .as_deref()
+                .is_some_and(|f| f != b"1" && f != ROSTER_FLOOR)
         {
             return Err(Error::InvalidData);
         }

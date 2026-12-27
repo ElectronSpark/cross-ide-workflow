@@ -202,10 +202,20 @@ struct Team {
 }
 impl Team {
     fn load(tx: &dyn Tx) -> Result<Self, Error> {
-        match tx.get("team", "v1")? {
-            None => Ok(Self::default()),
-            Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| Error::InvalidData),
+        let Some(bytes) = tx.get("team", "v1")? else {
+            return Ok(Self::default());
+        };
+        let mut team: Self = serde_json::from_slice(&bytes).map_err(|_| Error::InvalidData)?;
+        // 旧库可能有未登记岗位的决定。查询只投影，写入随原事务一起核对。
+        team.decisions.recheck_roster(&team.inbox, now());
+        Ok(team)
+    }
+    fn apply_inbox(&mut self, actor: u64, body: &Value, time: u64) -> R<Value> {
+        let reply = self.inbox.apply(actor, body, time)?;
+        if body["op"] == "inbox_role" {
+            self.decisions.recheck_roster(&self.inbox, time);
         }
+        Ok(reply)
     }
     fn view(&self, s: &Office, actor: u64) -> Value {
         let time = now();
@@ -513,8 +523,11 @@ fn handle(
                 }
                 "gateway" => command_center::apply(tx, &mut s, &cmd.body, epoch)?,
                 "routes" if pilot => t.routes.apply(actor, &cmd.body, now(), epoch, s.paused),
-                "inbox" => t.inbox.apply(actor, &cmd.body, now()),
-                "decisions" => t.decisions.apply(actor, &cmd.body, now()),
+                "inbox" => t.apply_inbox(actor, &cmd.body, now()),
+                "decisions" => {
+                    t.decisions
+                        .apply_with_roster(actor, &cmd.body, now(), Some(&t.inbox))
+                }
                 _ => Err("未知协作区域".into()),
             }
         };
@@ -528,6 +541,13 @@ fn handle(
                 cmd.area.as_str(),
                 "board" | "portfolio" | "design" | "command_center" | "resource_center"
             ) {
+                // Advance the existing reader floor only with the first durable loss.
+                // Office::put retires the untagged serial in this transaction.
+                if t.decisions.has_roster_loss()
+                    && tx.get("office", "resource_schema")?.as_deref() != Some(ROSTER_FLOOR)
+                {
+                    tx.put("office", "resource_schema", ROSTER_FLOOR.to_vec())?;
+                }
                 tx.put(
                     "team",
                     "v1",

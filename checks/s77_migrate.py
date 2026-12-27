@@ -1,6 +1,6 @@
 """S7.7j. Cold migration of two fresh pilots, never a supplied data directory.
 
-python -I -B -X utf8 checks/s77_migrate.py OLD_5_20_EXE NEW_5_25_EXE S7_FIXTURE_EXE
+python -I -B -X utf8 checks/s77_migrate.py OLD_5_20_EXE CURRENT_EXE S7_FIXTURE_EXE
 """
 import argparse
 from functools import partial
@@ -18,7 +18,7 @@ from s77_wake import _accept, _queued
 
 
 OLD = '5.20.0'
-NEW = '5.29.0'
+NEW = '5.30.0'
 
 
 def _stop(p):

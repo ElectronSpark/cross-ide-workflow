@@ -175,7 +175,7 @@ def check(p, exe):
         p.call('seat', dict(op=operation, actor=ACTOR), want=400)
     status(False)
     assert not binding.exists()
-    for actor in (ACTOR, OTHER):
+    for actor in (ACTOR, OTHER, 4, 5):
         p.team(1, 'inbox_role', role=actor, active=True)
     deadline = int(time.time()) + 600
     for role, label in ((ACTOR, 'ag'), (OTHER, 'other-private')):

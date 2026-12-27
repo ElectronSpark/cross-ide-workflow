@@ -192,7 +192,13 @@ async function main() {
           headers['X-Workflow-Token'] = s.token;
           await call('command', {op:'stop', request:randomUUID()});
           assert.equal((await exited)[0], 0);
-        } finally { clearTimeout(fallback); }
+        } finally {
+          clearTimeout(fallback);
+          if (host.exitCode === null && !host.signalCode) {
+            host.kill();
+            await exited;
+          }
+        }
       }
       assert(path.dirname(work) === parent && path.basename(work).startsWith('workflow-s78-restart-'));
       assert.equal(fs.realpathSync(work), work);

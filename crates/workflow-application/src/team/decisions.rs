@@ -1,6 +1,7 @@
 //! 限于本工程的咨询与复核。actor 取自认证绑定，岗位、窗口和转述都不产生新票。
 //! 这里只记录决定和证据，不取得工单办理权，也不执行或代理外部审批。
 
+use super::inbox::Inbox;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -69,6 +70,9 @@ struct Request {
     issues: Vec<Issue>,
     revoked: bool,
     accepted: Option<u64>,
+    // 失权不删除原票，也不能靠重新启用岗位使旧版通过。
+    #[serde(default, skip_serializing_if = "Ids::is_empty")]
+    lost_roles: Ids,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,6 +147,29 @@ fn reply(body: &Value, options: &Choices) -> Result<Reply, String> {
 }
 
 impl Decisions {
+    pub fn has_roster_loss(&self) -> bool {
+        self.requests
+            .values()
+            .flatten()
+            .any(|r| !r.lost_roles.is_empty())
+    }
+
+    pub fn recheck_roster(&mut self, inbox: &Inbox, now: u64) {
+        for request in self.requests.values_mut().filter_map(|h| h.last_mut()) {
+            if request.revoked || request.accepted.is_some() || now >= request.plan.deadline {
+                continue;
+            }
+            let plan = &request.plan;
+            request.lost_roles.extend(
+                plan.voters
+                    .iter()
+                    .copied()
+                    .chain([plan.blind, plan.operator])
+                    .filter(|&role| !inbox.active(role)),
+            );
+        }
+    }
+
     // 新条目只能引用已经存在的、更小的编号，按创建顺序单遍核验全部上游。
     // 查询也实时计算，过期不依赖轮询或后台更新，更不会复活已替换的派生条目。
     fn valid_notes(&self, now: u64) -> Ids {
@@ -231,7 +258,7 @@ impl Decisions {
         Ok(json!({"id": id, "valid": true}))
     }
 
-    fn open(&mut self, body: &Value, now: u64, revise: bool) -> Outcome {
+    fn open(&mut self, body: &Value, now: u64, revise: bool, roster: Option<&Inbox>) -> Outcome {
         let (id, revision, plan) = if revise {
             let id = number(body, "id")?;
             let history = self.requests.get(&id).ok_or("找不到原申请")?;
@@ -271,6 +298,10 @@ impl Decisions {
             "两席必须独立且与主控、咨询主体分离",
         )?;
         require(
+            roster.is_none_or(|inbox| seats.union(&plan.voters).all(|&id| inbox.active(id))),
+            "咨询或复核岗位未登记或已停用，请核对名册",
+        )?;
+        require(
             plan.threshold.get() <= plan.voters.len()
                 && plan.required.is_subset(&plan.voters)
                 && !plan.question.trim().is_empty()
@@ -305,11 +336,22 @@ impl Decisions {
             issues: Vec::new(),
             revoked: false,
             accepted: None,
+            lost_roles: Ids::new(),
         });
         Ok(json!({"id": id, "revision": revision}))
     }
 
     pub fn apply(&mut self, actor: u64, body: &Value, now: u64) -> Outcome {
+        self.apply_with_roster(actor, body, now, None)
+    }
+
+    pub fn apply_with_roster(
+        &mut self,
+        actor: u64,
+        body: &Value,
+        now: u64,
+        roster: Option<&Inbox>,
+    ) -> Outcome {
         let op = text(body, "op")?;
         if op.starts_with("knowledge_") {
             require(actor == OWNER, "仅主控可登记或撤销知识")?;
@@ -317,8 +359,12 @@ impl Decisions {
         }
         if matches!(op.as_str(), "decision_open" | "decision_revise") {
             require(actor == OWNER, "仅主控可提交或修订")?;
-            return self.open(body, now, op == "decision_revise");
+            return self.open(body, now, op == "decision_revise", roster);
         }
+        require(
+            actor == OWNER || roster.is_none_or(|inbox| inbox.active(actor)),
+            "本岗未登记或已停用",
+        )?;
         let id = number(body, "id")?;
         let valid = self.valid_notes(now);
         let request = self
@@ -344,6 +390,9 @@ impl Decisions {
                     && current.checks.get(&actor) != Some(&true)
                 {
                     withheld.extend(&current.plan.refs);
+                }
+                if actor != OWNER && !current.lost_roles.is_empty() {
+                    continue;
                 }
                 decisions.push(row);
             }
@@ -391,6 +440,9 @@ impl Request {
     }
 
     fn review_status(&self) -> ReviewStatus {
+        if !self.lost_roles.is_empty() {
+            return ReviewStatus::Returned;
+        }
         let seats = self.reviewers();
         let results = self.reviews.iter().map(|(&actor, result)| {
             (
@@ -480,7 +532,12 @@ impl Request {
             let mut row = json!(self);
             row["gate"] = json!(self.gate(now, valid));
             row["advice"] = match self.advice(now) {
-                _ if !self.plan.refs.is_subset(valid) || self.revoked => json!("invalid"),
+                _ if !self.plan.refs.is_subset(valid)
+                    || self.revoked
+                    || !self.lost_roles.is_empty() =>
+                {
+                    json!("invalid")
+                }
                 Advice::Pending => json!("pending"),
                 Advice::Disputed => json!("disputed"),
                 Advice::Recommend(choice) => json!(choice),
@@ -723,6 +780,7 @@ impl Request {
         let late = b.revoked
             || now >= b.deadline
             || self.revoked
+            || !self.lost_roles.is_empty()
             || self.accepted.is_some()
             || !self.plan.refs.is_subset(valid);
         if !late {
@@ -780,6 +838,10 @@ impl Request {
         if op == "decision_revoke" {
             return self.revoke(actor, number(body, "branch")?);
         }
+        require(
+            self.lost_roles.is_empty(),
+            "原版岗位已失权，请核对名册并修订",
+        )?;
         require(
             now < self.plan.deadline && self.plan.refs.is_subset(valid),
             "申请过期或依据失效",

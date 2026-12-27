@@ -124,3 +124,79 @@ fn seat_rotation_revokes_old_access_and_hides_board() {
     seats.issue(issue).unwrap();
     assert_eq!(seats.identity(&digest), None);
 }
+
+#[test]
+fn roster_loss_returns_unsigned_decisions_and_keeps_signed_originals() {
+    let (_tmp, _, db) = project_db();
+    let mut serial = 100;
+    let mut act = |actor, body: Value| {
+        serial += 1;
+        let area = if body["op"] == "inbox_role" {
+            "inbox"
+        } else {
+            "decisions"
+        };
+        send(
+            &db,
+            actor,
+            area,
+            serial,
+            Office::snapshot(&db).unwrap().revision,
+            &body,
+        )
+    };
+    let role = |role: u64, active: bool| json!({"op":"inbox_role","role":role,"active":active});
+    for actor in 2..=6 {
+        act(1, role(actor, true)).unwrap();
+    }
+    let plan = json!({"op":"decision_open","question":"咨询","candidate":"原稿","options":["甲"],
+        "voters":[2],"required":[2],"threshold":1,"blind":3,"operator":4,
+        "deadline":now()+600,"budget":1,"depth":1});
+    let accept = |id: u64| json!({"op":"decision_accept","id":id,"revision":1});
+    for id in [1, 2] {
+        act(1, plan.clone()).unwrap();
+        act(
+            2,
+            json!({"op":"decision_vote","id":id,"revision":1,"choice":"甲","evidence":"原件"}),
+        )
+        .unwrap();
+        for actor in [3, 4] {
+            act(
+                actor,
+                json!({"op":"decision_check","id":id,"revision":1,"clean":true}),
+            )
+            .unwrap();
+            act(actor, json!({"op":"decision_review","id":id,"revision":1,"result":"pass","evidence":format!("复核{actor}")})).unwrap();
+        }
+    }
+    act(1, accept(1)).unwrap();
+    let rows = || command(&db, 1, br#"{"area":"view"}"#).unwrap()["decisions"]["decisions"].clone();
+    let original = rows();
+    assert_eq!(original[1]["gate"], "passed");
+    let floor = || {
+        db.transact(|tx| tx.get("office", "resource_schema"))
+            .unwrap()
+    };
+    assert_ne!(floor().as_deref(), Some(ROSTER_FLOOR));
+    act(1, role(3, false)).unwrap();
+    assert_eq!(floor().as_deref(), Some(ROSTER_FLOOR));
+    assert!(act(1, plan).is_err());
+    assert!(act(1, accept(2)).is_err());
+    assert_eq!(
+        command(&db, 3, br#"{"area":"view"}"#).unwrap()["decisions"]["decisions"],
+        json!([])
+    );
+    act(1, role(3, true)).unwrap();
+    assert!(act(1, accept(2)).is_err());
+    let lost = rows();
+    assert_eq!(lost[0], original[0]);
+    assert_eq!(lost[1]["gate"], "returned");
+    assert_eq!(lost[1]["lost_roles"], json!([3]));
+    assert_eq!(lost[1]["reviews"], original[1]["reviews"]);
+    act(1, json!({"op":"decision_revise","id":2,"revision":1,"candidate":"新稿","blind":5,"operator":6})).unwrap();
+    let revised = rows();
+    assert_eq!(revised[1]["gate"], "pending");
+    assert_eq!(revised[1]["votes"], json!({}));
+    assert_eq!(revised[1]["history"][0]["votes"], original[1]["votes"]);
+    assert_eq!(floor().as_deref(), Some(ROSTER_FLOOR));
+}

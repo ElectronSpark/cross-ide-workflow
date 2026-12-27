@@ -63,6 +63,8 @@ def drill(steps, digests, new, restore=False):
                 p.exe = exe
                 p.start()
             version = check_live(p, digests[exe], exe == new, jobs, head)
+            if not index:
+                first_version = version
             # status 同样要开写锁，避免把 HTTP 端口冲突误判为单写保护。
             other = steps[(index + 1) % len(steps)]
             probe = subprocess.run([other, 'status', p.path], capture_output=True, timeout=15)
@@ -75,10 +77,18 @@ def drill(steps, digests, new, restore=False):
             jobs.append(job)
             check_live(p, digests[exe], exe == new, jobs, head)
             head = stop(p, jobs, version, head)
+    return first_version
 
 
+def refuse_downgrade(p, old, reason):
+    assert p.p.poll() is not None
+    before = offline(p, p.exe)
+    probe = subprocess.run([old, 'status', p.path], capture_output=True, timeout=15)
+    assert probe.returncode != 0 and b'InvalidData' in probe.stderr and b'Busy' not in probe.stderr, reason
+    assert offline(p, p.exe) == before, 'downgrade probe changed the current tip'
 
-def settled_failure(old, new):
+
+def settled_failure(old, new, old_version):
     # Pilot binds the workflow binary itself. It rejects "exec" locally.
     with trial(new) as p:
         p.action('new', title='synthetic', detail='failure')
@@ -96,22 +106,66 @@ def settled_failure(old, new):
         assert state['executor_seat']['state'] == 'free' and state['executor_seat']['fence'] == 1
         gate = state['team']['gateway']['codex']
         assert gate['failures'] == 1 and not gate['enabled'] and gate['pending'] is None
-        protected=state['team'].get('resource_center',{}).get('schema')==1
+        version = state['version']
+        private_plans = state['team'].get('resource_center', {}).get('schema') == 1
+        if version == '5.30.0':
+            assert private_plans
+        # 5.20 不认识资源格式。5.25 已支持该格式，此例没有岗位失效记录。
+        protected = private_plans and old_version != '5.25.0'
         p.action('pause')
         for exe in (old, new):
             assert p.action('stop')['action'] == 'stop' and p.p.wait(15) == 0
-            if protected and exe==old:
-                probe=subprocess.run([old,'status',p.path],capture_output=True,timeout=15)
-                assert probe.returncode!=0 and b'Busy' not in probe.stderr, 'old host accepted private plans'
-                exe=new
+            if protected and exe == old:
+                refuse_downgrade(p, old, 'old host accepted private plans')
+                exe = new
+            assert offline(p, exe)['build'] == (old_version if exe == old else version)
             p.exe = exe
             p.start()
             state = p.status()
+            assert state['version'] == (old_version if exe == old else version)
             assert state['paused'] and not state['busy'] and not state['issue']
             assert state['items'] == [job] and len(list((p.path / 'runs').iterdir())) == 1
         assert state['executor_seat']['state'] == 'free' and state['executor_seat']['fence'] == 1
         assert p.action('stop')['action'] == 'stop' and p.p.wait(15) == 0
         print('Failure settled once. Free seat and ticket history survived', 'refused downgrade' if protected else 'rollback')
+        return version
+
+
+def lost_role_downgrade(old, new, digest):
+    # 同一试验库先验证仅开单不阻止 5.25 读取，再验证失权后不可降级。
+    with trial(new) as p:
+        p.action('pause')
+        version = check_live(p, digest, True, [], 0)
+        for role in (2, 3, 4):
+            p.team(1, 'inbox_role', role=role, groups=[], active=True)
+        p.team(1, 'decision_open', question='pilot', candidate='original', options=['A'],
+               voters=[2], required=[2], threshold=1, blind=3, operator=4,
+               deadline=int(time.time()) + 3600, budget=1, depth=1)
+
+        def original():
+            view = p.view(1)
+            assert any(r['role'] == 3 and r['active'] for r in view['inbox']['roles'])
+            row, = view['decisions']['decisions']
+            assert (row['id'], row['revision'], row['accepted']) == (1, 1, None)
+            return row
+
+        pending = original()
+        assert pending['gate'] == 'pending' and not pending.get('lost_roles')
+        head = stop(p, [], version, 0)
+        readable = offline(p, old)
+        assert readable['build'] == '5.25.0' and readable['head'] == head
+        p.start()
+        assert check_live(p, digest, True, [], head) == version and original() == pending
+        p.team(1, 'inbox_role', role=3, groups=[], active=False)
+        p.team(1, 'inbox_role', role=3, groups=[], active=True)
+        returned = original()
+        assert returned['lost_roles'] == [3] and returned['gate'] == 'returned'
+        head = stop(p, [], version, head)
+        refuse_downgrade(p, old, '5.25 accepted a decision with a lost role')
+        p.start()
+        assert check_live(p, digest, True, [], head) == version and original() == returned
+        stop(p, [], version, head)
+        print('5.25 read the pending decision and refused after role loss. Original returned and unsigned.')
 
 
 if __name__ == '__main__':
@@ -125,7 +179,9 @@ if __name__ == '__main__':
     digests = {exe: sha256(exe.read_bytes()).hexdigest() for exe in (old, new)}
     assert digests[old] != digests[new], '需提供不同的旧版和新版'
     print('old', digests[old], 'new', digests[new])
-    settled_failure(old, new)
-    drill((old, new, old, new), digests, new)
+    old_version = drill((old, new, old, new), digests, new)
+    new_version = settled_failure(old, new, old_version)
+    if (old_version, new_version) == ('5.25.0', '5.30.0'):
+        lost_role_downgrade(old, new, digests[new])
     drill((new, new), digests, new, restore=True)
     print('Cold rollout, rollback, re-upgrade and current-tip restore passed')

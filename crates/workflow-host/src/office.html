@@ -172,6 +172,9 @@ body:has(dialog[open]){overflow:hidden}
 #archiveRows{margin-top:14px;grid-template-columns:repeat(auto-fill,minmax(min(100%,220px),1fr));align-items:start}
 .team-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
 .team-fields .wide{grid-column:1/-1}
+#rosterOptions{max-height:12rem;overflow:auto;padding:3px}
+#rosterOptions button{overflow-wrap:anywhere;max-width:100%}
+#rosterPreview{overflow-wrap:anywhere}
 .team-fields textarea{min-height:76px}
 .team-fields .field{align-content:start}
 #commandTurns .prose{overflow-wrap:anywhere}
@@ -322,6 +325,7 @@ body:has(dialog[open]){overflow:hidden}
       </button>
       <button data-page="feedback">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-9l-6 3v-3a2 2 0 0 1-1-2V6a2 2 0 0 1 2-2zM8 9h8M8 13h5"/></svg>使用反馈
+        <span class="tag warn" id="feedbackPending" hidden>未导出</span>
       </button>
     </nav>
   </div>
@@ -731,7 +735,7 @@ body:has(dialog[open]){overflow:hidden}
     </div>
   </section>
   <section id="feedback" aria-labelledby="feedbackTitle" hidden>
-    <div class="heading"><h1 id="feedbackTitle">使用反馈</h1><p>按主题记录意见，只保留在当前页面。刷新或关闭前可导出到本机。</p></div>
+    <div class="heading"><h1 id="feedbackTitle">使用反馈</h1><p>默认带入刚才浏览的页面，也可另选主题。切换页面或主题会保留意见，刷新或关闭标签页前请导出到本机。</p></div>
     <div class="panel padded stack">
       <div class="split pair">
         <div class="field"><label for="topic">反馈主题</label><select id="topic"></select></div>
@@ -739,10 +743,10 @@ body:has(dialog[open]){overflow:hidden}
       </div>
       <div class="field"><label for="note">意见详情</label><textarea id="note" rows="6" placeholder="你刚才在做什么？哪一步需要调整？请勿填写密钥或敏感材料。"></textarea></div>
       <div class="between">
-        <small id="feedbackCount"></small>
+        <small id="feedbackCount" role="status"></small>
         <button class="primary" id="download">导出反馈 JSON</button>
       </div>
-      <small>文件仅含版本、导出时间及各主题的评议和意见，不含工单内容、项目路径或服务凭据。</small>
+      <small>文件只含版本、构建、导出时间和已填写主题的评议与意见。不会自动附加工单材料、项目路径或凭据。</small>
     </div>
   </section>
 </main>
@@ -843,6 +847,7 @@ let viewSeq=0;
 const views=new Map();
 function viewState() {
   return {name:document.querySelector("[data-page][aria-current=page]")?.dataset.page || "work",
+    feedbackTopic:$("topic").value,
     filter,selected,chosen,commandJob,designId,designRevision,selectedResource,auditFilter,y:scrollY,
     fields:Object.fromEntries(["workSearch","planSearch","phase","commandQuery","designQuery",
       "boardQuery","iteration","resourceQuery","auditType","auditQuery"].map(id=>[id,$(id).value]))};
@@ -867,7 +872,7 @@ window.addEventListener("popstate",event=>{
   if(!state||!v||document.querySelector('[data-page="'+v.name+'"]')?.hidden) return;
   for(const [id,value] of Object.entries(v.fields)) $(id).value=value;
   ({selected,chosen,commandJob,designId,designRevision,selectedResource,auditFilter}=v);
-  page(v.name);
+  page(v.name,v.feedbackTopic);
   if(v.name==="work") setFilter(v.filter);
   if(v.name==="plan") renderPlan();
   if(v.name==="design") renderDesign();
@@ -901,7 +906,8 @@ function commandFor(item,focus) {
     if(focus) $(focus)?.scrollIntoView({block:"start"});
   });
 }
-function page(name) {
+function page(name,feedbackTopic) {
+  if (name === "feedback") selectFeedback(feedbackTopic ?? document.querySelector("[data-page][aria-current=page]")?.dataset.page);
   for (const button of all("[data-page]")) {
     const active = name === button.dataset.page;
     if (active) button.setAttribute("aria-current","page");
@@ -1355,6 +1361,7 @@ function connection() {
   if ($("permitPanel")) updatePermitControls();
   $("teamSubmit").disabled = !online || !state?.team || sending || ($("teamDialog").open && !!edit?.locked);
   updateCommandControls();
+  if($("teamDialog").open) edit?.rosterCheck?.();
   $("teamCancel").disabled = sending;
   $("refresh").disabled = sending || Boolean(pairing);
   $("reconnect").disabled = sending || Boolean(pairing);
@@ -1797,6 +1804,7 @@ function teamForm(area,title,lead,fixed,fields=[],submit="确认") {
   }
   $("teamFields").onchange = updateVisibility;
   updateVisibility();
+  if(["inbox_send","decision_open","decision_revise"].includes(fixed.op)) installRoster(edit);
   $("teamDialog").showModal();
   if (!fields.length) $("teamCancel").focus();
 }
@@ -1840,6 +1848,7 @@ function rejection(message) {
 $("teamForm").onsubmit = async event => {
   event.preventDefault();
   if (!edit || edit.locked || !online || sending || !$("teamForm").reportValidity()) return;
+  if(edit.rosterCheck && !edit.rosterCheck()) return;
   const {area,expected,fixed,fields} = edit;
   const ag = area === "seat" && fixed.actor === AG_ACTOR;
   const conversation = area === "command_center" && Object.hasOwn(commandKinds,fixed.op);
@@ -3008,11 +3017,132 @@ function configureSeat(number,observe=false) {
     field("op","办理方式","text",{choices,value:observe ? "observe" : "issue"})
   ],"确认办理");
 }
+function roleConflicts(owner, consult, blind, verify) {
+    const consultants = new Set(consult);
+    const conflicts = new Set();
+    if (owner === blind || owner === verify || consultants.has(owner)) {
+        conflicts.add(owner);
+    }
+    if (blind === verify || consultants.has(blind)) {
+        conflicts.add(blind);
+    }
+    if (consultants.has(verify)) {
+        conflicts.add(verify);
+    }
+    return Array.from(conflicts).sort((a, b) => a - b);
+}
+// The legacy list editor cannot round-trip group names containing delimiters.
+const compoundGroup = name => /[,，\r\n]/.test(name);
+// The picker writes into the original fields. Only their normal values reach the host.
+function installRoster(form) {
+  const delivery=form.fixed.op==="inbox_send", revise=form.fixed.op==="decision_revise";
+  const keys=delivery?["roles","groups"]:revise?["blind","operator"]:["voters","required","blind","operator"];
+  const target=el("select"), search=el("input"), list=group("row"), preview=el("p");
+  target.id="rosterField"; search.id="rosterSearch"; list.id="rosterOptions"; preview.id="rosterPreview";
+  target.setAttribute("aria-label","填入哪一栏");
+  search.type="search"; search.placeholder="搜岗位编号或组名"; search.setAttribute("aria-label",search.placeholder);
+  for(const key of keys) target.add(new Option(form.fields.find(f=>f.name===key).label,key));
+  const roster=viewButton("查看岗位名册",()=>{
+    if(form.fields.some(f=>["summary","material","question","candidate"].includes(f.name)&&f.input.value.trim())
+       && !confirm("前往名册会关闭表单。请先保存草稿，确认离开？")) return;
+    $("teamDialog").close();
+    navigate("inbox",()=>$("roleList").scrollIntoView({block:"center"}));
+  });
+  roster.id="rosterOpen"; roster.type="button";
+  const helper=group("fragment wide stack tight",group("between",el("strong","从名册选择"),roster),
+    group("team-fields",target,search),list,preview);
+  preview.setAttribute("role","status");
+  $("teamFields").prepend(helper);
+  const input=k=>$("team-"+k);
+  const values=k=>[...new Set((input(k)?.value||"").split(k==="groups"?/[,，\n]+/:/[，,\s]+/).map(v=>v.trim()).filter(Boolean)
+    .map(v=>k==="groups"?v:Number(v)))];
+  const single=k=>k==="blind"||k==="operator";
+  let previous="";
+  function render() {
+    const roles=state.team?.inbox?.roles || [];
+    const active=roles.filter(r=>r.active), available=new Set(active.map(r=>r.role));
+    const field=target.value, selection=values(field), q=search.value.trim().toLowerCase();
+    const revision=JSON.stringify([roles,field,selection,q]);
+    if(revision!==previous) {
+      previous=revision;
+      list.replaceChildren();
+      function option(id,label,enabled) {
+        if(!label.toLowerCase().includes(q)) return;
+        const compound=field==="groups"&&compoundGroup(id);
+        const button=el("button",label+(compound?" · 组名含分隔符，请按岗位号选择":enabled?"":" · 停用"));
+        button.type="button";
+        button.disabled=!enabled||compound;
+        button.dataset[field==="groups"?"pickGroup":"pickRole"]=id;
+        const picked=selection.includes(id);
+        button.setAttribute("aria-pressed",String(picked));
+        if(picked) button.className="primary";
+        button.onclick=()=>{
+          const chosen=single(field)?[id]:picked?selection.filter(x=>x!==id):[...selection,id];
+          input(field).value=chosen.join(", ");
+          render();
+          [...list.children].find(b=>b.textContent===button.textContent)?.focus({preventScroll:true});
+        };
+        list.append(button);
+      }
+      if(field==="groups") {
+        for(const name of new Set(roles.flatMap(r=>r.groups))) option(name,name,active.some(r=>r.groups.includes(name)));
+      } else for(const r of roles) option(r.role,"#"+r.role+(r.groups.length?" · "+r.groups.join("、"):""),r.active);
+      if(!list.childElementCount) list.append(el("small","没有匹配的岗位或组。请核对名册。"));
+    }
+    let caption="",issues=[];
+    if(form.token!==token || state.team?.version!==form.expected) issues.push("名册已变或协作版本已更新，请核对最新名单并重新打开表单");
+    if(delivery) {
+      const groups=values("groups"), direct=values("roles");
+      const raw=input("groups").value.trim();
+      if(compoundGroup(raw)&&roles.some(r=>r.groups.includes(raw))) issues.push("组名含分隔符，请清空指定组，改按岗位号选择");
+      const missing=groups.filter(g=>!active.some(r=>r.groups.includes(g)));
+      if(missing.length) issues.push("缺少有效成员的组 "+missing.join("、"));
+      const recipients=active.filter(r=>direct.includes(r.role)||r.groups.some(g=>groups.includes(g))).map(r=>r.role);
+      caption="实际收件 "+recipients.length+" 人 · "+ids(recipients);
+      if(!recipients.length) issues.push("缺少收件岗位");
+    } else {
+      const old=revise?state.team?.decisions.decisions.find(d=>d.id===form.fixed.id):null;
+      const voters=old?.voters || values("voters");
+      const blind=+input("blind").value, operator=+input("operator").value;
+      caption="咨询 "+ids(voters)+" · 盲审 "+(blind?"#"+blind:"待选")+" · 操作复核 "+(operator?"#"+operator:"待选");
+      if(!voters.length||!blind||!operator) issues.push("缺少咨询或两位独立复核岗位");
+      const conflicts=roleConflicts(1,voters,blind,operator).filter(Boolean);
+      if(conflicts.length) issues.push("岗位冲突 "+ids(conflicts)+"，主控、咨询和两位复核不能兼任");
+      if(available.size<Math.max(1,voters.length)+2) issues.push("缺少足额启用岗位，请先到名册补位");
+      if(values("required").some(v=>!voters.includes(v))) issues.push("必需咨询岗位须在咨询名单内");
+      if(input("threshold")&&+input("threshold").value>voters.length) issues.push("支持门槛超过咨询人数");
+      if(old) {
+        const used=[old,...(old.history||[])].flatMap(d=>[d.blind,d.operator]);
+        if(used.includes(blind)||used.includes(operator)) issues.push("修订需更换此前全部复核岗位");
+        if(voters.some(id=>!available.has(id))) issues.push("原咨询岗缺席，请先核对名册");
+      }
+    }
+    const missing=[...new Set(keys.filter(k=>k!=="groups").flatMap(values).filter(n=>!available.has(n)))];
+    if(missing.length) issues.push("岗位未登记或停用 "+ids(missing));
+    const message=[caption,...issues].join("。");
+    if(preview.textContent!==message) preview.textContent=message;
+    preview.className=issues.length?"notice warn":"notice good";
+    $("teamSubmit").disabled=!!issues.length||!online||sending||form.locked===true;
+    return !issues.length;
+  }
+  target.onchange=()=>{search.value="";render()};
+  search.oninput=render;
+  search.onkeydown=event=>{if(event.key==="Enter")event.preventDefault()};
+  for(const k of [...keys,"threshold"]) input(k)?.addEventListener("input",render);
+  form.rosterCheck=render;
+  render();
+}
 function configureRole(role) {
   const base = {op:"inbox_role"};
   if (role) base.role = role.role;
   const groupField = field("groups","所属组","names",{wide:true,optional:true,value:role?.groups,hint:"多个组名用逗号分隔，每组最多 48 字"});
   const active = field("active","岗位状态","boolean",{choices:[["true","启用"],["false","停用"]],value:role?.active});
+  if (role?.groups.some(compoundGroup)) {
+    teamForm("inbox","调整岗位 #"+role.role,
+      "现有组名含分隔符，本次只调整状态，原组名保持不变。调整分组请使用原登记入口。",
+      {...base,groups:role.groups},[active],"保存岗位");
+    return;
+  }
   teamForm("inbox",role ? "调整岗位 #"+role.role : "登记岗位",
     "离组或停用会撤销相应的历史收件资格。重新加入只影响以后的投递。",base,
     role ? [active,groupField] : [actor("role","岗位编号"),active,groupField],"保存岗位");
@@ -3189,6 +3319,7 @@ function decisionRow(d) {
       ["支持门槛",String(d.threshold)],["委托额度",d.budget+" · 最多 "+d.depth+" 层"],["引用",ids(d.refs)],
       ["截止时间",format(d.deadline)]),...decisionEvidence(d)));
   card.id = "plan-target-decisions-"+d.id;
+  if(d.lost_roles?.length) card.append(el("p","岗位资格已失效 "+ids(d.lost_roles)+"。原票不能用于签认，请核对名册并修订候选。","notice warn"));
   if (d.history?.length) {
     card.append(expand("历史版本 · "+d.history.length,...d.history.map(previous =>
       group("stack tight",el("strong","第 "+previous.revision+" 版"),...decisionEvidence(previous)))));
@@ -4184,27 +4315,54 @@ function renderTeam() {
 }
 
 // Feedback stays in this page. Explicitly list the export fields, never serialize service state.
-const feedback = ["建单与批准","进度与独验","验收与退回","协作看板","协作收件","决定与知识","入口与通道","项目清单","运行维护","其他"].map(topic => ({
-  topic,vote:"未评议",note:""
-}));
-for (const [index,entry] of feedback.entries()) $("topic").add(new Option(entry.topic,String(index)));
-function editFeedback() {
-  const entry = feedback[$("topic").selectedIndex];
-  entry.vote = $("vote").value;
-  entry.note = $("note").value;
-  const count = feedback.filter(row => row.vote !== "未评议" || row.note.trim()).length;
-  text("feedbackCount","已填写 "+count+" / "+feedback.length+" 个主题");
+const feedback = new Map();
+function addFeedbackTopic(id,topic) {
+  feedback.set(id,{topic,vote:"未评议",note:""});
+  $("topic").add(new Option(topic,id));
 }
-$("topic").onchange = () => {
-  const entry = feedback[$("topic").selectedIndex];
+for (const tab of all('nav [data-page]:not([data-page="feedback"])'))
+  addFeedbackTopic(tab.dataset.page,tab.textContent.trim());
+for (const topic of ["建单与批准","进度与独验","验收与退回","其他"]) addFeedbackTopic(topic,topic);
+function selectFeedback(id) {
+  const entry = feedback.get(id);
+  if (!entry) return;
+  $("topic").value = id;
   $("vote").value = entry.vote;
   $("note").value = entry.note;
+}
+let lastFeedbackExport = "[]";
+function warnFeedback(event) {
+  event.preventDefault();
+  event.returnValue = true;
+}
+function feedbackRows() {
+  return [...feedback.values()].filter(row => row.vote !== "未评议" || row.note.trim());
+}
+function feedbackStatus() {
+  const rows = feedbackRows();
+  const pending = rows.length > 0 && JSON.stringify(rows) !== lastFeedbackExport;
+  if (pending) window.addEventListener("beforeunload",warnFeedback);
+  else window.removeEventListener("beforeunload",warnFeedback);
+  show("feedbackPending",pending);
+  $("download").disabled = $("pairExport").disabled = !rows.length;
+  const label = "已填写 "+rows.length+" / "+feedback.size+" 个主题"+(pending ? " · 有意见尚未导出" : "");
+  if ($("feedbackCount").textContent !== label) text("feedbackCount",label);
+}
+function editFeedback() {
+  const entry = feedback.get($("topic").value);
+  entry.vote = $("vote").value;
+  entry.note = $("note").value;
+  feedbackStatus();
+}
+$("topic").onchange = () => {
+  selectFeedback($("topic").value);
+  const view = views.get(history.state?.view);
+  if (view?.name === "feedback") view.feedbackTopic = $("topic").value;
 };
 $("vote").onchange = editFeedback;
 $("note").oninput = editFeedback;
 $("download").onclick = () => {
-  editFeedback();
-  const exported = {version:state?.version || "",build:state?.build || "",time:new Date().toISOString(),feedback};
+  const exported = {version:state?.version || "",build:state?.build || "",time:new Date().toISOString(),feedback:feedbackRows()};
   const blob = new Blob([JSON.stringify(exported,null,2)],{type:"application/json;charset=utf-8"});
   const anchor = el("a");
   anchor.href = URL.createObjectURL(blob);
@@ -4213,9 +4371,11 @@ $("download").onclick = () => {
   anchor.click();
   anchor.remove();
   setTimeout(() => URL.revokeObjectURL(anchor.href),30000);
+  lastFeedbackExport = JSON.stringify(exported.feedback);
+  feedbackStatus();
   result("已请求下载反馈文件。请在浏览器的下载记录中核对。");
 };
-editFeedback();
+feedbackStatus();
 readStatus();
 </script>
 </body>

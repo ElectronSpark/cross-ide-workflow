@@ -164,6 +164,10 @@ def s4a(p):
 
     plan = dict(question='choice', candidate='sample', voters=[2,2,3], required=[2],
                 threshold=2, options=['A','B'], blind=4, operator=5, deadline=deadline, depth=3, budget=4)
+    t(1,'decision_open',409,**plan)
+    for a in (5,6):
+        role(a,[])
+    t(1,'decision_open',409,**dict(plan,voters=[2,8]))
     t(1,'decision_open',**plan)
     def decision(who,op,want=200,**body):
         return t(who,'decision_'+op,want,id=1,revision=1,**body)
@@ -180,11 +184,23 @@ def s4a(p):
     decision(1,'revoke',branch=1)
     assert not decision(2,'reply',branch=1,choice='A',evidence='late')['applied']
     print('B4: scope enforced, one question, late answer ineffective')
+    decision(4,'check',clean=True)
+    for a in (2,4):
+        t(1,'inbox_role',role=a,active=False)
+    decision(1,'delegate',409,options=['A'],**grant)
+    decision(2,'vote',409,choice='A',evidence='inactive voter')
+    decision(4,'review',409,result='pass',evidence='inactive reviewer')
+    for a in (2,4):
+        role(a,['x'])
+    assert p.view(1)['decisions']['decisions'][0]['lost_roles']==[2,4]
     t(1,'decision_open',**plan)
     def gate():
         return p.view(1)['decisions']['decisions'][1]['gate']
     def review(who,op,want=200,**body):
         return t(who,'decision_'+op,want,id=2,revision=1,**body)
+    review(1,'vote',409,choice='A',evidence='no proxy')
+    review(1,'check',409,clean=True)
+    review(1,'review',409,result='pass',evidence='no proxy')
     ballot=dict(area='decisions',request=str(uuid.uuid4()),expected=p.status()['team']['version'],
                 body=dict(op='decision_vote',id=2,revision=1,choice='A',evidence='input-2'))
     p.call('team',ballot,2)
@@ -203,6 +219,8 @@ def s4a(p):
     review(5,'review',result='return',evidence='repro')
     assert gate()=='returned'
     review(1,'accept',409)
+    review(1,'revise',409,candidate='changed',blind=6,operator=7)
+    role(7,[])
     review(1,'revise',candidate='changed',blind=6,operator=7)
     review(2,'vote',409,choice='A',evidence='old')
     assert gate()=='pending'
