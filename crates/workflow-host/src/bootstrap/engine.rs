@@ -15,6 +15,7 @@ use workflow_application::{
     flow::{Lane, Preflight, Revision, Waiting},
 };
 mod contexts;
+pub(super) use contexts::verify_groups;
 mod recovery;
 pub(super) use recovery::watch_until;
 mod seat;
@@ -59,25 +60,28 @@ fn persist(s: &mut Office, idx: usize, mut job: Job, event: &str) {
 fn seal(app: &App, job: &Job, kind: &str, body: &str) -> E<[u8; 32]> {
     app.seal(format!("office/{}/{}/{kind}\n{body}", job.id, job.run).as_bytes())
 }
+fn office_scope(p: &Job) -> Scope {
+    Scope {
+        id: p.id,
+        clause: p.id,
+        criterion: p.detail.clone(),
+        slot: "office".into(),
+        priority: Priority::P2,
+        operation_required: false,
+        needs: if p.id == p.group {
+            Default::default()
+        } else {
+            [p.id - 1].into()
+        },
+    }
+}
 fn lease(app: &App, s: &Office, j: &mut Job) -> E<()> {
     if j.task == 0 && j.id == j.group {
         let scopes = s
             .items
             .iter()
             .filter(|p| p.group == j.group)
-            .map(|p| Scope {
-                id: p.id,
-                clause: p.id,
-                criterion: p.detail.clone(),
-                slot: "office".into(),
-                priority: Priority::P2,
-                operation_required: false,
-                needs: if p.id == p.group {
-                    Default::default()
-                } else {
-                    [p.id - 1].into()
-                },
-            })
+            .map(office_scope)
             .collect();
         let goal = Goal {
             id: j.group,

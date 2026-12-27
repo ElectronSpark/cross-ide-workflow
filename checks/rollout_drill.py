@@ -96,9 +96,14 @@ def settled_failure(old, new):
         assert state['executor_seat']['state'] == 'free' and state['executor_seat']['fence'] == 1
         gate = state['team']['gateway']['codex']
         assert gate['failures'] == 1 and not gate['enabled'] and gate['pending'] is None
+        protected=state['team'].get('resource_center',{}).get('schema')==1
         p.action('pause')
         for exe in (old, new):
             assert p.action('stop')['action'] == 'stop' and p.p.wait(15) == 0
+            if protected and exe==old:
+                probe=subprocess.run([old,'status',p.path],capture_output=True,timeout=15)
+                assert probe.returncode!=0 and b'Busy' not in probe.stderr, 'old host accepted private plans'
+                exe=new
             p.exe = exe
             p.start()
             state = p.status()
@@ -106,7 +111,7 @@ def settled_failure(old, new):
             assert state['items'] == [job] and len(list((p.path / 'runs').iterdir())) == 1
         assert state['executor_seat']['state'] == 'free' and state['executor_seat']['fence'] == 1
         assert p.action('stop')['action'] == 'stop' and p.p.wait(15) == 0
-        print('Failure settled once. Free seat and ticket history survived rollback.')
+        print('Failure settled once. Free seat and ticket history survived', 'refused downgrade' if protected else 'rollback')
 
 
 if __name__ == '__main__':

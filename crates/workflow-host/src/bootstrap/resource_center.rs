@@ -4,7 +4,9 @@ mod admission;
 pub(super) use admission::{ready, release, reserve};
 mod discovery;
 mod maintenance;
+mod migration;
 pub(super) use maintenance::assigned;
+pub(super) use migration::preflight;
 mod fair;
 mod grants;
 mod graph;
@@ -335,7 +337,7 @@ impl Center {
         let (queue, totals) = self.panel(s, epoch, at);
         let head = self.choose(s, epoch).map(|i| s.items[i].group);
         let gate = s.native.view(epoch, s.paused, head);
-        json!({"project":PROJECT,"seat":{"name":SEAT,"capacity":1,"pending":gate["pending"]},
+        json!({"schema":1,"project":PROJECT,"seat":{"name":SEAT,"capacity":1,"pending":gate["pending"]},
           "incidents":self.incidents,"proposals":self.proposals,"queue":queue,"totals":totals,"cycle":self.cycle(s),"consumed":self.cursor["event"],"resumes":self.resumes,"recovery":self.recovery(s,epoch,at),"leases":self.leases,"budget":{"remaining":gate["remaining"],"used":gate["used"],"until":gate["until"]},"pools":pools,"dependencies":self.dependencies(s,epoch,at),"grants":self.grant_rows(epoch,at),"events":self.events,"version":self.events.len()})
     }
 }

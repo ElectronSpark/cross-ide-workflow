@@ -841,7 +841,25 @@ const finished = item => item.state === "done";
 function statusOf(item) {
   if (item.plan?.cancelled) return ["已取消","bad","保留验收缺口","请在协作看板恢复原单，再移至待办。"];
   if (item.plan?.held) return ["已挂起","warn","等待恢复","请在协作看板移至待办。"];
+  if (item.phase === "check" && item.state === "queued")
+    return ["等待无材料自检","","等待无材料自检","候选已冻结。复核岗须先完成无材料自检，通过后才能领取独验材料。"];
+  if (item.phase === "check" && item.state === "reviewing")
+    return ["无材料自检中","info","正在进行无材料自检","复核岗正在核对独立资格，尚未领取候选材料。"];
+  if (item.phase === "review" && item.state === "queued")
+    return ["等待独验","","等待独验","无材料自检已通过。独验仍须按原号核对资源与通道额度。"];
   return Object.hasOwn(states,item.state) ? states[item.state] : ["状态待核","bad","请检查运行记录","无法识别工单状态。"];
+}
+// Frozen candidates can carry the old owner caption until the next actual claim.
+function workOwner(item,owner=item.owner) {
+  return item.state === "queued" && item.phase === "check" && owner === "等待独验" ? "等待无材料自检" : owner;
+}
+function queueGuidance(item) {
+  if (item?.state !== "queued" || !live(item)) return "";
+  const row = state.team?.resource_center?.queue?.find(r=>r.job === item.id);
+  if (!row?.reason) return "";
+  const reason = row.reason === "通道待核准" && state.scheduler?.item === item.id
+    ? state.team?.gateway?.codex?.reason : "";
+  return [row.reason,reason,row.owner,row.next].filter(Boolean).join(" · ");
 }
 const mode = value => value === "selfhost" ? "自托管" : "试运行";
 let state = null, token = "", online = false, stopped = false, restarting = false, sending = false;
@@ -894,7 +912,8 @@ function revision(previous) {
 let detailKey = null;
 function renderWorkDetail(item) {
   const detail = $("workDetail");
-  const key = JSON.stringify([item,!!state.team?.resource_center]);
+  const guidance = queueGuidance(item);
+  const key = JSON.stringify([item,!!state.team?.resource_center,guidance]);
   if (detailKey === key) return;
   detailKey = key;
   if (!item) {
@@ -906,7 +925,9 @@ function renderWorkDetail(item) {
   const position = siblings.indexOf(item);
   const nextHelp = live(item) && item.state === "queued" && position > 0 && !finished(siblings[position-1])
     ? "等待前一项 #"+siblings[position-1].id+" 通过验收。" : help;
-  const next = group("between action",group("copy",el("h3",title),el("p",nextHelp)));
+  const copy = group("copy",el("h3",title),el("p",nextHelp));
+  if (guidance) copy.append(el("p",guidance));
+  const next = group("between action",copy);
   if (item.state === "acceptance") {
     next.append(group("row",action("return","退回"),action("accept","接受结果",true)));
   } else if (["returned","blocked"].includes(item.state)) {
@@ -925,7 +946,7 @@ function renderWorkDetail(item) {
   if (item.error) detail.append(el("p",item.error,"notice bad"));
   if (item.reason) detail.append(evidence("处理意见",item.reason));
   const revising = item.phase === "work" && item.prior?.length;
-  detail.append(fieldList(["来源",item.origin],["当前负责人",item.owner],["执行次数",String(item.attempt)],
+  detail.append(fieldList(["来源",item.origin],["当前负责人",workOwner(item)],["执行次数",String(item.attempt)],
     ["最近操作号",item.run ? String(item.run) : ""],["执行方",revising ? "" : item.author],
     ["独验方",revising ? "" : item.reviewer]),evidence("任务要求与验收标准",item.detail));
   if (revising) {
@@ -943,15 +964,17 @@ function renderQueue() {
   text("workTitle",items.length ? items.filter(mine).length+" 项待处理" : "工单中心");
   const count = key => items.filter(item => item.state === key).length;
   const queued = items.filter(item => item.state === "queued" && live(item)).length;
+  const checking = items.filter(item => item.state === "reviewing" && item.phase === "check").length;
   text("counts",items.length ? "共 "+items.length+" 项 · 排队 "+queued+" · 执行 "+count("running")+
-    " · 独验 "+count("reviewing")+" · 已接受 "+count("done") : "当前项目还没有工单");
+    " · 自检 "+checking+" · 独验 "+(count("reviewing")-checking)+" · 已接受 "+count("done") : "当前项目还没有工单");
   show("welcome",!items.length);
   show("queue",items.length);
   if (!items.length) return;
   const query = $("workSearch").value.trim().toLowerCase().replace(/^#(?=\d)/,"");
   const accept = {all:()=>true,mine,live,done:finished}[filter];
   const rank = item => mine(item) ? 0 : finished(item) ? 3 : item.state === "queued" ? 2 : 1;
-  const rows = items.filter(item => accept(item) && (matches(item,query) || statusOf(item)[0].includes(query)));
+  const rows = items.filter(item => accept(item) && (!query || statusOf(item)[0].includes(query) ||
+    matches({...item,owner:workOwner(item)},query)));
   rows.sort((a,b) => rank(a)-rank(b));
   text("workMatches","显示 "+rows.length+" / "+items.length+" 项 · 待处理优先");
   const item = rows.find(row => row.id === selected) || rows[0];
@@ -1117,7 +1140,7 @@ function renderHost() {
       (schedule.waiting?" · 后续 "+schedule.waiting+" 项":""));
     text("schedulerAction", schedule.role+" · "+schedule.action);
     const stamp = schedule.progress;
-    text("schedulerProgress", active ? schedule.owner+(stamp?" · 操作 "+stamp.run+" · 最近进展 "+format(stamp.time):active.run?" · 操作 "+active.run+" · 旧版未记进展时间":" · 未实领") : "收到业务变更后自动检查");
+    text("schedulerProgress", active ? workOwner(active,schedule.owner)+(stamp?" · 操作 "+stamp.run+" · 最近进展 "+format(stamp.time):active.run?" · 操作 "+active.run+" · 旧版未记进展时间":" · 未实领") : "收到业务变更后自动检查");
     show("schedulerOpen",Boolean(active));
     $("schedulerOpen").onclick = () => { if(active) jumpToOrder(active); };
   }
@@ -1183,6 +1206,7 @@ function update(snapshot) {
   text("syncTime",new Date().toLocaleTimeString("zh-CN",{hour12:false}));
   const changed = JSON.stringify(before?.items) !== JSON.stringify(data.items);
   if (changed || !!before?.team?.resource_center !== !!data.team?.resource_center) renderQueue();
+  else if (selected != null) renderWorkDetail(data.items.find(item=>item.id === selected));
   if (changed || JSON.stringify(before?.team) !== JSON.stringify(data.team)) renderTeam();
   if (before?.mode !== data.mode || JSON.stringify(before?.backlog) !== JSON.stringify(data.backlog)) renderPlan(true);
   else if (changed || JSON.stringify(before?.team) !== JSON.stringify(data.team)) renderPlan();
@@ -2430,6 +2454,8 @@ function renderCommandCenter(model) {
     $("commandFacts").replaceChildren(el("strong",active.title),
       group("between",badge(label,color),open),
       fieldList(["工程",state.project],["目标",active.group ? "#"+active.group : "未关联"],["更新于",format(active.updated)]));
+    const guidance = queueGuidance(active);
+    if (guidance) $("commandFacts").append(el("small",guidance));
   } else $("commandFacts").replaceChildren();
   const orders = new Map(state.items.map(item => [item.id,item]));
   entries("commandTurns",turns.map(turn => commandTurn(turn,orders)),active ? "还没有对话。可以先问“最近一次结果是什么？”" :
@@ -2443,7 +2469,7 @@ $("commandAnalyze").onclick = () => commandDialog("analysis");
 $("commandTask").onclick = () => commandDialog("task");
 
 // Cards are a projection of real orders. The only route to acceptance is the original order.
-const columns = {todo:"待办",active:"进行中",hold:"挂起",review:"独验中",acceptance:"待验收",done:"已接受",cancelled:"已取消"};
+const columns = {todo:"待办",active:"进行中",hold:"挂起",review:"自检与独验",acceptance:"待验收",done:"已接受",cancelled:"已取消"};
 const mutableColumns = ["todo","hold"];
 const relations = {related:"相关",regression:"回归",duplicate:"重复"};
 let dragging = null;
@@ -2495,7 +2521,7 @@ function boardCard(card,item) {
     badge("迭代 "+card.iteration,card.carried ? "info" : ""));
   const tools = toolsRow();
   const node = group("team-card panel stack",head,title,
-    el("p",(card.lane || "默认工作线")+" · "+(item.owner || "待分配")),
+    el("p",(card.lane || "默认工作线")+" · "+(workOwner(item) || "待分配")),
     el("small","目标 "+card.group+" · 条款 "+card.clause),tools);
   const free = item.state === "queued" && !item.task && !item.attempt && !item.run;
   if (free && mutableColumns.includes(card.column)) {
@@ -3200,6 +3226,8 @@ function resourceJobPanel(model,job) {
   resourceActions(buttons,null,job);
   area.append(group("between",el("h2","#"+job.id+" · "+job.title),toolsRow(resourceOrder(job))),buttons,
     el("small","制作、无材料自检和独验分别使用原生执行席与通道额度。下列附加需求按阶段核对。"));
+  const guidance = queueGuidance(job);
+  area.append(group("row",badge(...statusOf(job).slice(0,2)),el("span",guidance)));
   const current = model.dependencies.current.filter(r => r.job === job.id);
   for (const row of current) {
     const block = record(group("row",el("h3",resourcePhase(row.phase)+" · 第 "+row.version+" 版"),

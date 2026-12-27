@@ -113,6 +113,58 @@ impl Center {
         });
         Ok(json!({"job":job,"phase":phase,"version":version}))
     }
+    pub(super) fn match_leases(&self, j: &Job) -> Result<bool, Error> {
+        let held = self
+            .leases
+            .iter()
+            .filter(|l| l.state == "held" && l.run == j.run)
+            .collect::<Vec<_>>();
+        let Some(spec) = self.contract(j.id, &j.phase) else {
+            return if held.is_empty() {
+                Ok(false)
+            } else {
+                Err(Error::InvalidData)
+            };
+        };
+        let mut consumed = BTreeSet::new();
+        let retry = j.attempt > 1;
+        for n in &spec.needs {
+            if matches!(
+                (n.when.as_deref(), retry),
+                (Some("retry"), false) | (Some("first"), true)
+            ) {
+                continue;
+            }
+            let count = quorum(&n.kind, n.pools.len(), n.count).ok_or(Error::InvalidData)?;
+            let mut matches = 0;
+            for l in held.iter().filter(|l| {
+                n.pools
+                    .iter()
+                    .any(|name| self.pool(name).is_some_and(|p| p.name == l.pool))
+            }) {
+                if !consumed.insert(l.fence)
+                    || l.version != spec.version
+                    || l.attempt != j.attempt
+                    || l.job != j.id
+                    || l.phase != j.phase
+                    || l.units != n.units
+                    || l.exclusive != n.exclusive
+                    || self.pools[&l.pool].unit != n.unit
+                    || !self.granted_action(l.grant, &n.action)
+                {
+                    return Err(Error::InvalidData);
+                }
+                matches += 1;
+            }
+            if matches < count || matches > count.max(1) {
+                return Err(Error::InvalidData);
+            }
+        }
+        if consumed.len() != held.len() {
+            return Err(Error::InvalidData);
+        }
+        Ok(!held.is_empty())
+    }
     fn inspect_need(
         &self,
         n: &Need,

@@ -23,7 +23,7 @@ mod team;
 mod web;
 
 const PROJECT: &str = "workflow-35";
-const BUILD: &str = "5.24.0";
+const BUILD: &str = "5.25.0";
 const PRODUCT: &str = "KMOrchestrator（KanaMemoryOrchestrator）";
 const FORMAT: u32 = 1;
 type R<T> = Result<T, String>;
@@ -123,6 +123,7 @@ struct Office {
     items: Vec<Job>,
     history: Vec<Log>,
     backlog: Vec<Value>,
+    #[serde(alias = "serial_s77")]
     serial: u64,
     issue: String,
 }
@@ -139,6 +140,13 @@ impl Office {
     }
     fn get(tx: &dyn Tx) -> Result<Self, Error> {
         let data = tx.get("office", "v1")?.ok_or(Error::InvalidData)?;
+        let raw: Value = serde_json::from_slice(&data).map_err(|_| Error::InvalidData)?;
+        let floor = tx.get("office", "resource_schema")?;
+        if raw.get("serial_s77").is_some() != floor.is_some()
+            || floor.as_deref().is_some_and(|f| f != b"1")
+        {
+            return Err(Error::InvalidData);
+        }
         serde_json::from_slice(&data).map_err(|_| Error::InvalidData)
     }
     fn put(&mut self, tx: &mut dyn Tx) -> Result<(), Error> {
@@ -146,10 +154,25 @@ impl Office {
             .revision
             .checked_add(1)
             .ok_or(Error::SequenceExhausted)?;
+        // A legacy reader ignores new optional fields. Retire the mandatory
+        // legacy serial on the first incompatible commit, keeping the API stable.
+        let tagged = tx.get("office", "resource_schema")?.is_some();
+        let mut data = serde_json::to_value(&*self).map_err(|_| Error::InvalidData)?;
+        if tagged
+            || tx.get("office", "resource_center")?.is_some()
+            || tx.buckets()?.iter().any(|b| b.starts_with("office-group/"))
+        {
+            if !tagged {
+                tx.put("office", "resource_schema", b"1".to_vec())?
+            }
+            let fields = data.as_object_mut().ok_or(Error::InvalidData)?;
+            let serial = fields.remove("serial").ok_or(Error::InvalidData)?;
+            fields.insert("serial_s77".into(), serial);
+        }
         tx.put(
             "office",
             "v1",
-            serde_json::to_vec(self).map_err(|_| Error::InvalidData)?,
+            serde_json::to_vec(&data).map_err(|_| Error::InvalidData)?,
         )
     }
     fn snapshot(db: &SqliteLedger) -> R<Self> {
@@ -239,7 +262,7 @@ fn open(home: &Path) -> R<SqliteLedger> {
     if db.transact(|tx| tx.get("office", "binding")).map_err(err)? != Some(expected) {
         return Err("运行环境绑定已改变，禁止启动".into());
     }
-    Office::snapshot(&db)?;
+    resource_center::preflight(&db)?;
     Ok(db)
 }
 fn backup(db: &SqliteLedger, home: &Path) -> R<String> {

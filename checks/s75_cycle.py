@@ -75,6 +75,16 @@ def cycle(p, previous=None):
         act('impact',digest=frozen['digest'],**delta)
         assert not current()['changes'][0]['rows'][1]['affected']
         installed=p.exe
+        if p.status()['team'].get('resource_center',{}).get('schema')==1:
+            import subprocess
+            p.action('stop')
+            assert p.p.wait(15)==0
+            probe=subprocess.run([previous,'status',p.path],capture_output=True,timeout=15)
+            assert probe.returncode and b'Busy' not in probe.stderr
+            p.start()
+            assert current()['baseline']==frozen and current()['plan']['baseline']==frozen['digest']
+            print('Legacy design writer refused after a private group. Baseline retained.')
+            return
         switch(previous)
         assert p.status()['version']=='5.5.0'
         act('feedback',option='Beta',note='added by 5.5 after signature')

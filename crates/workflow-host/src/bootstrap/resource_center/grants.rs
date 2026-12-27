@@ -36,6 +36,23 @@ pub(super) struct Grant {
 }
 
 impl Center {
+    pub(super) fn original_grant(&self, l: &admission::Lease) -> bool {
+        self.grants.iter().any(|g| {
+            g.id == l.grant
+                && g.epoch == l.epoch
+                && g.scope.pool == l.pool
+                && g.scope.generation == l.generation
+                && g.scope.units >= l.units
+                && g.scope.jobs.contains(&l.job)
+                && g.scope.phases.contains(&l.phase)
+                && g.scope.until >= l.until
+        })
+    }
+    pub(super) fn granted_action(&self, id: u64, action: &str) -> bool {
+        self.grants
+            .iter()
+            .any(|g| g.id == id && g.scope.actions.iter().any(|a| a == action))
+    }
     pub(super) fn permit_for(
         &self,
         id: u64,

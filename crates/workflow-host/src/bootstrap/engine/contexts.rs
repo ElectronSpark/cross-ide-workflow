@@ -1,7 +1,9 @@
 //! S3 manages a single plan. Keep each new goal's plan, item scans and integration
 //! together while using the same transaction, event sequence and command ledger.
 use super::*;
+use std::collections::BTreeSet;
 use workflow_application::Row;
+use workflow_application::domain::work::{Item, Stage};
 
 const PREFIX: &str = "office-group/";
 
@@ -56,9 +58,7 @@ pub(super) fn for_job<'a>(tx: &'a mut dyn Tx, s: &Office, id: u64) -> E<App<'a>>
     Ok(Service::new(Group(RefCell::new(View { tx, prefix }))))
 }
 
-// The operation on the Web card changes after preflight and on sealed retries.
-// Use the original, immutable candidate envelope, never reseal the card's text.
-fn frozen_candidate(tx: &dyn Tx, j: &Job, digest: [u8; 32]) -> E<()> {
+fn object(tx: &dyn Tx, digest: [u8; 32]) -> E<Vec<u8>> {
     use std::fmt::Write;
     let mut key = String::with_capacity(64);
     for byte in digest {
@@ -68,6 +68,13 @@ fn frozen_candidate(tx: &dyn Tx, j: &Job, digest: [u8; 32]) -> E<()> {
     if Sha256::digest(&raw)[..] != digest {
         return Err(Error::InvalidData);
     }
+    Ok(raw)
+}
+
+// The operation on the Web card changes after preflight and on sealed retries.
+// Use the original, immutable candidate envelope, never reseal the card's text.
+fn frozen_candidate(tx: &dyn Tx, j: &Job, digest: [u8; 32]) -> E<()> {
+    let raw = object(tx, digest)?;
     let (header, text) = std::str::from_utf8(&raw)
         .ok()
         .and_then(|v| v.split_once('\n'))
@@ -128,6 +135,207 @@ pub(super) fn validate_work(tx: &mut dyn Tx, s: &Office, j: &Job) -> E<()> {
         _ => return Err(Error::StaleVersion),
     }
     frozen_candidate(tx, j, c.digest)
+}
+
+fn fact<T: serde::de::DeserializeOwned>(tx: &dyn Tx, bucket: &str, key: &str) -> E<T> {
+    let raw = tx.get(bucket, key)?.ok_or(Error::MissingEvidence)?;
+    serde_json::from_slice(&raw).map_err(|_| Error::InvalidData)
+}
+
+// A Web retry can reuse the original active S3 ticket, or await a fresh claim
+// after a return. The execution seat and native reservation are separate facts.
+fn verify_stage(tx: &dyn Tx, j: &Job, item: &Item) -> E<()> {
+    let stage = item.stage();
+    match (j.state.as_str(), j.phase.as_str(), stage) {
+        ("queued", "work", Stage::Ready) if j.task == 0 => return Ok(()),
+        ("queued" | "returned", "work", Stage::Returned) if j.task != 0 => return Ok(()),
+        ("running" | "blocked" | "uncertain" | "queued", "work", Stage::Active(actor))
+            if actor == WORKER.actor
+                && j.task != 0
+                && item
+                    .ticket()
+                    .is_some_and(|t| t.owner == actor && t.task == item.task()) =>
+        {
+            return Ok(());
+        }
+        (
+            "queued" | "reviewing" | "blocked" | "uncertain",
+            "check" | "review",
+            Stage::Reviewing,
+        )
+        | ("acceptance", "review", Stage::AwaitingAcceptance)
+        | ("done", "review", Stage::Delivered) => {}
+        _ => return Err(Error::StaleVersion),
+    }
+    let c = item.history().last().ok_or(Error::MissingEvidence)?;
+    if j.task == 0 || c.author != WORKER.actor || c.revision != item.revision() {
+        return Err(Error::StaleVersion);
+    }
+    frozen_candidate(tx, j, c.digest)?;
+    if j.phase == "check" && j.binding.is_none() && c.reviews.is_empty() {
+        return Ok(());
+    }
+    let b = j.binding.ok_or(Error::MissingEvidence)?;
+    let review = c
+        .reviews
+        .iter()
+        .find(|r| r.binding == b && r.closed.is_none());
+    if j.phase != "review"
+        || b.task != item.task()
+        || b.revision != c.revision
+        || b.digest != c.digest
+        || b.seat != Seat::Blind
+        || !review.is_some_and(|r| {
+            if stage == Stage::Reviewing {
+                r.open()
+            } else {
+                r.decision
+                    .as_ref()
+                    .is_some_and(|d| d.verdict == Verdict::Pass)
+            }
+        })
+    {
+        return Err(Error::StaleVersion);
+    }
+    Ok(())
+}
+
+fn verify_integration(tx: &dyn Tx, prefix: &str, last: &Job, basis: &[(TaskId, u64)]) -> E<()> {
+    let rows = tx.scan(&format!("{prefix}integrated"), None, 2)?;
+    if last.state != "done" && rows.is_empty() {
+        return Ok(());
+    }
+    let [(key, raw)] = rows.as_slice() else {
+        return Err(Error::MissingEvidence);
+    };
+    let (saved, digest): (Vec<(TaskId, u64)>, [u8; 32]) =
+        serde_json::from_slice(raw).map_err(|_| Error::InvalidData)?;
+    if last.state != "done"
+        || key != "00000000000000000001"
+        || saved != basis
+        || object(tx, digest)?
+            != format!("office/{}/{}/joint\n{basis:?}", last.id, last.run).as_bytes()
+        || fact::<Value>(tx, "proof_use", &format!("{digest:02x?}"))?
+            != json!([1, basis, "integration"])
+    {
+        return Err(Error::InvalidData);
+    }
+    Ok(())
+}
+
+fn verify_private(tx: &mut dyn Tx, s: &Office, jobs: &[Job]) -> E<()> {
+    let head = &jobs[0];
+    let group = head.group;
+    if head.id != group || head.task == 0 || jobs.iter().any(|j| j.id == 0) {
+        return Err(Error::InvalidData);
+    }
+    let prefix = format!("{PREFIX}{group}/");
+    let plan: Value = fact(tx, &format!("{prefix}flow"), "plan")?;
+    let edit: Value = fact(tx, "goal_edits", &format!("{group:020}"))?;
+    let goal = Goal {
+        id: group,
+        scopes: jobs.iter().map(office_scope).collect(),
+    };
+    if plan["goal"] != json!(goal)
+        || edit["goal"] != plan["goal"]
+        || edit["expected"] != 0
+        || edit["caller"] != json!(ADMIN)
+        || edit["answer"] != json!(Revision::Committed(1))
+    {
+        return Err(Error::StaleVersion);
+    }
+    // progress reads the scoped plan, supervision and delivery projections.
+    // Never call advance, which derives tasks and consumes delivery events.
+    let report = for_job(tx, s, head.id)?.progress(ADMIN)?;
+    if report.version != 1 || report.rows.len() != jobs.len() {
+        return Err(Error::InvalidData);
+    }
+    let items = format!("{prefix}items");
+    let mut basis = Vec::new();
+    let mut assignments = serde_json::Map::new();
+    let mut ready = true;
+    for (j, row) in jobs.iter().zip(report.rows) {
+        if row.scope != j.id || (row.task.is_some() != ready) {
+            return Err(Error::InvalidData);
+        }
+        if j.task == 0 && (j.phase != "work" || j.state != "queued" || j.run != 0 || j.attempt != 0)
+        {
+            return Err(Error::InvalidData);
+        }
+        let Some(task) = row.task else {
+            if j.task != 0 {
+                return Err(Error::UnknownTask);
+            }
+            continue;
+        };
+        let key = format!("{:020}", task.0);
+        let item: Item = fact(tx, &items, &key)?;
+        if task.0 == 0
+            || (j.task != 0 && (j.task != task.0 || row.last_progress.is_none()))
+            || item.task() != task
+            || item.intake().source != format!("flow/{group}/1/{}/0", j.id)
+            || item.intake().slot != "office"
+            || tx.get("items", &key)?.is_some()
+            || fact::<Value>(tx, "scope", &key)? != json!([1, j.id, task])
+        {
+            return Err(Error::StaleVersion);
+        }
+        verify_stage(tx, j, &item)?;
+        let inputs = &basis[basis.len().saturating_sub(1)..];
+        assignments.insert(
+            j.id.to_string(),
+            json!({
+                "origin": task, "task": task, "inputs": inputs, "cancelled": false, "replace": false
+            }),
+        );
+        basis.push((task, item.version()));
+        ready = j.state == "done";
+    }
+    if plan["jobs"] != Value::Object(assignments)
+        || tx.scan(&items, None, jobs.len() + 1)?.len() != basis.len()
+        || report.complete != ready
+    {
+        return Err(Error::InvalidData);
+    }
+    verify_integration(tx, &prefix, &jobs[jobs.len() - 1], &basis)
+}
+
+pub(in crate::bootstrap) fn verify_groups(tx: &mut dyn Tx, s: &Office) -> E<()> {
+    let mut private = BTreeSet::new();
+    for name in tx.buckets()? {
+        if let Some(tail) = name.strip_prefix(PREFIX) {
+            let (id, bucket) = tail.split_once('/').ok_or(Error::InvalidData)?;
+            let group = id.parse::<u64>().map_err(|_| Error::InvalidData)?;
+            if group == 0
+                || id != group.to_string()
+                || !matches!(bucket, "flow" | "items" | "integrated")
+            {
+                return Err(Error::InvalidData);
+            }
+            private.insert(group);
+        }
+    }
+    for jobs in s.items.chunk_by(|a, b| a.group == b.group) {
+        let head = &jobs[0];
+        if private.remove(&head.group) {
+            verify_private(tx, s, jobs)?;
+        } else if head.task != 0
+            && tx.get("items", &format!("{:020}", head.task))?.is_none()
+            && let Some(raw) = tx.get("goal_edits", &format!("{:020}", head.group))?
+            && let Ok(edit) = serde_json::from_slice::<Value>(&raw)
+            && edit["expected"] == 0
+            && edit["goal"]["id"] == head.group
+            && edit["answer"] == json!(Revision::Committed(1))
+        {
+            // A lost private namespace cannot become a legacy plan. Old signed
+            // groups may have been superseded on the shared plan long ago.
+            return Err(Error::MissingEvidence);
+        }
+    }
+    if !private.is_empty() {
+        return Err(Error::UnknownTask);
+    }
+    Ok(())
 }
 
 fn local_flow_key(key: &str) -> bool {
@@ -200,6 +408,109 @@ impl Tx for View<'_> {
 mod tests {
     use super::*;
     use workflow_store::MemoryLedger;
+
+    #[test]
+    fn startup_checks_private_group_and_joint_proof_without_mutation() -> E<()> {
+        let db = MemoryLedger::default();
+        db.transact(|tx| {
+            let mut s = Office::default();
+            for detail in ["A\n- first\n- second", "waiting"] {
+                enqueue(
+                    &mut s,
+                    &Input {
+                        title: "test".into(),
+                        detail: detail.into(),
+                        ..Input::default()
+                    },
+                )?;
+            }
+            verify_groups(tx, &s)?;
+            s.native
+                .apply(
+                    &json!({"op":"codex_budget","version":0,"limit":6,
+                        "until":now()+600,"evidence":"fixture"}),
+                    "test",
+                    now(),
+                    &[1],
+                )
+                .unwrap();
+            s.put(tx)
+        })?;
+        for idx in 0..2 {
+            for (text, role) in [
+                ("draft", "author"),
+                ("CLEAN", "judge"),
+                ("PASS\nok", "judge"),
+            ] {
+                db.transact(|tx| {
+                    let req = dispatch_checked(tx, idx, Some("test"))?;
+                    let started = Office::get(tx)?;
+                    verify_groups(tx, &started)?;
+                    receive(
+                        tx,
+                        idx,
+                        &ResultFile {
+                            run: req.run,
+                            text: text.into(),
+                            thread: format!("{role}-{idx}"),
+                            fault: String::new(),
+                        },
+                    )?;
+                    let received = Office::get(tx)?;
+                    verify_groups(tx, &received)
+                })?;
+            }
+            db.transact(|tx| {
+                let mut s = Office::get(tx)?;
+                let j = &s.items[idx];
+                let input = Input {
+                    op: "accept".into(),
+                    id: j.id,
+                    attempt: j.attempt,
+                    run: j.run,
+                    ..Input::default()
+                };
+                user_action(&for_job(tx, &s, j.id)?, &mut s, &input)?;
+                // After acceptance S3 can have derived a ready child which
+                // still has no Web operation or task assigned to it.
+                assert_eq!(s.items[idx + 1].task, 0);
+                verify_groups(tx, &s)?;
+                s.put(tx)
+            })?;
+        }
+        let before = db.snapshot()?;
+        let s = db.transact(|tx| {
+            let s = Office::get(tx)?;
+            verify_groups(tx, &s)?;
+            let mut wrong = s.clone();
+            wrong.items[1].task = s.items[0].task;
+            assert!(verify_groups(tx, &wrong).is_err());
+            Ok(s)
+        })?;
+        let key = format!("{:020}", s.items[0].task);
+        for (bucket, key) in [("office-group/1/flow", "plan"), ("scope", key.as_str())] {
+            assert!(
+                db.transact(|tx| {
+                    tx.put(bucket, key, b"{}".to_vec())?;
+                    verify_groups(tx, &s)
+                })
+                .is_err()
+            );
+        }
+        assert!(
+            db.transact(|tx| {
+                let bucket = "office-group/1/integrated";
+                let key = "00000000000000000001";
+                let mut joint: Value = fact(tx, bucket, key)?;
+                joint[1] = json!(vec![0u8; 32]);
+                tx.put(bucket, key, serde_json::to_vec(&joint).unwrap())?;
+                verify_groups(tx, &s)
+            })
+            .is_err()
+        );
+        assert_eq!(db.snapshot()?, before);
+        Ok(())
+    }
 
     #[test]
     fn precharge_rejects_mismatched_task_candidate_and_review_branch() -> E<()> {
@@ -315,6 +626,7 @@ mod tests {
         })?;
         db.transact(|tx| {
             validate_work(tx, &s, &s.items[0])?;
+            verify_groups(tx, &s)?;
             for (id, expected) in [(1, Waiting::Review), (2, Waiting::Active)] {
                 let report = for_job(tx, &s, id)?.progress(ADMIN)?;
                 assert_eq!(report.rows.len(), 1);

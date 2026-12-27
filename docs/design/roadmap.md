@@ -8,7 +8,7 @@
 
 **正式接入范围**　[S4a](s4a-acceptance.md)记录本机协作，[S4b](s4b-acceptance.md)区分本机协议、模拟通道和绑定的 Codex CLI。[5.0 系列](selfhost-rollout.md)在此基础上接入 S5a 的单工程逻辑执行席。S5 其余能力与 S6 按隔离演练记录。每次操作先在工作台核对实际版本和原单，不能从源码阶段推定运行版本。
 
-**[S7.7a–j 资源管理中心](s77.md)设计**　前置能力按 [S7a–c](s7-validation.md)、[S7.5a–e](s75-validation.md)和 [S7.6a–g](s76-validation.md)的实测记录核对。[增量清单](s7.json)在指挥与审批之后列出 S77A–S77J。按[十段判据](acceptance.md#s77-checks)区分设计、隔离演练与正式验收。S7d 仍只完成设计，实施另行核准。
+**[S7.7a–j 资源管理中心](s77.md) · [分阶段实测](s77-validation.md)**　前置能力按 [S7a–c](s7-validation.md)、[S7.5a–e](s75-validation.md)和 [S7.6a–g](s76-validation.md)的实测记录核对。[增量清单](s7.json)在指挥与审批之后列出 S77A–S77J。按[十段判据](acceptance.md#s77-checks)区分设计、隔离演练与正式验收。S7d 仍只完成设计，实施另行核准。
 
 ## 本地验收入口
 
