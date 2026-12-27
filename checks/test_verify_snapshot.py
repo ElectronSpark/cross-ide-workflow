@@ -98,6 +98,20 @@ class SnapshotTest(unittest.TestCase):
         self.create()
         self.check_cli('--receipt', self.request)
 
+    def test_reject_changed_reviewer_or_binding(self):
+        for field in ('reviewer', 'author', 'binding'):
+            with self.subTest(field=field):
+                self.job[field] = PRIVATE
+                self.create()
+                self.check_cli('--receipt', self.request)
+                del self.job[field]
+
+    def test_reject_disappearing_unsigned_job(self):
+        extra = dict(id=2, state='queued', run=0, attempt=0)
+        self.first[1][2] = list(encoded(dict(revision=1, paused=True, items=[self.job, extra])))
+        self.create()
+        self.check_cli('--receipt', self.request)
+
     def test_receipt_must_match_bytes_and_request(self):
         other = str(uuid4())
         self.receipt.rename(self.snapshot.parent / ('receipt-' + other))

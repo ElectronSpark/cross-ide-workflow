@@ -845,6 +845,39 @@ function renderPlan(resetPhases=false) {
 }
 $("phase").onchange = () => renderPlan();
 $("planSearch").oninput = () => renderPlan();
+function dispatchStatus(state) {
+  const codex = state.team?.gateway?.codex;
+  const seat = state.executor_seat?.state;
+  const conflict = seat === "conflict";
+  const uncertain = seat === "uncertain" || (state.items ?? []).some(item => item.state === "uncertain");
+  const pending = codex?.pending != null;
+
+  let dispatch;
+  if (state.paused) {
+    dispatch = "已暂停派发";
+  } else if (codex != null && codex.enabled !== true) {
+    dispatch = codex.reason?.trim() ? codex.reason : "未核准";
+  } else if (conflict || uncertain || pending) {
+    dispatch = "未核准";
+  } else {
+    dispatch = "已开启派发";
+  }
+
+  let operation;
+  if (conflict) {
+    operation = "记录冲突";
+  } else if (uncertain) {
+    operation = "待核";
+  } else if (state.busy || seat === "held" || seat === "legacy") {
+    operation = "有任务在途";
+  } else if (pending) {
+    operation = "待核";
+  } else {
+    operation = "空闲";
+  }
+
+  return dispatch + " · " + operation;
+}
 function renderHost() {
   text("project","本机单项目 · "+state.project);
   $("project").title = state.project;
@@ -857,7 +890,7 @@ function renderHost() {
   text("opsToggle",state.paused ? "恢复" : "暂停");
   text("pauseTitle",state.paused ? "恢复派发" : "暂停派发");
   text("pauseHelp",state.paused ? "让已批准的工单继续排队执行。" : "保留工单和在途记录。");
-  const status = (state.paused ? "已暂停派发" : "已开启派发") + (state.busy ? " · 有任务在途" : " · 空闲");
+  const status = dispatchStatus(state);
   const info = fieldList(["项目",state.project],["运行模式",mode(state.mode)],["派发状态",status],
     ["版本",state.version],["构建",state.build],["进程号",state.pid],["启动时间",format(state.runtime)],
     ["项目目录",state.root],["基线",state.baseline],
@@ -865,6 +898,9 @@ function renderHost() {
   const seat = state.executor_seat;
   if (seat) {
     const disposition = {free:"空闲",held:"在途",uncertain:"原号待核",legacy:"旧版在途",conflict:"记录冲突，暂停操作"};
+    if (seat.state === "legacy" && state.items?.some(row => row.state === "uncertain")) {
+      disposition.legacy = "旧版原号待核";
+    }
     const label = (disposition[seat.state] || "待核") + " · " + seat.occupied + " / " + seat.capacity;
     info.append(...fieldList(["Codex 逻辑席",label],["操作号",seat.run ?? "无"],
       ["最近票号",seat.fence ?? "尚未签发"]).children);

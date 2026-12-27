@@ -1,13 +1,15 @@
-"""用两个宿主程序在全新 pilot 演练冷切换和当前水位恢复。全程暂停派发。"""
+"""用两个宿主程序在全新 pilot 演练冷切换和当前水位恢复。队列与执行器失败分开演练。"""
 import argparse
 from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from s4_web import trial
+from s4b_web import budget
 from verify_snapshot import verify
 
 
@@ -75,6 +77,38 @@ def drill(steps, digests, new, restore=False):
             head = stop(p, jobs, version, head)
 
 
+
+def settled_failure(old, new):
+    # Pilot binds the workflow binary itself. It rejects "exec" locally.
+    with trial(new) as p:
+        p.action('new', title='synthetic', detail='failure')
+        budget(p, 1)
+        end = time.monotonic() + 20
+        while True:
+            state = p.status()
+            job = state['items'][0]
+            if job['state'] == 'blocked':
+                break
+            if time.monotonic() >= end:
+                raise TimeoutError('pilot did not settle')
+            time.sleep(.2)
+        assert job['attempt'] == 1 and job['run'] > 0
+        assert state['executor_seat']['state'] == 'free' and state['executor_seat']['fence'] == 1
+        gate = state['team']['gateway']['codex']
+        assert gate['failures'] == 1 and not gate['enabled'] and gate['pending'] is None
+        p.action('pause')
+        for exe in (old, new):
+            assert p.action('stop')['action'] == 'stop' and p.p.wait(15) == 0
+            p.exe = exe
+            p.start()
+            state = p.status()
+            assert state['paused'] and not state['busy'] and not state['issue']
+            assert state['items'] == [job] and len(list((p.path / 'runs').iterdir())) == 1
+        assert state['executor_seat']['state'] == 'free' and state['executor_seat']['fence'] == 1
+        assert p.action('stop')['action'] == 'stop' and p.p.wait(15) == 0
+        print('Failure settled once. Free seat and ticket history survived rollback.')
+
+
 if __name__ == '__main__':
     if not __debug__:
         sys.exit('请启用 Python 断言')
@@ -86,6 +120,7 @@ if __name__ == '__main__':
     digests = {exe: sha256(exe.read_bytes()).hexdigest() for exe in (old, new)}
     assert digests[old] != digests[new], '需提供不同的旧版和新版'
     print('old', digests[old], 'new', digests[new])
+    settled_failure(old, new)
     drill((old, new, old, new), digests, new)
     drill((new, new), digests, new, restore=True)
     print('Cold rollout, rollback, re-upgrade and current-tip restore passed')

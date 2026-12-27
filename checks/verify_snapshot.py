@@ -56,15 +56,16 @@ def check_head(head, lineage, revision, digest):
             and binary(head['digest']) == digest, 'head mismatch')
 
 
-def check_jobs(office, accepted):
+def check_jobs(office, accepted, previous_count):
     # Compare stable receipt fields only. Later hosts can add default fields to old jobs.
     jobs = office['items']
-    require(type(jobs) is list and len(jobs) >= len(accepted), 'missing signed job')
+    require(type(jobs) is list and len(jobs) >= previous_count, 'missing historical job')
     for index, item in enumerate(jobs, 1):
         require(number(item['id']) and item['id'] == index and number(item['attempt'])
                 and number(item['run']), 'job identity')
         if index in accepted or item['state'] == 'done':
             stamp = tuple(item[k] for k in ('state', 'group', 'attempt', 'run', 'candidate', 'review'))
+            stamp += tuple(item.get(k) for k in ('binding', 'author', 'reviewer'))
             require(accepted.setdefault(index, stamp) == stamp, 'changed signed job')
     require(all(i <= len(jobs) for i in accepted), 'missing signed job')
 
@@ -108,8 +109,9 @@ def verify(root, revision, receipt=None, offline_tip=False):
                 require(data == config_digest, 'configuration binding')
                 bound = True
             elif (bucket, key) == ('office', 'v1'):
+                previous_count = len(office['items']) if office is not None else 0
                 office = decode(data)
-                check_jobs(office, accepted)
+                check_jobs(office, accepted, previous_count)
             elif receipt and (bucket, key) == ('web_requests', receipt):
                 request = decode(data)
                 require(request['op'] == 'backup' and request['request'] == receipt
