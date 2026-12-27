@@ -144,11 +144,101 @@
     "checks": "S7.6"
   },
   {
+    "id": "S77A",
+    "phase": "S7.7a",
+    "title": "资源身份、目录、资源池与统一接口",
+    "summary": "登记稳定身份、别名、单位、容量与接入级别。同一实体只计一次。",
+    "depends": "S7.6g",
+    "source": "docs/design/s77.md",
+    "checks": "S7.7a"
+  },
+  {
+    "id": "S77B",
+    "phase": "S7.7b",
+    "title": "资源绑定、委托与审批",
+    "summary": "按主体、动作、范围和期限核权。委托只能收窄，保留原批准与撤销依据。",
+    "depends": "S7.7a",
+    "source": "docs/design/s77.md",
+    "checks": "S7.7b"
+  },
+  {
+    "id": "S77C",
+    "phase": "S7.7c",
+    "title": "分阶段资源需求与双向索引",
+    "summary": "按原单和阶段声明需求。未知资源先登记等待，从资源反查等待者和持有者。",
+    "depends": "S7.7b",
+    "source": "docs/design/s77.md",
+    "checks": "S7.7c"
+  },
+  {
+    "id": "S77D",
+    "phase": "S7.7d",
+    "title": "整组预留、预算与租约",
+    "summary": "整组核权和试算，预留、租约、通道预扣与在途原子提交。",
+    "depends": "S7.7c",
+    "source": "docs/design/s77.md",
+    "checks": "S7.7d"
+  },
+  {
+    "id": "S77E",
+    "phase": "S7.7e",
+    "title": "事件唤醒与原单自动派发",
+    "summary": "持久记录条件变化，去重后沿原号复查。局部资源缺口不阻塞无关任务。",
+    "depends": "S7.7d",
+    "source": "docs/design/s77.md",
+    "checks": "S7.7e"
+  },
+  {
+    "id": "S77F",
+    "phase": "S7.7f",
+    "title": "生命周期结算与异常恢复",
+    "summary": "按原操作核对执行、释放和结算。未决保留占用，迟到和重放不重复生效。",
+    "depends": "S7.7e",
+    "source": "docs/design/s77.md",
+    "checks": "S7.7f"
+  },
+  {
+    "id": "S77G",
+    "phase": "S7.7g",
+    "title": "优先级、公平、抢占与死锁",
+    "summary": "沿用老化、继承和同池防饥饿规则。仅在安全点协作让出，等待成环时隔离核查。",
+    "depends": "S7.7f",
+    "source": "docs/design/s77.md",
+    "checks": "S7.7g"
+  },
+  {
+    "id": "S77H",
+    "phase": "S7.7h",
+    "title": "动态发现、创建与故障合并维护",
+    "summary": "去重登记候选，核权后创建。合并同因故障，保留每张受影响原单与复验证据。",
+    "depends": "S7.7g",
+    "source": "docs/design/s77.md",
+    "checks": "S7.7h"
+  },
+  {
+    "id": "S77I",
+    "phase": "S7.7i",
+    "title": "正式 Web 资源管理中心",
+    "summary": "主控查看资源与工单双向关系，办理资源变更，查审批、阻因与实际进展。",
+    "depends": "S7.7h",
+    "source": "docs/design/s77.md",
+    "checks": "S7.7i"
+  },
+  {
+    "id": "S77J",
+    "phase": "S7.7j",
+    "title": "现有调度迁入、兼容回退与正式验收",
+    "summary": "核对原通道、席位、票据与在途，验证兼容回退，按部署范围核实原单交付和后继实领。",
+    "depends": "S7.7i",
+    "source": "docs/design/s77.md",
+    "checks": "S7.7j"
+  },
+  {
     "id": "S7D",
     "phase": "S7d",
     "title": "跨 IDE 动态岗位",
     "summary": "S7.5 仅以此为设计案例。三端身份、可用性和换岗另待实施授权。",
-    "depends": "S7.6g",
+    "depends": "S7.7j",
     "source": "docs/design/s7.md",
     "checks": "S7d"
   },

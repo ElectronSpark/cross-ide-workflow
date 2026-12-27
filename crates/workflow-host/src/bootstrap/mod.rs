@@ -17,12 +17,13 @@ mod design;
 mod engine;
 mod gateway;
 mod portfolio;
+mod resource_center;
 mod scheduler;
 mod team;
 mod web;
 
 const PROJECT: &str = "workflow-35";
-const BUILD: &str = "5.15.0";
+const BUILD: &str = "5.16.0";
 const PRODUCT: &str = "KMOrchestrator（KanaMemoryOrchestrator）";
 const FORMAT: u32 = 1;
 type R<T> = Result<T, String>;

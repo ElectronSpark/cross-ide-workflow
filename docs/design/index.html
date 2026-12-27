@@ -216,7 +216,7 @@
 .studio summary{cursor:pointer;color:var(--sea);font-weight:600;margin-top:12px}
 .studio .mctrl button[aria-pressed=true]{background:var(--sea);color:white}
 @media(min-width:1101px){.zone button span{margin-left:4px}}
-@media(max-width:1100px){.zone{grid-template-columns:repeat(6,minmax(0,1fr))}.zone button:last-child{grid-column:span 2}}
+@media(max-width:1100px){.zone{grid-template-columns:repeat(6,minmax(0,1fr))}}
 @media(max-width:740px){.zone{grid-template-columns:repeat(4,minmax(0,1fr))}}
 @media(max-width:480px){.zone{grid-template-columns:repeat(3,minmax(0,1fr))}}
 /* S7.6 指挥与审批 */
@@ -232,6 +232,25 @@
 .command .mtools{align-self:start}
 .command .mtools button{text-align:left}
 .command .toast{font-size:14px;margin:10px 0 0}
+/* S7.7 资源管理中心 */
+.resources .ticket,.resources .mctrl>*,.resources .mactive>*{min-width:0;max-width:100%}
+.resources .pill{white-space:normal}
+.resources .mstats,.resources .mcap{margin:0 0 12px}
+.resources .mctrl button[aria-pressed=true]{background:var(--sea);color:white}
+.resources .gateway .mtools{gap:7px;padding:11px}
+.resources .gateway .mtools button{display:grid;gap:1px}
+.resources .gateway .mtools small{font-weight:400;color:inherit}
+.resources .ticket+.ticket{margin-top:9px}
+.resources .mactive .row{gap:6px}
+.resources .mlog{max-height:24em;overflow:auto}
+.resources .mlog li{grid-template-columns:auto minmax(0,1fr)}
+.resources .edges{display:grid;gap:10px;margin:10px 0}
+.resources .edges>div{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.resources .edges button{padding:5px 9px;font-size:13px}
+.resources .edges span{font-size:13px;color:var(--muted)}
+.resources .focusbox{padding:14px}
+.resources .resource-message{padding:10px 12px;border-left:3px solid var(--sea);background:#f6faf9;margin-bottom:14px}
+@media(min-width:1101px) and (max-width:1260px){.zone button span{display:none}}
 </style>
 </head>
 <body>
@@ -819,7 +838,18 @@ const commandSteps=[
 pages.push(...commandSteps.map(step=>[...step,'s76',['决策与请求','权限与数据流向','验收方案']]));
 zones.push(['指挥与审批','S7.6',commandSteps.map((_,i)=>commandPage+i)]);
 zoneTitles.push(['指挥与审批 · BRAND-23','S7.6 离线演练　/　#23　KMOrchestrator（KanaMemoryOrchestrator）更名。记录仅存本页，不连接服务、不派发、不改名。']);
-const zoneOrder=[bootZone,designZone,commandZone,runZone,runZone+1,0,1,5,4,2,3];
+const resourcePage=pages.length,resourceZone=zones.length;
+const resourceSteps=[
+ ['资源池','容量 · 持有者','资源管理中心里有哪些池？','先模拟入队。甲单 #41 等测试池 R，乙单 #42 可先用执行席。登记 R 后再单独核准使用。',['资源占用','跨工程资源仲裁']],
+ ['阶段需求','工单 · 双向索引','原单在各阶段需要什么？','选择工单，再点资源号反查占用、等待与后续需求。未来阶段不提前扣额。',['任务管理','资源占用']],
+ ['队列与依赖图','阻塞 · 事件唤醒','资源归还后，哪张单能继续？','模拟整组申请和释放。沿原号看等待关系，核对无关工作能否先行。',['优先级','资源占用']],
+ ['授权与回收','委托 · 抢占 · 在途','谁能要求让出或回收？','先核对范围和停令，再模拟受保护阶段、安全让出、未决回执与结算。',['抢占','权限与数据流向']],
+ ['维护与审计','发现 · 故障 · 迁入','异常解除前，哪些工作要等？','改变设备维护状态或观测结果，查看重复故障、事件和自托管迁入预演。',['维护资源与让出','验收方案']]
+];
+pages.push(...resourceSteps.map(([label,sub,title,intro,feedback])=>[label,sub,title,intro,'s77',feedback]));
+zones.push(['资源管理中心','S7.7',resourceSteps.map((_,i)=>resourcePage+i)]);
+zoneTitles.push(['资源管理中心 · 本机试验池','S7.7 离线模拟　/　记录只留在本页。无真实授权、预扣、派发或设备操作。未启用跨端接管及 S7d。']);
+const zoneOrder=[bootZone,designZone,commandZone,resourceZone,runZone,runZone+1,0,1,5,4,2,3];
 const runButton=(key,label,main=false,disabled=false)=>'<button data-run="'+key+'" '+(main?'class="primary" ':'')+(disabled?'disabled':'')+'>'+label+'</button>';
 const runTicket=(label,state,kind,owner,next,actions='')=>'<section class="ticket '+(kind==='good'?'ready':kind==='plain'?'wait':'')+'"><div class="between"><strong>'+label+'</strong>'+pill(state,kind)+'</div><p>'+owner+'</p><small>'+next+'</small>'+actions+'</section>';
 function runFrame(heading,inner,keys){
@@ -1538,6 +1568,251 @@ function commandAction(key){
   mFocus('[data-answer="query"]');
  }else mFocus('[data-command="'+key+'"]:not(:disabled)');
 }
+// S7.7 只在下列合成事件发生时调度。切换页面、查表与回看记录均不触发申请。
+const resourceLab=(()=>{
+ const catalog={
+  R:['测试池','逻辑预约 · 需求 1 份','来源 #41 制作 · 由主控核对登记和授权。'],
+  D1:['测试设备','受控分配 · 独占 1 台','试验主机 A · 设备 01。每次重授递增栅栏，旧租约不得复用。'],
+  S1:['执行席','逻辑预约 · 1 席','office-codex · 制作、自检、独验各自申请，未获全部资源时不占席。'],
+  B1:['调用预算','窗口限额 · 3 次','共享窗口 3 次，工程限额 2 次，甲、乙制作各 1 次。反映原通道预扣，不重复扣款。'],
+  M1:['内存观测','只读观测 · 至少 2 GiB','试验主机 A · 样本只作准入判断，不能保证物理独占。'],
+  V1:['复核席','逻辑预约 · 1 席','独立岗另核资格与授权。制作阶段不持有复核席。']
+ };
+ // 每行依次为标题、基准优先级、前置工单、各阶段整组需求。
+ const jobs={
+  40:['后台巡检','P4',[],[['巡检',['D1']]]],
+  41:['兼容性修订','P1',[],[['制作',['R','D1','S1','B1','M1']],['无材料自检',['S1','V1','B1']],['独验',['S1','V1','B1']],['签收',[]]]],
+  42:['索引核对','P2',[],[['核对',['S1','B1']]]],
+  43:['归档摘要','P2',[41],[['归档',['S1','B1']]]]
+ };
+ const fresh=(conflict=false)=>({
+  pool:conflict?'D1':'R',job:41,owner:conflict?'held':'returned',stage:'new',docs:'new',grant:true,stop:false,
+  conflict,registered:conflict,permitted:conflict,
+  critical:false,maintenance:false,stale:false,alias:false,incident:0,reports:0,
+  events:new Set(),log:[],preview:false,message:conflict?'抢占演练 · R 已核准，#40 持有 D1。入队后先核实 #42 交回，再申请让出。':'登记演练 · 原通道已核准甲乙各一次。#43 等待 #41 签收。'
+ });
+ let s=fresh();
+ const button=(key,label,main=false,disabled=false,selected=null)=>
+  '<button data-resource="'+key+'"'+(main?' class="primary"':'')+(disabled?' disabled':'')+
+  (selected===null?'':' aria-pressed="'+selected+'"')+'>'+label+'</button>';
+ const bar=(...parts)=>'<div class="mctrl">'+parts.join('')+'</div>';
+ const jobButton=n=>button('job'+n,'#'+n+' '+jobs[n][0]);
+ const poolButton=id=>button('pool'+id,id+' '+catalog[id][0]);
+ const started=()=>s.stage!=='new';
+ const busy=()=>s.stage==='active'||s.stage==='unknown';
+ const charges=()=>Number(busy()||s.stage==='review');
+ const totalCharges=()=>charges()+Number(s.docs==='active'||s.docs==='done');
+ const holder=()=>['held','asked','sealed','resumed'].includes(s.owner)?40:busy()?41:null;
+ const blocked=()=>[
+  s.stop&&'原单停令',!s.grant&&'委托已撤销',s.maintenance&&'D1 维护中',s.stale&&'M1 样本过期',
+  !s.registered?'R 待主控登记':!s.permitted&&'R 待主控许可',s.docs==='active'&&'S1 由 #42 持有',
+  holder()===40&&'D1 由 #40 持有'
+ ].filter(Boolean);
+ const eligible=()=>s.stage==='queued'&&s.owner==='held'&&blocked().length===1;
+ function status(n){
+  if(n===40)return {held:'持有 D1',asked:'等待同意',sealed:'待核释放',returned:'已交回',paused:'已挂起',resumed:'已接续'}[s.owner];
+  if(n===41)return {new:'待申请',queued:'等待资源',active:'制作中',unknown:'在途待核',review:'待自检授权'}[s.stage];
+  if(n===42)return {new:'待申请',active:'核对中',done:'已交回'}[s.docs];
+  return '等待前置';
+ }
+ function capacity(id){
+  if(id==='R'&&!s.registered)return '待登记 · 无容量记录';
+  if(id==='D1')return holder()?'#'+holder()+' 占用 1 / 1':s.maintenance?'维护中 · 可分 0':'可分 1 / 1';
+  if(id==='S1'&&s.docs==='active')return '#42 占用 1 / 1';
+  if(id==='S1'||id==='R')return busy()?'#41 占用 1 / 1':'可分 1 / 1';
+  if(id==='B1')return '窗口剩余 '+(3-totalCharges())+' / 3';
+  if(id==='M1')return s.stale?'已过期 · 禁入':'有效 · 可用 4 GiB';
+  return '可分 1 / 1';
+ }
+ // #41 只演练制作。失败保留原号和全部余额，成功同时生成席位、设备租约和调用预扣。
+ function event(id,label,affects){
+  if(s.events.has(id)){s.message=id+' 已处理，重放不重复实领或扣额。';return;}
+  s.events.add(id);
+  const result=[label];
+  if(s.owner==='asked'&&blocked().length>1){
+   s.owner='held';result.push('让出请求已中止，#40 保留原租约');
+  }
+  if(affects.includes(41)&&s.stage==='queued'){
+   if(blocked().length)result.push('#41 等待资源，新增预留 0');
+   else{
+    s.stage='active';
+    result.push('#41 原单自动实领 OP41，R、D1 栅栏 11、S1 席位和 B1 预扣 1 次同时生效');
+   }
+  }
+  if(affects.includes(42)&&s.docs==='queued'&&!busy()){s.docs='active';result.push('#42 无关任务先行，取得 S1，OP42 预扣 1 次');}
+  s.message=result.join('。')+'。';
+  s.log.unshift([id,s.message]);
+ }
+ function record(label,affected=[]){event('E'+(s.events.size+1),label,affected);}
+ function move(tab){
+  page=resourcePage+tab;showPage();
+  $('nav').querySelector('[aria-pressed=true]').focus();
+ }
+ function act(key){
+  if(key.startsWith('tab'))return move(+key.slice(3));
+  if(key.startsWith('job')){s.job=+key.slice(3);if(page!==resourcePage+1)return move(1);}
+  if(key.startsWith('pool')){s.pool=key.slice(4);if(page!==resourcePage)return move(0);}
+  if(key==='reset')s=fresh();
+  if(key==='conflict')s=fresh(true);
+  if(key==='submit'&&!started()){
+   s.stage=s.docs='queued';record('两张原单整组申请',[41,42]);
+  }
+  if(key==='register'&&started()&&!s.registered){s.registered=true;event('R-add','主控登记 R，容量 1，仍待使用许可',[41]);}
+  if(key==='permit'&&s.registered&&!s.permitted){s.permitted=true;event('R-use','主控核准 #41 制作使用 R 一份',[41]);}
+  if(key==='docs'&&s.docs==='active'){s.docs='done';event('OP42','#42 核对完成，结算 1 次并归还 S1。#43 仍缺前置签收',[41]);}
+  if(key==='release'&&started()&&!s.critical&&['held','sealed'].includes(s.owner)){
+   s.owner=s.owner==='sealed'?'paused':'returned';
+   event('D1-10','#40 栅栏 10 已失效，确认释放 D1',[41]);
+  }
+  if(key==='replay'&&s.events.has('OP42'))event(s.events.has('D1-10')?'D1-10':'OP42','',[41]);
+  if(key==='again'&&s.events.has('R-add'))event(s.permitted?'R-use':'R-add','',[41]);
+  if(key==='stop'){s.stop=!s.stop;record(s.stop?'主控暂停 #41':'主控解停，先复核原范围',[41]);}
+  if(key==='grant'&&(!charges()||s.grant)){
+   s.grant=!s.grant;
+   record(s.grant?'主控重新核准 #41 制作一次':'主控撤销 #41 后续权限，已发动作仍按原号核对',[41]);
+  }
+  if(key==='delegate')record('拒绝转授给 #43，超出目标与阶段范围');
+  if(key==='critical'&&s.owner==='held'){s.critical=!s.critical;record(s.critical?'#40 进入提交临界区':'#40 抵达安全点');}
+  if(key==='ask'&&eligible()){
+   if(s.critical)record('拒绝抢占，#40 仍处于提交临界区');
+   else{s.owner='asked';record('#41 请求协作式让出，原租约继续有效');}
+  }
+  if(key==='seal'&&s.owner==='asked'){
+   s.owner='sealed';record('#40 同意让出，已核清在途并回读检查点 K40。保留设备至释放确认');
+  }
+  if(key==='lost'&&s.stage==='active'){s.stage='unknown';record('OP41 回执未决，保留占用和预扣，禁止补发');}
+  if(key==='settle'&&busy()){
+   s.stage='review';event('OP41','OP41 原件核实，结算 1 次并释放 R、D1、S1。无材料自检需另行核准',[]);
+  }
+  if(key==='resume'&&s.owner==='paused'&&s.stage==='review'&&!s.maintenance){
+   s.owner='resumed';record('#40 独立核准仍有效，按 K40 复核后重新竞争。尝试 2，D1 栅栏 12');
+  }
+  if(key==='stale'&&s.events.has('D1-10'))record('拒绝旧栅栏 10 写入，当前归属不变');
+  if(key==='cycle'&&jobs[43][2].includes(41))record('拒绝新增前置，#41 → #43 → #41 成环。保留原依赖');
+  if(key==='detect'&&!s.alias){s.alias=true;record('发现设备别名 USB-A。主机与设备标识匹配，归入 D1，容量仍为 1');}
+  if(key==='maintenance'){
+   s.maintenance=!s.maintenance;
+   record(s.maintenance?'D1 进入维护，停止新占用，原持有者待安全交回':'D1 已核实维护结束',[41]);
+  }
+  if(key==='fault'){
+   if(!s.stale){s.incident++;s.stale=true;s.reports=0;}
+   s.reports++;record('M1 观测故障 F'+s.incident+' · '+(s.reports===1?'登记一次待核':'同因追加证据，不重复通知'),[41]);
+  }
+  if(key==='repair'&&s.stale){s.stale=false;record('M1 恢复新鲜样本，关闭 F'+s.incident,[41]);}
+  if(key==='preview')s.preview=true;
+  screen();
+  const target=$('demo').querySelector('[data-resource="'+key+'"]:not(:disabled)')||$('demo').querySelector('.primary:not(:disabled)')||$('demo').querySelector('[data-resource="reset"]');
+  target?.focus({preventScroll:true});
+ }
+ function summary(){
+  const held=holder();
+  return '<div class="mstats">'+
+   (s.conflict?mStat('D1 · 测试设备',held?'#'+held+' 持有':s.maintenance?'维护中':'已释放',s.maintenance?'禁止新占用':'受控独占 · 1 台'):
+    mStat('R · 测试池',!s.registered?'待登记':!s.permitted?'待许可':'已核准使用',capacity('R')))+
+   mStat('#41 · 制作',status(41),'B1 预扣 '+Number(busy())+' 次 · 已结算 '+Number(s.stage==='review')+' 次')+
+   mStat('#42 · 索引核对',status(42),'S1 · '+capacity('S1'))+'</div>';
+ }
+ function pools(){
+  const id=s.pool;
+  const menu=Object.entries(catalog).map(([k,[name]])=>button('pool'+k,k+' · '+name+'<small>'+capacity(k)+'</small>',false,false,k===id));
+  const links=Object.keys(jobs).map(Number).filter(n=>jobs[n][3].some(([,needs])=>needs.includes(id))).map(n=>{
+   const phases=jobs[n][3].filter(([,needs])=>needs.includes(id)).map(([name])=>name);
+   return '<div class="between">'+jobButton(n)+'<small>'+phases.join('、')+' · '+status(n)+'</small></div>';
+  });
+  const conditions={
+   R:s.permitted?'已核准 #41 仅制作阶段使用。':s.registered?'已登记，主控仍需核准使用。':'当前只有需求记录。登记不会授予使用权。',
+   D1:(s.alias?'已归并别名 USB-A。':'')+(s.maintenance?'维护中，等原持有者安全交回后再核设备。':'维护状态正常。')+
+      (holder()?'当前栅栏 '+(busy()?11:s.owner==='resumed'?12:10)+'。':'暂无持有者。'),
+   B1:'工程剩余 '+(2-totalCharges())+' 次，#41 制作剩余 '+(1-charges())+' 次。确认消耗在窗口结束前不返还。',
+   M1:s.stale?'当前样本过期，相关新申请等待新样本。':'本轮合成观测满足 #41 的门槛。'
+  };
+  return '<div class="gateway"><div class="mtools">'+menu.join('')+'</div><div>'+
+   runTicket(id+' · '+catalog[id][0],capacity(id),'cool',catalog[id][1],catalog[id][2]+(conditions[id]||''),
+    id==='R'?bar(button('register','主控登记 R',true,!started()||s.registered),button('permit','核准使用 R',s.registered,!s.registered||s.permitted),
+     button('again','重放登记或许可',false,!s.events.has('R-add'))):'')+
+   '<section class="ticket"><h3>关联工单</h3><div class="edges">'+links.join('')+'</div><small>显示当前、计划和已交回的阶段。实际持有量见池详情。</small></section>'+
+   bar(button('tab2','查看队列与依赖图 →',true),button('tab4','维护与发现'))+'</div></div>';
+ }
+ function work(){
+  const n=s.job,[name,priority,parents,phases]=jobs[n];
+  const current=n===41&&s.stage==='review'?1:0;
+  const quantity={R:'1 份',D1:'独占 1 台',S1:'1 席',B1:'1 次',M1:'至少 2 GiB',V1:'1 席'};
+  const past=n===42&&s.docs==='done'||n===40&&s.owner==='returned';
+  const menu=Object.keys(jobs).map(Number).map(k=>button('job'+k,'#'+k+' · '+jobs[k][0]+'<small>'+jobs[k][1]+' · '+status(k)+'</small>',false,false,k===n));
+  const rows=phases.map(([title,needs],i)=>{
+   const state=past||i<current?'已交回':i>current?'后续阶段':status(n);
+   return runTicket(title,state,i===current&&!past?'cool':'plain',needs.length?'整组需求 · '+needs.length+' 项':'人工核对原件',
+    needs.map(k=>k+' · '+quantity[k]).join('　'),bar(...needs.map(poolButton)));
+  });
+  return '<div class="gateway"><div class="mtools">'+menu.join('')+'</div><div><div class="mcap"><h3>#'+n+' · '+name+'</h3>'+
+   pill(priority+' · '+(parents.length?'等待 #'+parents.join('、#')+' 签收':'无前置'),'plain')+'</div>'+
+   (n===41&&s.stage==='queued'?'<p class="resource-message">'+blocked().join('、')+'</p>':'')+rows.join('')+
+   bar(button('tab2','核对队列 →',true),button('tab3','核对授权'))+'</div></div>';
+ }
+ function releaseButton(){
+  return button('release',s.owner==='sealed'?'核实 #40 释放':'#40 正常交回 D1',true,
+   !started()||s.critical||!['held','sealed'].includes(s.owner));
+ }
+ function queue(){
+  const waits=s.stage==='queued';
+  const reason=waits?blocked().join('、'):{new:'等待整组申请',active:'OP41 已确认 R、D1、S1、B1 和 M1',unknown:'待核 OP41，原租约与预扣均保留',review:'制作已交回，自检与独验须分别核准'}[s.stage];
+  const rows=runTicket('#41 · P1 · 兼容性修订',status(41),waits?'risk':busy()?'good':'plain',reason,
+    waits?'整组未满足，未占 S1，未扣 B1。原单订阅条件变化。':'只演练制作，不代签。',
+    bar(s.conflict?releaseButton():'',button('replay','重放释放事件',false,!s.events.has('OP42')),button('tab3','核对抢占与回收')))+
+   runTicket('#42 · P2 · 索引核对',status(42),s.docs==='active'?'good':'plain','执行席 S1 和原通道一次 · '+capacity('S1'),'独立工作无需等测试池或设备。',bar(button('docs','核实 #42 交回',true,s.docs!=='active')))+
+   runTicket('#43 · P2 · 归档摘要',status(43),'plain','前置 #41 尚未签收。','资源空闲也不能跳过前置。');
+  const graph='<div class="focusbox"><h3>依赖图</h3><small>箭头指向所需条件或当前持有者。</small><div class="edges">'+
+   '<div>'+jobButton(43)+'<span>等待签收 →</span>'+jobButton(41)+'</div>'+
+   (s.stage==='review'?'<div>'+jobButton(41)+'<span>下一阶段 →</span>'+poolButton('V1')+'</div>':
+     '<div>'+jobButton(41)+'<span>'+(busy()?'已持有':'需要')+' →</span>'+poolButton('R')+poolButton('D1')+
+     (holder()===40?'<span>由其持有 →</span>'+jobButton(40):'')+'</div>')+
+   '<div>'+jobButton(41)+'<span>共用 →</span>'+poolButton('S1')+'<span>'+(s.docs==='active'?'当前持有者':s.docs==='done'?'已交回':'申请者')+' →</span>'+jobButton(42)+'</div></div>'+
+   bar(button('cycle','试加反向依赖'))+'</div>';
+  return '<div class="msides"><div>'+rows+'</div><div>'+graph+
+   detail('公平与死锁','按有效优先级和入队顺序试算整组需求。同池被越过三次后保护队首容量。老化和依赖继承只影响排序。检测到等待环时冻结相关新分配。')+
+   bar(button('tab4','查看维护状态与事件'))+'</div></div>';
+ }
+ function authority(){
+  const grant=runTicket('原单 #41 · 主控 → 制作岗',s.grant?charges()?'额度已用':'限本阶段':'已撤销',s.grant?'cool':'risk',
+   '限本轮一次 · 禁再转授 · '+(s.stop?'停令生效':'无停令'),'通道仅准制作。测试池 R 另核使用许可。撤销后仍可收取原件。',
+   bar(button('grant',s.grant?'撤销委托':'重新核准一次',false,!s.grant&&!!charges()),button('delegate','尝试转授 #43'),button('stop',s.stop?'解除停令':'暂停 #41')));
+  const lease=runTicket('OP41 · 预扣与回收',status(41),s.stage==='unknown'?'risk':'plain',
+   '在途 '+Number(busy())+' · 结算 '+Number(s.stage==='review')+' 次','核实原件、停止旧写入并确认实际释放后才归还容量。超时不能回收。',
+   bar(button('lost','模拟丢失回执',false,s.stage!=='active'),button('settle','核实原件并结算',true,!busy()),button('stale','重放旧栅栏',false,!s.events.has('D1-10'))));
+  const preempt=s.conflict?runTicket('#40 · P4 · 后台巡检',status(40),s.critical?'risk':'plain',
+   s.critical?'提交临界区受保护':'#41 基准 P1 仅在缺 D1 时可请求让出。','持有者同意后封存检查点、核清在途。释放确认后原单重新竞争。',
+   bar(button('critical',s.critical?'抵达安全点':'进入提交临界区',false,s.owner!=='held'),
+    button('ask','请求让出',true,!eligible()),button('seal','同意并保存 K40',false,s.owner!=='asked'),releaseButton(),
+    button('resume','按 K40 恢复 #40',false,s.owner!=='paused'||s.stage!=='review'||s.maintenance))):
+   detail('抢占演练','选择上方的“重置为抢占演练”，模拟 #40 持有设备、#41 在安全点请求让出。');
+  return '<div class="mgrid"><div>'+grant+lease+'</div><div>'+preempt+bar(button('tab2','返回队列 →'),button('tab4','核对事件'))+'</div></div>';
+ }
+ function maintenance(){
+  const devices=runTicket('D1 · 受控设备',s.maintenance?'维护中':'正常',s.maintenance?'risk':'good',capacity('D1'),
+   s.alias?'已将 USB-A 归入 D1。相同实体只计一次。':'动态发现只登记候选，核实来源和稳定编号后归并。',
+   bar(button('detect','发现并核实设备别名',false,s.alias),button('maintenance',s.maintenance?'核实维护结束':'进入维护')));
+  const probe=runTicket('M1 · 只读观测',capacity('M1'),s.stale?'risk':'good',
+   '待核故障 '+Number(s.stale)+' · 本次上报 '+s.reports+' 条','同一次故障仅提醒一次。新样本恢复后再发作另记一轮。',
+   bar(button('fault',s.stale?'再报同一故障':'模拟样本过期'),button('repair','核实新样本',false,!s.stale)));
+  const migrate=runTicket('迁入与自托管','只读预演','plain','按原号核对已签收、排队、停令、旧租约与在途。',
+   s.preview?'合成旧库 3 单 · 2 单可映射，1 单在途未清。禁止切换，保留原库和原单。':'未核清唯一写入者和增量前不放行，不继承旧凭据。',
+   bar(button('preview','预演迁入',false,s.preview)));
+  const audit=s.log.length?'<ol class="mlog">'+s.log.map(([id,text])=>'<li><b>'+id+'</b><span>'+text+'</span></li>').join('')+'</ol>':'<small>尚无事件</small>';
+  return '<div class="msides"><div>'+devices+probe+migrate+'</div><div><div class="mcap"><h3>原单事件 · 最新在前</h3>'+pill(s.events.size+' 条')+'</div>'+audit+
+   bar(button('tab2','核对事件唤醒 →',true))+'</div></div>';
+ }
+ function screen(){
+  const tab=page-resourcePage;
+  const refs=[['C3','H1','H2'],['C4','G2'],['C1','C2','C3'],['C5','C6','J3'],['C4','G6','I1','I6']];
+  const segments=['S77A · 资源目录与池','S77C · 分阶段工单依赖','S77D · 预留预算　S77E · 事件唤醒　S77G · 优先级、抢占、公平与死锁','S77B · 权限委托　S77F · 生命周期与回收','S77H · 动态发现与维护　S77J · 迁入与自托管'];
+  $('demo').innerHTML='<div class="journey resources"><div class="mactive"><div class="row">'+pill('S77I · Web 资源管理中心 · 模拟','cool')+
+   button('submit',started()?'已入队':'模拟 #41、#42 入队',true,started())+'</div><div class="row">'+
+   button('reset','重置为登记演练')+button('conflict','重置为抢占演练')+'</div></div>'+
+   summary()+'<p class="resource-message" role="status">'+s.message+'</p>'+[pools,work,queue,authority,maintenance][tab]()+
+   '<p class="msummary">'+segments[tab]+' · 离线演练不计入正式验收。</p>'+mLinks(refs[tab])+'</div>';
+ }
+ return {screen,act};
+})();
 const topics=[...new Set(pages.flatMap(p=>p[5]))];
 const notes=Object.fromEntries(topics.map(t=>[t,{vote:'未评议',note:''}]));
 let page=bootPage, selected=2, filter=0, step=0, restart=false, fault='ok', subject=topics[0];
@@ -1637,6 +1912,7 @@ function showPage(){
  if(zone===bootZone)[orderScreen,versionScreen,rescueScreen][page-bootPage]();
  if(zone===designZone)designScreen();
  if(zone===commandZone)commandScreen();
+ if(zone===resourceZone)resourceLab.screen();
  if(page===1){
  $('demo').innerHTML=split(pick('p','申请者基准优先级',['P0 未核准','P0 已核准','P1','P2','P3','P4'])+pick('mode','资源管理方式',['逻辑预约','只读观测','受控分配'])+pick('condition','当前条件',['安全点已核实','提交临界区','外部效果未知','独立复核中','信号或回读缺失'])+'<label class="check"><input type="checkbox" data-field="stop" '+(choices.stop?'checked':'')+'>存在有效停令</label>');
  schedule();
@@ -1680,6 +1956,7 @@ $('demo').addEventListener('input',e=>{
 $('demo').addEventListener('click',e=>{
  const b=e.target.closest('button');if(!b||b.disabled)return;
  const d=b.dataset;
+ if(zone===resourceZone&&'resource' in d){resourceLab.act(d.resource);return;}
  if(zone===commandZone&&'command' in d){commandAction(d.command);return;}
  if(zone===designZone&&('design'in d||'trial'in d)){designAction(d.design??'trial'+d.trial);return;}
  if('boot'in d){bootAction(d.boot);return;}

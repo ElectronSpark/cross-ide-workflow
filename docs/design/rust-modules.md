@@ -106,6 +106,24 @@ S7d 在本段仅作设计案例。S7d–g 的三端动态岗位、自动集成�
 
 [验收](acceptance.md#s76-checks)应对照旧库冷开、不同主体、并发客户端、丢回执和重放前后的业务计数。缺少旧证据时标记待核，禁止从聊天记录或历史通知补造授权。G5、G6 仍限模拟，S7d 的岗位切换不在该入口开放。
 
+<a id="s77-host"></a>
+## S7.7　资源管理中心的宿主分工
+
+[资源管理设计](s77.md)拟在 `crates/workflow-host/src/bootstrap/resource_center.rs` 和同级 `resource_center/` 目录接入现有宿主。复用 [workflow-application 的资源仲裁器](../../crates/workflow-application/src/resources.rs)、[排队与让出](../../crates/workflow-application/src/resources/queue.rs)和[预算](../../crates/workflow-application/src/resources/budget.rs)。仍由同一宿主持有工程账本，复用外层 `Tx`，不另开写事务、数据库、派发进程或通道余额。
+
+| 阶段 | 位置与职责 | 关键约束 |
+| --- | --- | --- |
+| S7.7a–b | `resource_center` 管理目录、池、别名、主体绑定与委托，关联 `command_center` 的缺口、申请及逐题答复 | 目录和权限分开。可信时间、主体、证据与通道核准由宿主核对 |
+| S7.7c | `resource_center` 关联 `Office` 原单与各阶段需求，维护等待、占用和反查关系 | 未解析的需求先持久等待，匹配后再进入 `Arbiter::submit`。保留仲裁器拒绝未知资源的校验 |
+| S7.7d | `engine::dispatch_checked`、`engine/seat.rs` 与 `gateway` 在原事务内复查整组、核发租约、预扣及登记在途 | `office-codex` 仍为单席。资源目录不得重复发席或重复计费。失败回滚，提交成功才启动 |
+| S7.7e | `resource_center` 持久记录事件和消费进度，`scheduler` 与 `engine::pump_epoch` 复用同一候选选择与在途定位逻辑 | 按独立目标核对前置、版本和原操作。状态查询、通知及空轮询不推进业务 |
+| S7.7f | `engine`、`engine/recovery.rs`、`gateway` 及资源仲裁器对照原号、尝试、代次与栅栏结算 | 原回件至多生效一次，效果不明保留预扣和占用，禁止靠超时释放 |
+| S7.7g–h | `resources` 计算优先级、等待关系与安全让出。`resource_center` 核对发现来源、创建许可和故障合并依据 | 老化、发现、维修建议均不授予额外权限。受控分配与跨工程争用限隔离模拟 |
+| S7.7i | `bootstrap/team.rs` 和 `office.html` 提供主控视图及 `POST /api/team` 的 `area=resource_center` 写入 | 核对认证、请求号、预期版本和原回执。限制岗位与只读 MCP 访问，页面不直接调用仲裁器 |
+| S7.7j | `Office`、`engine`、`scheduler`、`gateway` 与资源视图比对旧库及切换前后原件 | 无新字段时保留旧单席语义。无票在途只按原号核实，不能补票、补派或把无记录解释为许可 |
+
+**迁入时核对**　原 [engine](../../crates/workflow-host/src/bootstrap/engine.rs) 按全队首推进，`lease` 以较小组号的数量推算目标版本。[调度器](../../crates/workflow-host/src/bootstrap/scheduler.rs)也以首张未完单展示等待、复查停滞。若乙因甲缺资源先领，须按实际已提交的目标版本与原组绑定派发，再按乙的在途操作收件。跨组时须保护已有计划与尝试，不能覆盖未完目标。新增池的记录也须与单席票据区分，避免把尚未授票的目录误读为损坏的执行席。用[甲乙场景](s77.md#walkthrough)和[十段判据](acceptance.md#s77-checks)核验两种领取顺序。
+
 ## 源码现状与目标映射
 
 | 范围 | 已实现和可验证 | 仍待实现 |

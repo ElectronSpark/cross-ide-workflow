@@ -1,0 +1,246 @@
+//! Resource declarations. Real execution still requires the bound gateway and its seat.
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+fn valid_pool(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (1..=48).contains(&bytes.len())
+        && bytes.first().is_some_and(u8::is_ascii_lowercase)
+        && !bytes.ends_with(b"-")
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.contains("--")
+}
+
+const KEY: &str = "resource_center";
+const SEAT: &str = "office-codex";
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Pool {
+    name: String,
+    aliases: Vec<String>,
+    mode: String,
+    capacity: u64,
+    unit: String,
+    online: bool,
+    generation: u64,
+    until: u64,
+    evidence: String,
+}
+impl Pool {
+    fn ready(&self, at: u64) -> bool {
+        self.online && (self.mode == "logical" || self.until > at)
+    }
+}
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct Center {
+    pools: BTreeMap<String, Pool>,
+    events: Vec<Value>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum Change {
+    Register {
+        name: String,
+        #[serde(default)]
+        aliases: Vec<String>,
+        mode: String,
+        capacity: u64,
+        unit: String,
+        online: bool,
+        #[serde(default)]
+        until: u64,
+        evidence: String,
+    },
+    Status {
+        pool: String,
+        generation: u64,
+        online: bool,
+        capacity: u64,
+        #[serde(default)]
+        until: u64,
+        evidence: String,
+    },
+}
+
+pub(super) fn check_call(raw: &[u8]) -> R<()> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        #[serde(rename = "body")]
+        _body: Change,
+    }
+    serde_json::from_slice::<Envelope>(raw)
+        .map(|_| ())
+        .map_err(|_| "资源字段重复、缺失或无效".into())
+}
+
+fn evidence(value: &str) -> R<&str> {
+    let v = value.trim();
+    if v.is_empty() || v.chars().count() > 200 || v.contains('\0') {
+        return Err("请给出不含凭据的简要依据，最多 200 字".into());
+    }
+    Ok(v)
+}
+
+fn validate(pool: &Pool, pilot: bool) -> R<()> {
+    evidence(&pool.evidence)?;
+    if !valid_pool(&pool.unit) || !(1..=1_000_000).contains(&pool.capacity) {
+        return Err("池容量或单位无效".into());
+    }
+    match pool.mode.as_str() {
+        "logical" if pool.until == 0 => Ok(()),
+        "observed" | "controlled"
+            if pilot && (!pool.online || (pool.until > now() && pool.until <= now() + 86400)) =>
+        {
+            Ok(())
+        }
+        _ => Err("正式工程仅启用逻辑池，观测及实控回执限有时效的隔离模拟".into()),
+    }
+}
+
+impl Center {
+    fn load(tx: &dyn Tx) -> Result<Self, Error> {
+        tx.get("office", KEY)?
+            .map(|data| serde_json::from_slice(&data).map_err(|_| Error::InvalidData))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+    fn save(&self, tx: &mut dyn Tx) -> Result<(), Error> {
+        tx.put(
+            "office",
+            KEY,
+            serde_json::to_vec(self).map_err(|_| Error::InvalidData)?,
+        )
+    }
+    fn pool(&self, name: &str) -> Option<&Pool> {
+        self.pools.get(name).or_else(|| {
+            self.pools
+                .values()
+                .find(|p| p.aliases.iter().any(|a| a == name))
+        })
+    }
+    fn register(&mut self, p: Pool, pilot: bool) -> R<Value> {
+        let mut unique = BTreeSet::new();
+        if p.aliases.len() > 16
+            || std::iter::once(&p.name)
+                .chain(&p.aliases)
+                .any(|v| !valid_pool(v) || v == SEAT || self.pool(v).is_some() || !unique.insert(v))
+        {
+            return Err("池名或别名不规范、重复或占用了保留名称".into());
+        }
+        validate(&p, pilot)?;
+        let name = p.name.clone();
+        self.pools.insert(name.clone(), p);
+        Ok(json!({"pool":name,"generation":1}))
+    }
+    fn edit(&mut self, change: Change, _s: &Office, pilot: bool) -> R<Value> {
+        match change {
+            Change::Register {
+                name,
+                aliases,
+                mode,
+                capacity,
+                unit,
+                online,
+                until,
+                evidence,
+            } => self.register(
+                Pool {
+                    name,
+                    aliases,
+                    mode,
+                    capacity,
+                    unit,
+                    online,
+                    until,
+                    evidence,
+                    generation: 1,
+                },
+                pilot,
+            ),
+            Change::Status {
+                pool,
+                generation,
+                online,
+                capacity,
+                until,
+                evidence,
+            } => {
+                let p = self.pools.get_mut(&pool).ok_or("请用规范池名")?;
+                if generation != p.generation {
+                    return Err("资源代次已变，请复核".into());
+                }
+                if capacity != p.capacity {
+                    p.generation = p.generation.checked_add(1).ok_or("代次耗尽")?
+                }
+                p.online = online;
+                p.capacity = capacity;
+                p.until = until;
+                p.evidence = evidence;
+                validate(p, pilot)?;
+                Ok(json!({"pool":pool,"generation":p.generation}))
+            }
+        }
+    }
+    fn event(&mut self, op: &str, detail: &Value) {
+        let id = self.events.len() + 1;
+        self.events
+            .push(json!({"id":id,"time":now(),"op":op,"detail":detail}));
+    }
+    fn project(&self, s: &Office, epoch: &str) -> Value {
+        let at = now();
+        let pools: Vec<_> = self
+            .pools
+            .values()
+            .map(|p| {
+                let mut row = json!(p);
+                row["available"] = json!(p.ready(at));
+                row
+            })
+            .collect();
+        let head = s.items.iter().find(|j| j.state != "done").map(|j| j.group);
+        let gate = s.native.view(epoch, s.paused, head);
+        json!({"project":PROJECT,"seat":{"name":SEAT,"capacity":1,"pending":gate["pending"]},
+          "pools":pools,"events":self.events,"version":self.events.len()})
+    }
+}
+
+pub(super) fn view(tx: &dyn Tx, s: &Office, epoch: &str) -> Result<Value, Error> {
+    Ok(Center::load(tx)?.project(s, epoch))
+}
+
+pub(super) fn apply(
+    tx: &mut dyn Tx,
+    s: &Office,
+    b: &Value,
+    pilot: bool,
+) -> Result<R<Value>, Error> {
+    let mut c = Center::load(tx)?;
+    let change = serde_json::from_value(b.clone()).map_err(|_| Error::InvalidData)?;
+    let result = c.edit(change, s, pilot);
+    if let Ok(detail) = &result {
+        c.event(b["op"].as_str().ok_or(Error::InvalidData)?, detail);
+        c.save(tx)?;
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn canonical_identities() {
+        for v in ["", "x-", "x--a", "a/b", "A", "x.a", "1", "あ"] {
+            assert!(!valid_pool(v));
+        }
+        assert!(valid_pool("ci-slot-1"));
+        assert!(valid_pool(&"x".repeat(48)));
+        assert!(!valid_pool(&"x".repeat(49)));
+        assert!(check_call(br#"{"body":{"op":"status","pool":"a","generation":1,"capacity":1,"capacity":2,"online":true,"evidence":"check"}}"#).is_err())
+    }
+}
