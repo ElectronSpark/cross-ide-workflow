@@ -352,11 +352,12 @@ body:has(dialog[open]){overflow:hidden}
         </button>
       </div>
     </div>
+    <div class="row heading" id="workApprovals" hidden></div>
     <div class="notice between heading" id="scheduler" hidden><div class="stack tight">
       <strong id="schedulerState"></strong><span id="schedulerAction"></span><small id="schedulerProgress"></small>
     </div><button id="schedulerOpen">查看原单</button></div>
     <div class="notice warn between heading" id="dispatchHint" hidden>
-      <span id="dispatchReason"></span><button data-go="gateway">查看入口与通道</button>
+      <span id="dispatchReason"></span><button id="dispatchNext">核对当前申请</button>
     </div>
     <div class="panel welcome" id="welcome" hidden>
       <div class="stack">
@@ -390,7 +391,7 @@ body:has(dialog[open]){overflow:hidden}
           </div>
           <div class="segmented" role="group" aria-label="筛选工单">
             <button data-filter="all" aria-pressed="true">全部</button>
-            <button data-filter="mine" aria-pressed="false">待处理</button>
+            <button data-filter="mine" aria-pressed="false">待处理工单</button>
             <button data-filter="live" aria-pressed="false">进行中</button>
             <button data-filter="done" aria-pressed="false">已接受</button>
           </div>
@@ -403,7 +404,12 @@ body:has(dialog[open]){overflow:hidden}
   </section>
   <section id="commandCenter" aria-labelledby="commandTitle" hidden>
     <div class="heading">
-      <div class="between"><h1 id="commandTitle">指挥与审批</h1><button id="auditOpen" hidden>按原号查审计</button></div>
+      <div class="between"><h1 id="commandTitle">指挥与审批</h1>
+        <div class="row">
+          <button id="jumpApproval">当前申请</button><button id="jumpPermit">派发授权</button>
+          <button id="jumpNotices">通知</button><button id="auditOpen" hidden>按原号查审计</button>
+        </div>
+      </div>
       <p>选定原工单，按当前记录提问或追问。提交分析或任务前，先核对同一事项是否已有在办单。</p>
       <div id="auditWarning" class="notice bad" role="alert" hidden>审计校验未通过。请立即停止派发，保留原件并核对操作、预扣和回件。请勿补派。</div>
     </div>
@@ -459,8 +465,8 @@ body:has(dialog[open]){overflow:hidden}
         <p id="auditSummary" class="small mono"></p>
         <div id="auditResults" class="stack" tabindex="-1"></div>
       </section>
-      <section class="panel padded stack" id="noticePanel" aria-label="通知与补读" hidden></section>
       <div id="approvalCenter" class="stack" hidden></div>
+      <section class="panel padded stack" id="noticePanel" aria-label="通知与补读" hidden></section>
     </div>
   </section>
   <section id="board" aria-labelledby="boardTitle" hidden>
@@ -636,11 +642,14 @@ body:has(dialog[open]){overflow:hidden}
           </dl>
           <p id="codexReason" hidden class="notice warn"></p>
           <div id="codexPending" hidden class="notice warn between"></div>
-          <p class="small">这里设置上限属于独立新批，会全新替换原范围、余量与期限。按问卷批准范围启用或收窄，请到「指挥与审批」。</p>
           <div class="row">
-            <button id="codexBudget" data-team class="primary">设置派发上限</button>
+            <button id="gatewayPermit" class="primary">按问卷启用或收窄</button>
             <button id="codexStop" data-team class="danger">撤销派发授权</button>
           </div>
+          <details class="revision"><summary>高级操作 · 整批替换通道授权</summary>
+            <p class="small">独立新批将替换目标范围、剩余次数与截止时间。日常派发请按原问卷启用。</p>
+            <button id="codexBudget" data-team>核对替换范围</button>
+          </details>
         </section>
         <section class="panel padded stack" aria-labelledby="surfacesTitle">
           <div class="between"><h2 id="surfacesTitle">本机入口</h2><span class="tag">本机通道</span></div>
@@ -982,7 +991,8 @@ function revision(previous) {
 let detailKey = null;
 function renderWorkDetail(item) {
   const detail = $("workDetail");
-  const guidance = queueGuidance(item);
+  const hint = state.team?.command_center?.next?.[item?.id];
+  const guidance = hint?.text || queueGuidance(item);
   const key = JSON.stringify([item,!!state.team?.resource_center,guidance,state.team?.portfolio?.rows.filter(r=>r.groups.includes(item?.group)).map(r=>r.id)]);
   if (detailKey === key) return;
   detailKey = key;
@@ -995,8 +1005,13 @@ function renderWorkDetail(item) {
   const position = siblings.indexOf(item);
   const nextHelp = live(item) && item.state === "queued" && position > 0 && !finished(siblings[position-1])
     ? "等待前一项 #"+siblings[position-1].id+" 通过验收。" : help;
-  const copy = group("copy",el("h3",title),el("p",nextHelp));
-  if (guidance) copy.append(el("p",guidance));
+  const copy = group("copy",el("h3",hint?.stage || title),el("p",hint?.text || nextHelp));
+  if (guidance && !hint) copy.append(el("p",guidance));
+  if (hint?.kind==="approval" || hint?.kind==="activate") {
+    const r=state.team.command_center.requests.find(r=>r.active&&r.id===hint.request);
+    if(r) copy.append(viewButton(hint.kind==="approval"?"核对申请 #"+r.id:"查看待启用范围",()=>focusApproval(r,hint.kind==="activate")));
+  } else if(hint?.kind==="close") copy.append(viewButton("到看板关闭目标",()=>navigate("board",
+    ()=>$("plan-target-board-"+item.group)?.scrollIntoView({block:"center"}))));
   const next = group("between action",copy);
   if (item.state === "acceptance") {
     next.append(group("row",action("return","退回"),action("accept","接受结果",true)));
@@ -1024,7 +1039,7 @@ function renderWorkDetail(item) {
   if (item.error) detail.append(el("p",item.error,"notice bad"));
   if (item.reason) detail.append(evidence("处理意见",item.reason));
   const revising = item.phase === "work" && item.prior?.length;
-  detail.append(fieldList(["来源",item.origin],["当前负责人",workOwner(item)],["执行次数",String(item.attempt)],
+  detail.append(fieldList(["来源",item.origin],["当前负责人",workOwner(item)],["执行次数",item.attempt ? String(item.attempt) : "未领取"],
     ["最近操作号",item.run ? String(item.run) : ""],["执行方",revising ? "" : item.author],
     ["独验方",revising ? "" : item.reviewer]),evidence("任务要求与验收标准",item.detail));
   if (revising) {
@@ -1036,10 +1051,60 @@ function renderWorkDetail(item) {
   }
   if (item.prior?.length) detail.append(group("fragment stack tight",el("h3","历史记录"),...item.prior.map(revision)));
 }
+// Count decisions per request, in-flight work per ticket and closure per goal.
+function actionCounts(model) {
+  const active=(model?.requests||[]).filter(r=>r.active);
+  return {active,approve:active.filter(r=>r.approval==="approval"),activate:active.filter(r=>r.approval==="activate")};
+}
+function revealCommand(id) {
+  const node=$(id);
+  if(!node) return;
+  node.tabIndex=-1;
+  node.focus({preventScroll:true});
+  node.scrollIntoView({block:"start"});
+}
+function focusApproval(request,activate=false) {
+  const item=state.items.find(j=>j.id===request?.job);
+  if(item) commandFor(item);
+  else navigate("commandCenter");
+  if(activate) return revealCommand("permitPanel");
+  const row=request && $("approvalActive")?.querySelector('[data-request="'+request.id+'"]');
+  if(row) {
+    const bundle=row.closest("details");
+    if(bundle) bundle.open=true;
+    const button=row.querySelector("[data-reply]");
+    if(button) {
+      button.focus({preventScroll:true});
+      row.scrollIntoView({block:"center"});
+      return;
+    }
+  }
+  revealCommand("approvalActive");
+}
+$("jumpApproval").onclick=()=>revealCommand("approvalActive");
+$("jumpPermit").onclick=()=>revealCommand("permitPanel");
+$("jumpNotices").onclick=()=>revealCommand("noticePanel");
+function workSummary(model) {
+  const box=$("workApprovals");
+  box.hidden=!model || !state.items.length;
+  if(box.hidden) return;
+  const {active,approve,activate}=actionCounts(model);
+  const closed=state.team?.board?.goals.filter(g=>g.closable&&!g.closed)||[];
+  const button=(label,entries,action)=>entries.length ? viewButton(label+" "+entries.length,()=>action(entries[0])) : badge(label+" 0");
+  box.replaceChildren(
+    button("待我批准",approve,r=>focusApproval(r)),
+    button("已批准待启用",activate,r=>focusApproval(r,true)),
+    button("在途",state.items.filter(j=>["running","reviewing","uncertain"].includes(j.state)),jumpToOrder),
+    button("待验收",state.items.filter(j=>j.state==="acceptance"),jumpToOrder),
+    button("待关目标",closed,g=>navigate("board",()=>$("plan-target-board-"+g.group)?.scrollIntoView({block:"center"}))));
+  const others=active.filter(r=>!["approval","activate"].includes(r.approval));
+  if(others.length) box.append(button("其他申请",others,r=>focusApproval(r)));
+}
 function renderQueue() {
+  if(state) workSummary(state.team?.command_center);
   if (!state) return;
   const items = state.items;
-  text("workTitle",items.length ? items.filter(mine).length+" 项待处理" : "工单中心");
+  text("workTitle",items.length ? items.filter(mine).length+" 张待处理工单" : "工单中心");
   const count = key => items.filter(item => item.state === key).length;
   const queued = items.filter(item => item.state === "queued" && live(item)).length;
   const checking = items.filter(item => item.state === "reviewing" && item.phase === "check").length;
@@ -1297,7 +1362,11 @@ function update(snapshot) {
   text("syncTime",new Date().toLocaleTimeString("zh-CN",{hour12:false}));
   const changed = JSON.stringify(before?.items) !== JSON.stringify(data.items);
   if (changed || !!before?.team?.resource_center !== !!data.team?.resource_center) renderQueue();
-  else if (selected != null) renderWorkDetail(data.items.find(item=>item.id === selected));
+  else {
+    // Answering a ballot or closing a goal changes no job fields.
+    if (JSON.stringify(before?.team) !== JSON.stringify(data.team)) workSummary(data.team?.command_center);
+    if (selected != null) renderWorkDetail(data.items.find(item=>item.id === selected));
+  }
   if (changed || JSON.stringify(before?.team) !== JSON.stringify(data.team)) renderTeam();
   if (before?.mode !== data.mode || JSON.stringify(before?.backlog) !== JSON.stringify(data.backlog)) renderPlan(true);
   else if (changed || JSON.stringify(before?.team) !== JSON.stringify(data.team)) renderPlan();
@@ -1930,7 +1999,7 @@ function openBallot(requests,kinds,byKey,selectedId) {
     const part = group("team-record wide stack",heading,
       group("row",badge(ballotSummary(byKey.get(key) || [])),badge("目标 #"+request.group+" · 工单 #"+request.job)),
       fieldList(["原因",request.reason],["影响工单",ids(request.affected)],
-        ["原件依据",request.evidence || "操作 #"+request.run],["申请摘要",key]),
+        ["原件依据",request.evidence || (request.run ? "操作 #"+request.run : "未领取")],["申请摘要",key]),
       el("p",allowed ? "制作、自检、独验分别占用次数。期限从提交时起算，仍须核对订阅、通道与停令。" :
         request.kind === "dispatch" ? "复核前置已失效，本题不能批准。" : next,"small"),controls);
     part.dataset.ballot = id;
@@ -2170,13 +2239,13 @@ function renderCommandExtras(model) {
     const phase = Object.hasOwn(phases,request.phase) ? phases[request.phase] : request.phase;
     const row = record(
       group("between",group("row",el("strong","申请 #"+request.id+" · "+kind),
-        request.active ? badge("阻塞中","warn") : badge("历史 · 非当前申请")),
+        request.active ? badge(({approval:"待我批准",activate:"已批准待启用",defer:"已暂缓",reject:"待补证",evidence:"复核前置待补证"})[request.approval]||"需核对","warn") : badge("历史 · 非当前申请")),
         el("time",format(request.created))),
       el("h3",request.title),
       fieldList(["来源","目标 #"+request.group+" · 工单 #"+request.job],
-        ["原操作",phase+" · 第 "+request.attempt+" 次 · "+(request.run ? "#"+request.run : "尚无操作号")],
+        ["原操作",request.run ? phase+" · 第 "+request.attempt+" 次 · #"+request.run : phase+" · 未领取"],
         ["原因",request.reason],["影响工单",ids(request.affected)],
-        ["下一步",request.active ? next : "仅供追溯。当前条件请查原单，历史记录不代表已获准。"],
+        ["下一步",request.active ? (model.next?.[request.job]?.action || next) : "仅供追溯。当前条件请查原单，历史记录不代表已获准。"],
         ["申请摘要",request.key]));
     row.dataset.request = request.id;
     if (request.route?.length) row.append(el("p","逻辑路由　"+request.route.join(" → "),"small"));
@@ -2228,7 +2297,7 @@ function renderCommandExtras(model) {
   const active = requests.filter(request => request.active);
   const past = requests.filter(request => !request.active).reverse();
   const pending = group("panel padded stack",
-    group("between",el("h2","当前申请"),badge(active.length ? active.length+" 项阻塞" : "暂无申请",active.length ? "warn" : "")));
+    group("between",el("h2","当前申请"),badge(active.length ? active.length+" 项当前申请" : "暂无申请",active.length ? "warn" : "")));
   pending.id = "approvalActive";
   if (active.length && Array.isArray(model.answers)) {
     const open = teamButton("逐题答复",() => openBallot(active,kinds,byKey),"primary");
@@ -2266,11 +2335,12 @@ function renderCommandExtras(model) {
   history.append(el("summary","历史申请 · "+past.length+" 项"));
   if (past.length) history.append(group("fragment stack",...past.map(requestRow)));
   else history.append(el("p","暂无历史申请。","small"));
-  center.replaceChildren(pending,history);
+  center.replaceChildren(pending);
   if (Array.isArray(model.permits) && state.team.gateway?.codex) {
     center.append(permitPanel(model));
     updatePermitControls();
   }
+  center.append(history);
 }
 function renderNotices(model) {
   const panel = $("noticePanel");
@@ -2315,22 +2385,63 @@ function renderNotices(model) {
     row.append(group("between",el("small",refs.join(" · ")),tools));
     return row;
   }
+  function noticeList(items,id,label) {
+    // Preserve newest-first order within each job. A permit need not identify a single job.
+    const jobs = new Map();
+    for (const item of items) {
+      const key = item.job ?? null;
+      if (!jobs.has(key)) jobs.set(key,[]);
+      jobs.get(key).push(item);
+    }
+    const ordered = [...jobs.values()].flat();
+    const size = 10, pages = Math.max(1,Math.ceil(items.length/size));
+    const list = group("stack");
+    list.id = id;
+    function draw(index) {
+      list.dataset.noticePage = index;
+      const rows = ordered.slice(index*size,(index+1)*size);
+      const controls = toolsRow();
+      if (pages > 1) {
+        const prev = viewButton("上一页",() => draw(index-1));
+        const next = viewButton("下一页",() => draw(index+1));
+        prev.disabled = index === 0;
+        next.disabled = index === pages-1;
+        controls.append(prev,el("span",label+" "+(index+1)+" / "+pages,"small"),next);
+      }
+      if (items === unread) {
+        const mark = teamButton("将本页 "+rows.length+" 条标为已读",() => confirmRead(rows.map(item => item.id)));
+        mark.id = "noticeRead";
+        mark.hidden = !rows.length;
+        controls.append(mark);
+      }
+      list.replaceChildren(controls);
+      if (!rows.length) list.append(el("p","暂无"+label+"通知。","small"));
+      let section;
+      for (const item of rows) {
+        const key = item.job ?? null;
+        if (section?.dataset.noticeJob !== String(key)) {
+          const title = key == null ? "未指定工单" : "工单 #"+key;
+          section = group("stack",group("between",el("h3",title),badge(label+" "+jobs.get(key).length+" 条")));
+          section.dataset.noticeJob = String(key);
+          list.append(section);
+        }
+        section.append(noticeRow(item));
+      }
+    }
+    draw(Math.min(Number($(id)?.dataset.noticePage || 0),pages-1));
+    return list;
+  }
   const count = badge(String(model.unread),"info");
   count.id = "noticeUnread";
-  const numbers = unread.map(item => item.id);
-  const markAll = teamButton("将本次未读全部标为已读",() => confirmRead(numbers));
-  markAll.id = "noticeRead";
-  markAll.hidden = !numbers.length;
   const history = el("details",null,"revision");
   history.id = "noticeHistory";
   history.open = !!$("noticeHistory")?.open;
   history.append(el("summary","已读历史 · "+past.length+" 条"));
-  if (past.length) history.append(group("fragment stack",...past.map(noticeRow)));
-  else history.append(el("p","暂无已读通知。","small"));
+  history.append(group("fragment",noticeList(past,"noticePast","已读")));
   panel.replaceChildren(
-    group("between",group("row",el("h2","通知与补读"),el("span","未读"),count),markAll),
-    el("p","重连后自动补读离线期间的通知。查看不会标记已读。已读状态由同一主体的已配对客户端共享。","small"),
-    ...(unread.length ? unread.map(noticeRow) : [el("p","暂无未读通知。","small")]),history);
+    group("row",el("h2","通知与补读"),el("span","未读"),count),
+    el("p","按工单汇总，最新通知在前。重连后自动补读。查看不会标记已读，同一主体的已配对客户端共享已读状态。","small"),
+    noticeList(unread,"noticeInbox","未读"),history);
 }
 // Follow explicit IDs only. Legacy snapshots cannot supply missing dispatch events.
 let auditFilter = null;
@@ -2533,6 +2644,11 @@ $("auditCurrent").onclick = $("auditOpen").onclick = () => {
 };
 function renderCommandCenter(model) {
   show("commandTab",!!model);
+  const counts=actionCounts(model);
+  text("jumpApproval","当前申请 "+counts.active.length+" · 待我批准 "+counts.approve.length);
+  text("jumpPermit","派发授权 · 待启用 "+counts.activate.length);
+  text("jumpNotices","未读 "+(model?.unread||0));
+  for(const id of ["jumpApproval","jumpPermit","jumpNotices"]) show(id,!!model&&state.items.length>0);
   renderNotices(model);
   const queryBox = $("commandQuery"), select = $("commandJob");
   show("commandEmpty",!!model && !state.items.length);
@@ -2581,7 +2697,7 @@ function renderCommandCenter(model) {
     $("commandFacts").replaceChildren(el("strong",active.title),
       group("between",badge(label,color),open),
       fieldList(["工程",state.project],["目标",active.group ? "#"+active.group : "未关联"],["更新于",format(active.updated)]));
-    const guidance = queueGuidance(active);
+    const guidance = model.next?.[active.id]?.text || queueGuidance(active);
     if (guidance) $("commandFacts").append(el("small",guidance));
     const prior=state.items.find(j=>j.id===previousCommand);
     if(prior && prior!==active) $("commandFacts").append(viewButton("返回上次对话 #"+prior.id,()=>commandFor(prior)));
@@ -3871,7 +3987,16 @@ function renderGateway({epoch,codex,surfaces,routes,antigravity}) {
   notice("codexReason",(codex.reason || "")+(cooling ? " · 冷却至 "+format(codex.cooldown) : ""));
   const queued = state.items.some(row => row.state === "queued" && live(row));
   show("dispatchHint",queued && !codex.enabled && !state.paused && pendingRun == null);
-  text("dispatchReason","Codex 派发受限。"+(codex.reason || "请核对本机通道。"));
+  const center=state.team?.command_center;
+  const {active,approve,activate}=actionCounts(center);
+  const front=state.items.find(j=>j.id===state.scheduler?.item) || state.items.find(j=>j.state==="queued"&&live(j));
+  const hint=center?.next?.[front?.id];
+  const r=active.find(r=>r.job===front?.id) || activate[0] || approve[0] || active[0];
+  const enable=r?.approval==="activate";
+  text("dispatchReason",hint?.text || "Codex 派发受限。"+(codex.reason || "请核对本机通道。"));
+  const target=$("dispatchNext");
+  target.textContent=hint?.kind==="resource"?"核对阶段需求":r ? (enable?"核对待启用范围":"核对当前申请 #"+r.id) : "核对通道";
+  target.onclick=()=>hint?.kind==="resource"?resourceJobLink(front).click():r?focusApproval(r,enable):navigate("gateway");
   const note = $("codexPending");
   note.replaceChildren();
   show("codexPending",pendingRun != null);
@@ -3895,13 +4020,14 @@ $("codexStop").onclick = () => {
   teamForm("gateway","撤销派发授权","停止向已绑定的 Codex 发起新派发。已发出的操作仍需沿原工单核对回件。",
     {op:"codex_stop",version},[],"确认撤销");
 };
+$("gatewayPermit").onclick=()=>navigate("commandCenter",()=>revealCommand("permitPanel"));
 $("codexBudget").onclick = () => {
   const {version,pending,groups} = state.team.gateway.codex;
   if (pending != null) return result("请先沿原工单核对操作 "+pending+"。","warn");
   if (!Array.isArray(groups)) return result("请先核对宿主版本并刷新页面，当前无法确认目标范围。","warn");
   const unfinished = [...new Set(state.items.filter(item=>item.state!=="done").map(item=>item.group))];
   if (!unfinished.length) return result("请先建立待办目标，再设置派发上限。","warn");
-  teamForm("gateway","设置派发上限",
+  teamForm("gateway","高级操作 · 整批替换通道授权",
     "这是独立新批，会全新替换此前的范围、次数与期限。请先核对订阅和执行能力。默认只填队首目标。制作、自检和独验分别预占一次，模型请求可能联网并使用账号额度。",
     {op:"codex_budget",version},[
       field("groups","核准目标编号","ids",{wide:true,value:[unfinished[0]],
@@ -3912,7 +4038,21 @@ $("codexBudget").onclick = () => {
         choices:[["false","由指挥者核查"],["true","本次核准内最多自动重试一次"]],
         hint:"仅在确认原操作未启动且无法再启动时重试。保留原预扣，新操作另占一次。"}),
       field("evidence","订阅可用核对依据","long",{limit:200,hint:"最多 200 字，勿填写凭据或账号信息。"})
-    ],"确认订阅可用并授权");
+    ],"确认整批替换通道授权");
+  if(edit?.fixed.op!=="codex_budget") return;
+  const {remaining,until}=state.team.gateway.codex;
+  const preview=el("div",null,"fragment stack tight wide");
+  preview.id="replaceScope";
+  const current=ids(groups)+" · "+(remaining??0)+" 次 · "+(format(until)||"无期限记录");
+  function compare() {
+    const proposed=$("team-groups").value.trim()||"未选目标";
+    const limit=$("team-limit").value || "待填";
+    preview.replaceChildren(el("strong","替换前后核对"),fieldList(["原范围与余额",current],
+      ["新范围与次数",proposed+" · "+limit+" 次 · "+($("team-until").value.replace("T"," ")||"未填")]));
+  }
+  $("teamFields").append(preview);
+  for(const key of ["groups","limit","until"]) $("team-"+key).addEventListener("input",compare);
+  compare();
 };
 $("observeSeat").onclick = () => configureSeat(undefined,true);
 function renderTeam() {

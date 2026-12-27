@@ -1,0 +1,242 @@
+//! Read-only advice shared by the dashboard, ticket and local conversation.
+use super::*;
+
+fn approval(c: &Center, r: &Value, at: u64, epoch: &str) -> &'static str {
+    let last = permits::latest(c, &r["key"]).unwrap_or(&Value::Null);
+    match last["choice"].as_str() {
+        Some("reject") => "reject",
+        Some("defer") => "defer",
+        _ if r["references"]
+            .as_array()
+            .is_none_or(|refs| refs.iter().any(|x| x["valid"] != true)) =>
+        {
+            "evidence"
+        }
+        Some("approve")
+            if permits::live(last, r, at, epoch)
+                && last["group"] == r["group"]
+                && last["version"] == r["version"]
+                && last["limit"].as_u64().is_some_and(|n| n > 0) =>
+        {
+            "activate"
+        }
+        _ => "approval",
+    }
+}
+
+pub(super) fn project(
+    c: &Center,
+    s: &Office,
+    epoch: &str,
+    requests: &mut [Value],
+    resources: &Value,
+    audit_ok: bool,
+) -> Value {
+    let at = now();
+    let gate = s.native.view(epoch, s.paused, None);
+    for r in requests.iter_mut() {
+        r["approval"] = if audit_ok
+            && r["active"] == true
+            && r["kind"] == "dispatch"
+            && r["version"] == gate["version"]
+        {
+            json!(approval(c, r, at, epoch))
+        } else {
+            Value::Null
+        };
+    }
+    let mut next = json!({});
+    for j in &s.items {
+        let request = requests
+            .iter()
+            .find(|r| r["active"] == true && r["job"] == j.id)
+            .unwrap_or(&Value::Null);
+        let row = resources["queue"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| r["job"] == j.id)
+            .unwrap_or(&Value::Null);
+        next[j.id.to_string()] = hint(s, j, request, row, &gate, at, audit_ok);
+    }
+    next
+}
+
+fn hint(
+    s: &Office,
+    j: &Job,
+    r: &Value,
+    row: &Value,
+    gate: &Value,
+    at: u64,
+    audit_ok: bool,
+) -> Value {
+    let phase = match j.phase.as_str() {
+        "check" => "自检",
+        "review" => "独验",
+        _ => "制作",
+    };
+    // A queued stage can retain the number of a previous operation.
+    let stage = match j.state.as_str() {
+        "queued" => format!("{phase} · 未领取"),
+        "done" => "已签收".to_owned(),
+        "acceptance" => "待验收".to_owned(),
+        _ if j.run > 0 && j.attempt > 0 => {
+            format!("{phase} · 第 {} 次 · 操作 {}", j.attempt, j.run)
+        }
+        _ => phase.to_owned(),
+    };
+    let show = |kind: &str, reason: &str, owner: &str, action: &str| {
+        let text = format!(
+            "{stage} · {reason}。下一步由{owner}{}。",
+            action.trim_end_matches('。')
+        );
+        json!({"kind":kind,"stage":stage,"reason":reason,"owner":owner,"action":action,
+            "text":text,"request":r["id"],"key":r["key"]})
+    };
+    match j.state.as_str() {
+        "done" => {
+            let goal = team::goal(s, j.group);
+            return if goal["closed"] == true {
+                show("done", "目标已关闭", "指挥者", "在看板查看签收记录")
+            } else if goal["closable"] == true {
+                show(
+                    "close",
+                    "待关目标",
+                    "指挥者",
+                    &format!("到协作看板关闭目标 {}", j.group),
+                )
+            } else {
+                show(
+                    "done",
+                    "目标仍有缺口",
+                    "指挥者",
+                    "到协作看板核对同组尚未覆盖的条款",
+                )
+            };
+        }
+        "acceptance" => {
+            return show(
+                "acceptance",
+                "独验已交回",
+                "指挥者",
+                "核对候选与独验意见后签收或退回",
+            );
+        }
+        "running" | "reviewing" => {
+            return show("running", "在途", &j.owner, "等待原操作回件，禁止重发");
+        }
+        "uncertain" => {
+            return show(
+                "uncertain",
+                "原操作待核",
+                "指挥者",
+                "核对原票、回件及占用，禁止补派",
+            );
+        }
+        "returned" => return show("blocked", "独验退回", "指挥者", "核对反例并沿原单补证"),
+        "blocked" => return show("blocked", "执行受阻", "指挥者", "核对原单错误和平台权限"),
+        "queued" => {}
+        _ => return show("blocked", "状态待核", "维护者", "保留原件，核对工单记录"),
+    }
+    if !audit_ok {
+        return show("blocked", "审批审计不一致", "维护者", "停止核准并核查原件");
+    }
+    if j.plan.cancelled {
+        return show(
+            "paused",
+            "已取消，目标仍有缺口",
+            "看板负责人",
+            "到协作看板核对原条款",
+        );
+    }
+    if j.plan.held || s.paused {
+        return if s.paused {
+            show(
+                "paused",
+                "已暂停派发",
+                "指挥者",
+                "核对停令，恢复后重新检查授权",
+            )
+        } else {
+            show("paused", "已暂挂", "看板负责人", "到协作看板核对原卡片")
+        };
+    }
+    if let Some(first) = s
+        .items
+        .iter()
+        .find(|t| t.group == j.group && t.state != "done")
+        && first.id != j.id
+    {
+        return show(
+            "waiting",
+            &format!("同组前置 #{} 未签收", first.id),
+            "前置工单负责人",
+            "先完成前置工单并签收",
+        );
+    }
+    if gate["cooldown"].as_u64().is_some_and(|t| t > at) {
+        return show(
+            "paused",
+            "通道冷却中",
+            "指挥者",
+            "核对故障，冷却结束后再查原单",
+        );
+    }
+    if let Some(kind) = r["approval"].as_str() {
+        let (reason, action) = match kind {
+            "activate"
+                if gate["same_epoch"] == true
+                    && gate["remaining"].as_u64().is_some_and(|n| n > 0)
+                    && gate["until"].as_u64().is_some_and(|t| t > at) =>
+            {
+                ("已批准待启用", "先核对现有通道授权及余额，不可重复启用")
+            }
+            "activate" => ("已批准待启用", "在指挥与审批核对队首范围、余额和期限后启用"),
+            "reject" => ("已拒绝，待补证", "核对拒绝理由并补充依据"),
+            "defer" => ("已暂缓", "按暂缓条件重新核对原申请"),
+            "evidence" => ("签认依据失效，待补证", "核对所关联的决定原件"),
+            _ => ("待我批准", "到指挥与审批核对问卷并答复，批准后仍需启用"),
+        };
+        return show(
+            kind,
+            reason,
+            "指挥者",
+            &format!("{action}（申请 {}）", r["id"]),
+        );
+    }
+    let reason = row["reason"].as_str().unwrap_or("条件待核");
+    let kind = match reason {
+        "已具备条件" | "执行席占用中" | "通道待核准" => "queued",
+        "前置未签收" => "waiting",
+        _ => "resource",
+    };
+    show(
+        kind,
+        reason,
+        row["owner"].as_str().unwrap_or("指挥者"),
+        row["next"].as_str().unwrap_or("核对资源和调度队列"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activation_requires_the_current_decision_and_evidence() {
+        let mut c = Center::default();
+        let mut row = json!({"key":"k","group":1,"version":3,"references":[]});
+        c.answers
+            .push(json!({"key":"k","group":1,"version":3,"choice":"approve",
+            "epoch":"a","limit":2,"until":90,"references":[]}));
+        c.answers.push(json!({"key":"k","choice":"explain"}));
+        assert_eq!(approval(&c, &row, 89, "a"), "activate");
+        assert_eq!(approval(&c, &row, 90, "a"), "approval");
+        assert_eq!(approval(&c, &row, 89, "b"), "approval");
+        row["references"] = json!([{"valid":true}]);
+        assert_eq!(approval(&c, &row, 89, "a"), "approval");
+        row["references"][0]["valid"] = json!(false);
+        assert_eq!(approval(&c, &row, 89, "a"), "evidence");
+    }
+}

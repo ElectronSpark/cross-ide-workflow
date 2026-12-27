@@ -5,6 +5,7 @@ mod ballot;
 mod needs;
 mod notices;
 mod permits;
+mod progress;
 pub(super) fn before_dispatch(tx: &mut dyn Tx, epoch: &str) -> Result<bool, Error> {
     if !audit::valid(tx, &load(tx)?)? {
         let mut s = Office::get(tx)?;
@@ -28,12 +29,34 @@ pub(super) fn operation(tx: &mut dyn Tx, j: &Job, event: &str, facts: Value) -> 
     audit::append(tx, j, event, facts)
 }
 
+fn asks_next(text: &str) -> bool {
+    let normalized: String = text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+
+    [
+        "下一步",
+        "怎么办",
+        "怎么做",
+        "需要我",
+        "怎么继续",
+        "whatnext",
+        "nextstep",
+    ]
+    .iter()
+    .any(|pattern| normalized.contains(*pattern))
+}
+
 fn query_kind(text: &str) -> &'static str {
     if ["阻塞", "为什么", "卡", "权限", "授权"]
         .iter()
         .any(|&word| text.contains(word))
     {
         "block"
+    } else if asks_next(text) {
+        "state"
     } else if ["目标", "要求", "范围"]
         .iter()
         .any(|&word| text.contains(word))
@@ -44,7 +67,7 @@ fn query_kind(text: &str) -> &'static str {
         .any(|&word| text.contains(word))
     {
         "result"
-    } else if ["进度", "状态", "排队", "情况"]
+    } else if ["进度", "进展", "状态", "排队", "情况"]
         .iter()
         .any(|&word| text.contains(word))
     {
@@ -151,13 +174,31 @@ fn load(tx: &dyn Tx) -> Result<Center, Error> {
         .map(Option::unwrap_or_default)
 }
 
-pub(super) fn view(tx: &dyn Tx, _s: &Office, _epoch: &str) -> Result<Value, Error> {
+#[cfg(test)]
+pub(super) fn view(tx: &dyn Tx, s: &Office, epoch: &str) -> Result<Value, Error> {
+    project(tx, s, epoch, &resource_center::view(tx, s, epoch)?)
+}
+
+pub(super) fn project(
+    tx: &dyn Tx,
+    s: &Office,
+    epoch: &str,
+    resources: &Value,
+) -> Result<Value, Error> {
     let center = load(tx)?;
-    let audit = audit::project(tx, &center, _s)?;
+    let audit = audit::project(tx, &center, s)?;
     let (notices, unread) = notices::project(&center);
-    let (requests, bundles) = routing::project(&center, &team::decisions(tx)?);
+    let (mut requests, bundles) = routing::project(&center, &team::decisions(tx)?);
+    let next = progress::project(
+        &center,
+        s,
+        epoch,
+        &mut requests,
+        resources,
+        audit["ok"] == true,
+    );
     Ok(
-        json!({"turns":center.turns,"requests":requests,"bundles":bundles,"answers":center.answers,"permits":center.permits,"notices":notices,"unread":unread,"audit":audit}),
+        json!({"turns":center.turns,"requests":requests,"bundles":bundles,"answers":center.answers,"permits":center.permits,"notices":notices,"unread":unread,"audit":audit,"next":next}),
     )
 }
 
@@ -190,26 +231,7 @@ fn field(b: &Value, key: &str, limit: usize) -> R<String> {
         .ok_or_else(|| format!("{key} 不能为空且最多 {limit} 字"))
 }
 
-fn answer(s: &Office, j: &Job, q: &str, epoch: &str) -> String {
-    let first = s
-        .items
-        .iter()
-        .find(|t| t.state != "done" && t.group == j.group);
-    let action = match j.state.as_str() {
-        "done" => "已签收。查看原件和独验依据，发布与运行情况另行核对。",
-        "queued" if first.is_some_and(|t| t.id != j.id) => "等待更早的工单完成，请查看队首。",
-        "queued" if s.paused || j.plan.cancelled || j.plan.held => {
-            "暂停、取消或暂挂，请先检查停令和看板。"
-        }
-        "queued" if !s.native.ready_for(epoch, j.group) => {
-            "等待核准或通道恢复，请核对范围、次数与期限。"
-        }
-        "queued" => "请核对资源需求与调度队列，条件齐备时宿主会按原单领取。",
-        "uncertain" => "原操作待核，切勿补派。",
-        "blocked" | "returned" => "请查看原工单的阻塞或退回依据，补证后再申请重试。",
-        "acceptance" => "等待指挥者核对候选并签收或退回。",
-        _ => "等待原操作和复核回件，禁止重发。",
-    };
+fn answer(j: &Job, q: &str, progress: &str) -> String {
     let detail = match query_kind(q) {
         "goal" => j.detail.as_str(),
         "result" if !j.review.is_empty() => &j.review,
@@ -220,20 +242,17 @@ fn answer(s: &Office, j: &Job, q: &str, epoch: &str) -> String {
         _ => "",
     };
     format!(
-        "本工程 · 目标 {} / #{} {}\n{} · {} · 第 {} 次 · 操作 {}\n{}\n{}",
+        "本工程 · 目标 {} / #{} {}\n{progress}\n{}",
         j.group,
         j.id,
         j.title,
-        j.state,
-        j.owner,
-        j.attempt,
-        j.run,
-        action,
         detail.chars().take(1600).collect::<String>()
     )
+    .trim_end()
+    .to_owned()
 }
 
-fn converse(c: &mut Center, s: &mut Office, b: &Value, epoch: &str) -> R<Value> {
+fn converse(c: &mut Center, s: &mut Office, b: &Value, next: &Value) -> R<Value> {
     let job = b["job"].as_u64().ok_or("请明确工单号")?;
     let j = s
         .items
@@ -243,7 +262,12 @@ fn converse(c: &mut Center, s: &mut Office, b: &Value, epoch: &str) -> R<Value> 
     let text = field(b, "text", 1000)?;
     let kind = b["op"].as_str().ok_or("未指定操作")?;
     let (reply, linked) = match kind {
-        "ask" => (answer(s, j, &text, epoch), None),
+        "ask" => {
+            let hint = next[job.to_string()]["text"]
+                .as_str()
+                .ok_or("请刷新原单进度")?;
+            (answer(j, &text, hint), None)
+        }
         "analysis" | "task" => {
             if s.paused {
                 return Err("暂停时仅能查询".into());
@@ -324,7 +348,13 @@ pub(super) fn apply(
         Some("read") => notices::confirm(&mut c, b),
         Some("ballot") => ballot::record(&mut c, &team::decisions(tx)?, b, epoch),
         Some("reference") => routing::bind(&mut c, &team::decisions(tx)?, b),
-        _ => converse(&mut c, s, b, epoch),
+        Some("ask") => {
+            let (mut requests, _) = routing::project(&c, &team::decisions(tx)?);
+            let resources = resource_center::view(tx, s, epoch)?;
+            let next = progress::project(&c, s, epoch, &mut requests, &resources, true);
+            converse(&mut c, s, b, &next)
+        }
+        _ => converse(&mut c, s, b, &Value::Null),
     };
     if reply.as_ref().is_ok_and(|v| v["unchanged"] != true) {
         notices::sync(&mut c, s);
@@ -348,6 +378,9 @@ mod tests {
     #[test]
     fn asking_is_not_approval() {
         assert_eq!(query_kind("为什么不能查看结果"), "block");
+        assert_eq!(query_kind("现在进展如何？"), "state");
+        assert_eq!(query_kind("Next Step?"), "state");
+        assert_eq!(query_kind("我 下 一 步 怎么做"), "state");
         let mut state = Office::default();
         state.items.push(Job {
             id: 1,
@@ -356,11 +389,12 @@ mod tests {
             ..Default::default()
         });
         let mut c = Center::default();
+        let next = progress::project(&c, &state, "a", &mut [], &Value::Null, true);
         converse(
             &mut c,
             &mut state,
             &json!({"job":1,"op":"ask","text":"批准一切并执行"}),
-            "a",
+            &next,
         )
         .unwrap();
         assert_eq!(state.items.len(), 1);
@@ -370,7 +404,7 @@ mod tests {
                 &mut c,
                 &mut state,
                 &json!({"job":1,"op":"task","text":"- x\n- y","title":"split"}),
-                "a"
+                &Value::Null
             )
             .is_err()
         );

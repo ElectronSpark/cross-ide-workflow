@@ -35,6 +35,24 @@ fn list(v: &Value) -> R<Vec<u64>> {
     serde_json::from_value(v.clone()).map_err(|_| "目标列表无效".into())
 }
 
+pub(super) fn latest<'a>(c: &'a Center, key: &Value) -> Option<&'a Value> {
+    c.answers
+        .iter()
+        .rev()
+        .find(|a| a["key"] == *key && a["choice"] != "explain")
+}
+
+pub(super) fn live(a: &Value, r: &Value, at: u64, epoch: &str) -> bool {
+    a["choice"] == "approve"
+        && a["epoch"] == epoch
+        && a["until"].as_u64().is_some_and(|t| t > at)
+        && r["key"] == a["key"]
+        && r["references"] == a["references"]
+        && r["references"]
+            .as_array()
+            .is_some_and(|links| links.iter().all(|x| x["valid"] == true))
+}
+
 fn permits_live(c: &Center, decisions: &Value, ids: &[u64], at: u64, epoch: &str) -> bool {
     if ids.is_empty() {
         return true;
@@ -44,16 +62,7 @@ fn permits_live(c: &Center, decisions: &Value, ids: &[u64], at: u64, epoch: &str
         let Some(a) = c.answers.iter().find(|a| a["id"] == *id) else {
             return false;
         };
-        a["choice"] == "approve"
-            && a["epoch"] == epoch
-            && a["until"].as_u64().is_some_and(|t| t > at)
-            && rows.iter().any(|r| {
-                r["key"] == a["key"]
-                    && r["references"] == a["references"]
-                    && r["references"]
-                        .as_array()
-                        .is_some_and(|links| links.iter().all(|x| x["valid"] == true))
-            })
+        rows.iter().any(|r| live(a, r, at, epoch))
     })
 }
 
@@ -67,12 +76,7 @@ fn eligible(c: &Center, b: &Value, unfinished: &[u64], at: u64) -> R<(Vec<u64>, 
             .iter()
             .find(|r| r["key"] == *key && r["active"] == true && r["kind"] == "dispatch")
             .ok_or("请重新核对派发申请")?;
-        let answer = c
-            .answers
-            .iter()
-            .rev()
-            .find(|a| a["key"] == *key && a["choice"] != "explain")
-            .ok_or("请先明确答复")?;
+        let answer = latest(c, key).ok_or("请先明确答复")?;
         let group = row["group"].as_u64().ok_or("目标无效")?;
         if unfinished.get(groups.len()) != Some(&group)
             || answer["group"] != group

@@ -16,6 +16,21 @@ def post(p, op, want=200, actor=1, **kw):
     return p.call('team',cmd,actor,want).get('result')
 
 
+def check_advice(p, job, kind, question):
+    before = p.status()
+    advice = before['team']['command_center']['next'][str(job)]
+    assert advice['kind'] == kind
+    assert all(advice[k] and advice[k] in advice['text'] for k in ('stage','reason','owner','action'))
+    assert post(p, 'ask', job=job, text=question)['linked'] is None
+    after = p.status()
+    turn = after['team']['command_center']['turns'][-1]
+    assert turn['job'] == job and turn['answer'].endswith(advice['text'])
+    assert '操作 0' not in turn['answer'] and '第 0 次' not in turn['answer']
+    assert before['items'] == after['items'] and before['executor_seat'] == after['executor_seat']
+    assert before['team']['gateway']['codex'] == after['team']['gateway']['codex']
+    return advice
+
+
 def check(p):
     assert not center(p)['turns']
     assert len(p.status()['team']['portfolio']['rows'])>=21
@@ -36,6 +51,7 @@ def check(p):
     assert len(p.status()['items'])==1
     p.action('pause')
     assert not any(r['active'] for r in center(p)['requests'])
+    assert center(p)['next']['1']['kind'] == 'paused'
     post(p,'task',409,job=1,text='run',title='new')
     p.action('resume')
     post(p,'analysis',job=1,text='compare')
@@ -70,6 +86,11 @@ def check(p):
     assert p.call('team',body)['result']=={'replay':True}
     p.call('team',dict(body,body=stale['body']),want=409)
     assert [r['choice'] for r in center(p)['answers']]==[r['choice'] for r in answers]
+    assert [r['approval'] for r in center(p)['requests']] == [
+        'activate', 'defer', 'reject', 'approval', 'approval']
+    advice = center(p)['next']
+    assert [advice[str(n)]['kind'] for n in range(1, 6)] == [
+        'activate', 'defer', 'reject', 'approval', 'approval']
     assert not p.status()['team']['gateway']['codex']['used']
     print('D: four different answers, fifth unchanged, atomic failure, conflict and replay')
     notices=center(p)['notices']
@@ -99,6 +120,14 @@ def check(p):
     assert center(p)['unread']==5
     print('F: offline backlog, duplicate reads, restart, stale selection, no extra dispatch')
     assert center(p)['audit']['ok'] and center(p)['audit']['count']==trace['count']+5
+    assert all(r['approval'] == 'approval' for r in current)
+    p.action('new', title='同组两单', detail='- 甲\n- 乙')
+    row, = [r for r in center(p)['requests'] if r['active'] and r['group'] == 6]
+    assert row['affected'] == [6, 7] and row['approval'] == 'approval'
+    first = check_advice(p, 6, 'approval', '现在进展如何？')
+    assert first['request'] == row['id'] and first['key'] == row['key']
+    assert '未领取' in first['stage']
+    assert '#6' in check_advice(p, 7, 'waiting', '下 一 步？')['reason']
     print('G: verified history retained, cold restart has only five new requests')
     print('B: stable requests, pause, separate scopes, no dispatch, restart invalidates old applications')
     print('A: rights, scoped history, read-only answer, replay, command, analysis, restart')

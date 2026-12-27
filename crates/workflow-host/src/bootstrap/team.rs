@@ -40,7 +40,7 @@ fn column(j: &Job) -> &str {
         _ => "hold",
     }
 }
-fn goal(s: &Office, group: u64) -> Value {
+pub(super) fn goal(s: &Office, group: u64) -> Value {
     let jobs: Vec<_> = s.items.iter().filter(|j| j.group == group).collect();
     let expected: BTreeSet<_> = jobs.iter().map(|p| p.id).collect();
     let clauses: Vec<_> = jobs
@@ -227,8 +227,8 @@ pub(super) fn view(db: &SqliteLedger, s: &Office, epoch: &str, cfg: &Config) -> 
         let mut v=team.view(s,1);
         v["portfolio"]=portfolio::view(tx,s,&v["board"])?;
         v["design"]=design::view(tx,s)?;
-        v["command_center"]=command_center::view(tx,s,epoch)?;
         v["resource_center"]=resource_center::view(tx,s,epoch)?;
+        v["command_center"]=command_center::project(tx,s,epoch,&v["resource_center"])?;
         let head=resource_center::select(tx,s,epoch)?.map(|i|s.items[i].group);
         v["gateway"]=json!({"epoch":epoch,"codex":s.native.view(epoch,s.paused,head),
             "routes":team.routes.view_at(now(),epoch,s.paused),

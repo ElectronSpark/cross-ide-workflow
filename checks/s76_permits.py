@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from s4b_web import request
 from s7_native import (MARKER, approval, calls, check_runs, native, quiet,
                        scoped_budget, trial, wait_for)
-from s76 import center, post
+from s76 import center, check_advice, post
 
 
 def current(p):
@@ -111,6 +111,9 @@ def exercise(p):
     head = dict(keys=[first['key']], limit=3, until=until - 30, evidence='合成执行器，仅队首')
     refuse(p, 'activate', **head)
     original = approve(p, [first], 3, until)
+    pending = check_advice(p, 1, 'activate', 'What Next?')
+    assert pending['request'] == first['id'] and '已批准待启用' in pending['reason']
+    assert not calls(p)
     for change in (dict(limit=4), dict(until=until + 1), dict(keys=[first['key'], second['key']]),
                    dict(keys=head['keys'] * 2), dict(evidence='')):
         refuse(p, 'activate', **{**head, **change})
@@ -139,6 +142,8 @@ def exercise(p):
     revoke = request(p, 'command_center', 'withdraw', evidence='停止新派发，保留原票')
     p.call('team', revoke)
     withdrawn = p.status()
+    advice = withdrawn['team']['command_center']['next']['1']
+    assert advice['kind'] == 'running' and f'操作 {run}' in advice['stage']
     assert withdrawn['executor_seat'] == seat and native(withdrawn)['pending'] == run
     assert native(withdrawn)['remaining'] == 0 and native(withdrawn)['used'] == 1
     assert center(p)['permits'][-1]['op'] == 'withdraw'
@@ -157,6 +162,9 @@ def exercise(p):
     a, b = current(p)
     assert a['job'] == first['job'] and a['key'] != first['key'] and a['run'] == run
     assert a['phase'] == 'check' and not center(p)['requests'][0]['active']
+    advice = check_advice(p, 1, 'approval', '需要我怎么做？')
+    assert advice['key'] == a['key'] and '自检' in advice['stage']
+    assert '未领取' in advice['stage'] and f'操作 {run}' not in advice['text']
     refuse(p, 'activate', **head)
     assert p.call('team', grant)['result'] == {'replay': True}
     assert native(p.status()) == native(received)
@@ -176,6 +184,7 @@ def exercise(p):
     state = quiet(p, 3)
     check_runs(p, state, 1)
     assert state['scheduler']['state'] == 'acceptance' and state['items'][1]['run'] == 0
+    assert state['team']['command_center']['next']['1']['kind'] == 'acceptance'
     assert native(state)['groups'] == [1, 2] and native(state)['remaining'] == 3
     assert center(p)['permits'][-1]['answers'] == approved
     assert p.call('team', revoke)['result'] == {'replay': True}
@@ -201,6 +210,10 @@ def exercise(p):
     assert native(final)['remaining'] == 2 and native(final)['groups'] == [1]
     check_runs(p, final, 1)
     check_trace(p, final, permits, initial)
+    assert '看板' in check_advice(p, 1, 'close', '下一步？')['action']
+    p.call('team', request(p, 'board', 'close', group=1))
+    assert '目标已关闭' in check_advice(p, 1, 'done', '进度')['reason']
+    assert len(calls(p)) == 3
     p.action('stop')
     assert p.p.wait(15) == 0
     print('S76E pilot passed. Original receipt retained, 3 calls and tickets, successor out of scope.')
