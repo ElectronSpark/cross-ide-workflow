@@ -21,7 +21,7 @@ mod team;
 mod web;
 
 const PROJECT: &str = "workflow-35";
-const BUILD: &str = "5.7.0";
+const BUILD: &str = "5.8.0";
 const FORMAT: u32 = 1;
 type R<T> = Result<T, String>;
 fn err(e: impl std::fmt::Debug) -> String {

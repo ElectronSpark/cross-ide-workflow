@@ -14,6 +14,12 @@ A local Rust and SQLite workbench for AI agent handoffs, independent review and 
 cargo run --locked -p workflow-host --bin workflow-lab -- s5a
 ~~~
 
+## 从需求到验收计划
+
+5.8.0 的 Web 工作台增加了[设计中心](docs/design/s75.md)。按来源查找或登记需求，比较经独立复核的方案，签认本版并生成逐条验收的待批草案。预演变更可查看哪些工单和证据需要重新核对。实施需要另行核准。
+
+看一个实际案例　[S7d 方案与原型](docs/design/s7d-proposal.md) · [五阶段验收记录](docs/design/s75-validation.md) · [交互原型源码](docs/design/index.html)
+
 ## 快速试用
 
 **查看界面**　下载并解压仓库，用浏览器打开 [docs/design/index.html](docs/design/index.html)。离线原型使用示例数据，无需账号或服务。原型包含规划中的功能，实际接入范围见下表。

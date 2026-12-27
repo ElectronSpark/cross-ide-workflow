@@ -1,6 +1,7 @@
 //! Controller-only, versioned design records. No write to the execution queue.
 use super::*;
 mod baseline;
+mod impact;
 mod options;
 mod plan;
 use std::collections::BTreeSet;
@@ -56,6 +57,10 @@ struct Version {
     baseline: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     plan: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    changes: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    impact: Option<Value>,
     // Preserve fields written by a newer host if a previous version is used for recovery.
     #[serde(flatten)]
     extensions: std::collections::BTreeMap<String, Value>,
@@ -174,13 +179,15 @@ impl Version {
             proposal: None,
             baseline: None,
             plan: None,
+            changes: Vec::new(),
+            impact: None,
             extensions: Default::default(),
         })
     }
 }
 
 impl Register {
-    fn update(&mut self, b: &Value, time: u64) -> R<Value> {
+    fn update(&mut self, s: &Office, b: &Value, time: u64) -> R<Value> {
         let record = match b["op"].as_str() {
             Some("create") => {
                 let source = field(b, "source", 96)?;
@@ -207,7 +214,9 @@ impl Register {
                     .iter_mut()
                     .find(|r| b["id"] == r.id)
                     .ok_or("设计不存在")?;
-                let draft = Version::from_body(r, b, time)?;
+                let mut draft = Version::from_body(r, b, time)?;
+                let old = r.versions.last().ok_or("设计没有版本")?;
+                draft.impact = Some(impact::compare(r.id, s, old, &draft)?);
                 r.versions.push(draft);
                 r
             }
@@ -228,6 +237,7 @@ pub(super) fn view(tx: &dyn Tx, s: &Office) -> Result<Value, Error> {
     let book = load(tx)?;
     let mut view = serde_json::to_value(&book).map_err(|_| Error::InvalidData)?;
     for (i, r) in book.records.iter().enumerate() {
+        let mut prior_disputed = false;
         for (k, v) in r.versions.iter().enumerate() {
             let brief = v
                 .request
@@ -236,7 +246,11 @@ pub(super) fn view(tx: &dyn Tx, s: &Office) -> Result<Value, Error> {
                 .unwrap_or_default();
             let row = &mut view["records"][i]["versions"][k];
             row["brief"] = json!(brief);
-            if v.baseline.is_some() && baseline::validate(s, v).is_err() {
+            let disputed = v.baseline.is_some() && baseline::validate(s, v).is_err();
+            let prior = k.checked_sub(1).and_then(|index| r.versions.get(index));
+            impact::project(row, prior, v, prior_disputed, disputed);
+            prior_disputed = disputed;
+            if disputed {
                 row["disputed"] = row
                     .as_object_mut()
                     .and_then(|o| o.remove("baseline"))
@@ -252,13 +266,16 @@ pub(super) fn view(tx: &dyn Tx, s: &Office) -> Result<Value, Error> {
 
 fn change(data: &mut Register, s: &mut Office, b: &Value) -> R<Value> {
     if b["op"] == "create" {
-        return data.update(b, now());
+        return data.update(s, b, now());
     }
     let r = data
         .records
         .iter_mut()
         .find(|r| r.id == b["id"])
         .ok_or("设计不存在")?;
+    if b["op"] == "impact" {
+        return impact::preview(r, s, b);
+    }
     let v = r.versions.last_mut().ok_or("设计没有版本")?;
     if b["revision"] != v.revision {
         return Err("设计版本冲突".into());
@@ -269,7 +286,7 @@ fn change(data: &mut Register, s: &mut Office, b: &Value) -> R<Value> {
         {
             return Err("原设计工单尚未签收，请先核对原单".into());
         }
-        return data.update(b, now());
+        return data.update(s, b, now());
     }
     if b["op"] == "generate" {
         return plan::generate(r.id, s, v, b);
@@ -326,20 +343,20 @@ mod tests {
     fn preserve_revisions_and_retire_ids() {
         let mut book = Register::default();
         let mut b = json!({"op":"create","source":"feature","need":"new","title":"demo","exclude":"out","criteria":"C1|first\nC2 | second"});
-        book.update(&b, 1).unwrap();
-        assert!(book.update(&b, 2).is_err());
+        book.update(&Office::default(), &b, 1).unwrap();
+        assert!(book.update(&Office::default(), &b, 2).is_err());
         b["id"] = json!(1);
         b["revision"] = json!(1);
         b["op"] = json!("revise");
         b["reason"] = json!("reduce");
-        assert!(book.update(&b, 2).is_err());
+        assert!(book.update(&Office::default(), &b, 2).is_err());
         b["criteria"] = json!("C2 | same\nC2 | different");
-        assert!(book.update(&b, 2).is_err());
+        assert!(book.update(&Office::default(), &b, 2).is_err());
         b["criteria"] = json!("C2 | second");
-        book.update(&b, 3).unwrap();
+        book.update(&Office::default(), &b, 3).unwrap();
         b["criteria"] = json!("C1 | reused");
         b["revision"] = json!(2);
-        assert!(book.update(&b, 4).is_err());
+        assert!(book.update(&Office::default(), &b, 4).is_err());
         let v = &book.records[0].versions;
         assert_eq!(v.len(), 2);
         assert_eq!(v[0].criteria, "C1 | first\nC2 | second");

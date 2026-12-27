@@ -1995,7 +1995,7 @@ $("knowledgeQuery").oninput = renderDecisions;
 
 // Keep historical reads pinned across refreshes. Only the latest version can be revised.
 let designId = null, designRevision = null;
-function designEditor(item) {
+function designEditor(item,preview=false) {
   const current = item?.versions.at(-1);
   const fixed = current ? {op:"revise",id:item.id,revision:current.revision} : {op:"create"};
   const fields = [];
@@ -2007,7 +2007,13 @@ function designEditor(item) {
     field("criteria","可测验收条款","long",{limit:2000,value:current?.criteria,
       hint:"每行按「C1 | 可测条件」填写，例如「C1 | 刷新后仍能查到原需求」。编号 C1 至 C9999 不重复，共 1 至 20 条，每条最多 200 字，合计最多 2000 字。修订保留原号，删除后不得挪用旧号。"})
   );
-  if (current) fields.push(field("reason","修订理由","long",{limit:500}));
+  if (current) fields.push(field("reason",preview ? "拟变更理由" : "修订理由","long",{limit:500}));
+  if (preview) {
+    teamForm("design","预演变更影响",
+      "需求 #"+item.id+" · 第 "+current.revision+" 版。请在原文基础上填写拟议变更。仅保存评估，不改版、不派发。正式变更请另用「修订需求」并重新复核，新版不继承批准。",
+      {op:"impact",id:item.id,revision:current.revision,digest:current.baseline.digest},fields,"保存预演评估");
+    return;
+  }
   teamForm("design",current ? "修订需求 #"+item.id : "登记需求",
     current ? "来源 "+item.source+" · 基于第 "+current.revision+" 版修订，原版保留。" :
       "先按来源编号核对已有记录。登记需求不会创建工单或派发任务。",
@@ -2154,6 +2160,49 @@ function designPlan(item,version,latest) {
   }
   return panel;
 }
+function designImpactReport(item,version,canPreview) {
+  const head = group("between",el("h3","变更影响评估"));
+  const panel = group("fragment stack",head);
+  panel.id = "designImpactReport";
+  if (canPreview) {
+    const button = teamButton("预演变更影响",() => designEditor(item,true));
+    button.id = "designImpact";
+    head.append(button);
+  }
+  panel.append(el("p","预演只保存评估。正式变更须通过「修订需求」另开版本，重新复核和签认，不继承原版批准。","small"));
+  const kinds = {added:"新增",removed:"删除",changed:"改写",unchanged:"未变"};
+  function assessment(change,index) {
+    const preview = index != null;
+    const allRows = change.global || change.manual;
+    const label = preview ? "仅预演 #"+(index+1)+" · 未改版" : "正式修订";
+    const scope = "第 "+change.from+" 版 → "+(preview ? "建议" : "")+"第 "+change.to+" 版";
+    const part = group("fragment stack",
+      group("between",badge(label,preview ? "info" : "good"),el("strong",scope)),
+      fieldList(["原基线",change.baseline],["变更理由",change.reason],["需求标题",change.title]));
+    if (change.disputed) part.append(el("p","关联签认存在争议，以下引用仅供追查历史。","notice warn"));
+    if (change.strategy_changed) part.append(el("p","本版推荐方案有变化，原评估范围已扩大。","notice warn"));
+    if (allRows) part.append(el("p",(change.global ? "全局变更。" : "")+(change.manual ? "影响范围待人工核对。" : "")+
+      "请全量复核实施草案、验收步骤及证据要求。","notice warn"));
+    const detail = el("details",null,"revision");
+    detail.id = preview ? "designPreview"+index : "designRevisionImpact";
+    detail.append(el("summary",preview ? "查看预演内容" : "查看正式修订内容"),
+      evidence("需求",change.need),evidence("排除项",change.exclude),evidence("验收条款",change.criteria));
+    part.append(detail);
+    for (const row of change.rows) {
+      const check = allRows || row.affected;
+      const kind = Object.hasOwn(kinds,row.kind) ? kinds[row.kind] : "待核";
+      part.append(record(group("between",el("strong",row.clause+" · "+kind+(row.step_changed ? " · 验收或实施步骤已变" : "")),
+        badge(check ? "需复核" : "未标记影响",check ? "warn" : "")),
+        fieldList(["原条件",row.before],[preview ? "拟定条件" : "修订后条件",row.after],
+          ["原草案号",row.id],["原验收号",row.check_id],["原验收方法",row.test],["原证据要求",row.evidence])));
+    }
+    return part;
+  }
+  if (version.impact) panel.append(assessment(version.impact));
+  const changes = version.changes || [];
+  for (let i=changes.length-1;i>=0;i--) panel.append(assessment(changes[i],i));
+  return panel;
+}
 function renderDesignDetail(item) {
   const body = $("designBody");
   const history = $("designRevision");
@@ -2198,6 +2247,9 @@ function renderDesignDetail(item) {
   if (version.proposal || !version.baseline) body.append(designProposal(item,version,latest));
   if (version.disputed || version.baseline || (latest && version.proposal)) body.append(designDecision(item,version));
   if (version.plan || (latest && version.baseline && !version.disputed)) body.append(designPlan(item,version,latest));
+  const canPreview = latest && !version.disputed && version.baseline?.digest &&
+    version.plan?.baseline === version.baseline.digest;
+  if (canPreview || version.impact || version.changes?.length) body.append(designImpactReport(item,version,canPreview));
   for (const node of body.querySelectorAll("details[id]")) if (expanded.includes(node.id)) node.open = true;
 }
 function renderDesign() {
