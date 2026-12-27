@@ -331,12 +331,21 @@ body:has(dialog[open]){overflow:hidden}
     <p class="notice bad" id="network" role="alert" hidden></p>
     <section class="panel padded stack" id="pairing" aria-labelledby="pairTitle" hidden>
       <div class="between">
-        <div><h2 id="pairTitle">本机浏览器配对</h2><p>无法使用启动文件时，可由本机操作人核对编号并批准当前标签页。</p></div>
+        <div><h2 id="pairTitle">本机浏览器配对</h2><p>临时配对只保留在当前标签页。关闭标签页或服务重启后需重新配对。</p></div>
         <button class="primary" id="pairStart">配对此浏览器</button>
         <button id="pairCancel" hidden>取消配对</button>
       </div>
       <div class="row" id="pairNumber" hidden>配对编号 <code id="pairCode"></code></div>
-      <p role="status" class="small" id="pairStatus">配对凭据仅在当前标签页保留。服务重启后如凭据失效，请重新配对。</p>
+      <div class="stack tight">
+        <p>先核对本机项目和端口。生成编号后，三分钟内在工程根目录用 PowerShell 运行下方命令。将 DIR 换成私有运行目录，CODE 换成本页的 20 位编号。</p>
+        <code>./checks/pair-local.ps1 -Runtime "DIR" -Code CODE</code>
+        <p role="status" class="small" id="pairStatus"></p>
+        <small>长期入口在私有运行目录的“打开工作台.html”。浏览器可跨重启保存访问权，清除站点数据或更换凭据后需重新进入。</small>
+      </div>
+      <div class="row" id="pairDraft" hidden>
+        <small>反馈草稿仍在本页，刷新或关闭前请导出到本机。</small>
+        <button id="pairExport">导出反馈草稿</button>
+      </div>
     </section>
     <p class="notice bad" id="issue" role="alert" hidden></p>
     <p class="notice warn" id="pauseNotice" hidden></p>
@@ -679,7 +688,7 @@ body:has(dialog[open]){overflow:hidden}
   <section id="plan" aria-labelledby="planTitle" hidden>
     <div class="heading between">
       <div><h1 id="planTitle">项目清单</h1><p id="planOverview">按阶段核对历史快照中的范围、依赖和验收来源。导入清单不会派发工单。</p></div>
-      <button data-op="import" class="primary" id="import" hidden disabled>导入项目清单</button>
+      <button data-op="import" class="primary" id="import" hidden disabled>导入本版本内置快照</button>
     </div>
     <div class="panel padded stack tight" id="planActions" hidden></div>
     <div class="split">
@@ -705,14 +714,14 @@ body:has(dialog[open]){overflow:hidden}
       <div class="split pair">
         <div class="panel padded stack">
           <h2>本机服务</h2><dl id="hostFacts" class="facts"></dl>
-          <small>从启动文件进入时，浏览器会尝试在本机保留访问凭据。浏览器配对仅在当前标签页有效。凭据失效后可从私有目录重新打开工作台，或重新配对。</small>
+          <small>从私有运行目录的“打开工作台.html”进入，浏览器可保留长期访问权，直到清除站点数据或更换凭据。临时配对仅限本标签页，关闭标签页或服务重启后需重新配对。</small>
         </div>
         <div class="panel padded stack">
           <h2>服务操作</h2>
           <div>
             <div class="operation"><div><h3 id="pauseTitle">暂停派发</h3><p id="pauseHelp">保留工单和在途记录。</p></div><button id="opsToggle" data-op="pause" disabled>暂停</button></div>
             <div class="operation"><div><h3>创建备份</h3><p>备份本机项目的当前记录。</p></div><button data-op="backup" disabled>备份</button></div>
-            <div class="operation"><div><h3>重启服务</h3><p>重启后本页自动重连。</p></div><button data-op="restart" disabled>重启</button></div>
+            <div class="operation"><div><h3>重启服务</h3><p>本页会尝试重连。临时配对将失效，请保留本页重新配对。</p></div><button data-op="restart" disabled>重启</button></div>
             <div class="operation"><div><h3>安全停止</h3><p>停止后须从原启动入口重新启动。</p></div><button data-op="stop" class="danger" disabled>安全停止</button></div>
             <p class="notice warn" id="busyNotice" hidden>有操作在途或待核。请等当前步骤结束并核清结果，再重启或停止。</p>
           </div>
@@ -1189,7 +1198,12 @@ function renderPlan(resetPhases=false) {
       text("planOverview","按阶段核对历史快照中的范围、依赖和验收来源。导入清单不会派发工单。");
     }
   }
-  if (portfolio) text("planOverview","历史快照 "+state.backlog.length+" 项 · 清单共 "+data.length+" 项 · 仅明确关联的目标计入进度。关联不会派发任务。");
+  if (portfolio) {
+    const source=portfolio.snapshot;
+    text("planOverview","历史快照 "+state.backlog.length+" 项 · 增量 "+(source?.incremental??data.length-state.backlog.length)+
+      " 项 · 清单共 "+data.length+" 项。仅明确关联的目标计入进度。关联不会派发任务。"+
+      (source ? " 本版内置来源 "+source.source+" · v"+source.version+" · "+source.total+" 项。" : ""));
+  }
   const query = $("planSearch").value.trim().toLowerCase();
   const number=ticketNumber(query);
   const groupId=state.items.find(j=>j.id===number)?.group;
@@ -1202,7 +1216,7 @@ function renderPlan(resetPhases=false) {
   replaceList("plan",rows.map(row => listButton(row.id,row.title,el("span",names[row.progress] || row.phase,"tag info"),row.phase,row.id === chosen,
     () => { chosen = row.id; renderPlan(); showDetail("plan"); })),data.length ? "没有符合条件的条目" : "暂无项目清单");
   if (!item) {
-    const empty = state.mode === "selfhost" ? "从本机项目目录导入清单后，即可按阶段查看条目。" : "试运行模式不导入项目清单。";
+    const empty = state.mode === "selfhost" ? "可导入本版本内置的历史清单快照。" : "试运行模式不导入项目清单。";
     $("planDetail").replaceChildren(el("p",rows.length ? "请从匹配结果中选择一项。" : data.length ? "请调整阶段或搜索词。" : empty,"empty"));
     return;
   }
@@ -1319,7 +1333,8 @@ function hasPendingWork() {
     state?.team?.gateway?.codex?.pending != null || state?.items.some(row => row.state === "uncertain");
 }
 function connection() {
-  const label = stopped ? "已停止" : restarting ? "重启中" : !online ? "未连接" :
+  const label = stopped ? "已停止" : pairing ? "配对中" : denied ? "访问失效" : restarting ? "重启中" :
+    !online ? (access ? "未连接" : "待配对") :
     state.paused ? "已暂停" : state.busy ? "执行中" : "已连接";
   $("connection").className = "tag " + (!online || state.paused ? "warn" : "good");
   text("connectionText",label);
@@ -1339,10 +1354,13 @@ function connection() {
   if (codex && (codex.pending != null || codex.cooldown*1000 > Date.now())) $("codexBudget").disabled = true;
   if ($("permitPanel")) updatePermitControls();
   $("teamSubmit").disabled = !online || !state?.team || sending || ($("teamDialog").open && !!edit?.locked);
+  updateCommandControls();
   $("teamCancel").disabled = sending;
   $("refresh").disabled = sending || Boolean(pairing);
   $("reconnect").disabled = sending || Boolean(pairing);
   show("pairing",!access || denied);
+  show("pairDraft",denied);
+  text("pairStart",denied ? "重新配对此浏览器" : "配对此浏览器");
 }
 function update(snapshot) {
   const {token:nextToken,...data} = snapshot;
@@ -1373,7 +1391,6 @@ function update(snapshot) {
   if (JSON.stringify(before) !== JSON.stringify(data)) renderHost();
   connection();
 }
-const openLauncher = "请从私有运行目录中的“打开工作台.html”进入，或配对此浏览器。";
 let timer,reading,denied = false;
 let pairing = null;
 const hex = bytes => Array.from(bytes,b => b.toString(16).padStart(2,"0")).join("");
@@ -1411,7 +1428,7 @@ async function pollPair(active) {
     access = data.access;
     try { window.sessionStorage.setItem(accessName,access); } catch { /* Keep this session in memory. */ }
     denied = false;
-    finishPairing("如凭据失效，请重新配对。");
+    finishPairing("");
     readStatus();
   } catch {
     if (active === pairing) finishPairing("配对未完成。请核对本机服务状态后重新配对。");
@@ -1434,18 +1451,21 @@ $("pairStart").onclick = async () => {
     if (active !== pairing) return;
     text("pairCode",hex(new Uint8Array(digest)).slice(0,20));
     show("pairNumber",true);
-    text("pairStatus","请在本机核对上方编号后批准。等待最多三分钟，配对凭据仅在本标签页保留。");
+    text("pairStatus","请在本机核对并批准上方编号。请保持本页打开，核准后一分钟内自动领取。");
     pollPair(active);
   } catch {
     if (active === pairing) finishPairing("浏览器未能生成配对编号。请使用本机启动文件。");
   }
 };
 $("pairCancel").onclick = () => finishPairing("配对已取消。重新配对会生成新的编号。");
+$("pairExport").onclick = () => $("download").click();
 function disconnected(reason) {
   online = false;
+  if (denied && ($("modal").open || $("teamDialog").open))
+    reason += " 请先复制表单内容，取消后在本页重新配对。";
   notice("network",reason+(state ? " 下方是上次读取的状态，仅供核对。" : ""));
   if (!state) {
-    text("workTitle","无法连接本机服务");
+    text("workTitle",!access || denied ? "请先取得本机访问权" : "无法连接本机服务");
     text("counts","连接恢复前，工单和维护操作不可用。");
   }
   if ($("modal").open && !sending) notice("commandError",reason);
@@ -1460,7 +1480,7 @@ async function readStatus() {
   if (sending || reading || pairing) return;
   clearTimeout(timer);
   if (!access) {
-    disconnected("缺少本机访问凭据。"+openLauncher);
+    disconnected("请配对此浏览器，或使用本机长期入口。");
     return;
   }
   stopped = false;
@@ -1472,9 +1492,11 @@ async function readStatus() {
     const reply = await fetch("/api/status",{
       headers:{"X-Workflow-Access":access},cache:"no-store",redirect:"error",signal:controller.signal
     });
+    if (reading !== controller) return;
+    if (!reply.ok) restarting = false;
     if (reply.status === 403) {
       denied = true;
-      disconnected("本机访问凭据已失效。"+openLauncher);
+      disconnected("本机服务已响应，但本页访问已失效（403）。请在本页重新配对，无需重启或重交表单。");
       return;
     }
     if (!reply.ok) {
@@ -1486,7 +1508,8 @@ async function readStatus() {
     if (reading === controller) update(data);
   } catch {
     if (reading === controller) {
-      disconnected(restarting ? "正在等待服务重启，本页会自动重连。" : "未能读取本机服务。请确认服务已启动，本页会自动重连。");
+      restarting = false;
+      disconnected("本机服务不可达。请核对服务状态和端口，本页会继续尝试连接。");
     }
   } finally {
     clearTimeout(timeout);
@@ -1510,21 +1533,44 @@ const operations = {
   pause: ["暂停派发","暂停本机项目的后续派发。已开始的操作仍须核对结果。","确认暂停"],
   resume: ["恢复派发","恢复后，已批准的排队项可继续执行。","确认恢复"],
   backup: ["创建备份","将当前项目记录备份到本机，完成后可在运行维护页核对。","确认备份"],
-  restart: ["重启服务","本机服务将短暂中断，本页会在同一地址自动重连。","确认重启"],
+  restart: ["重启服务","本机服务将短暂中断。临时配对将失效，请保留本页重新配对。长期入口会尝试自动重连。","确认重启"],
   stop: ["安全停止","服务停止后不能从本页面启动。请通过原启动入口重新启动，再回来重连。","确认停止"],
-  import: ["导入项目清单","从固定项目目录导入阶段、依赖、验收编号和来源。仅登记清单，不启动执行。","确认导入"]
+  import: ["导入本版本内置快照","只登记阶段、依赖、验收编号和来源。不扫描工程目录，不建单、不授权、不派发。","确认导入"]
 };
 const lengths = {title:120,detail:4000,reason:1000};
+function previewParts(text) {
+  const items = [];
+  const duplicates = [];
+  const seen = new Set();
+
+  text.split(/\r\n|\r|\n/).forEach((line, index) => {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("- ")) return;
+
+    const item = trimmed.slice(2).trim();
+    if (seen.has(item)) {
+      duplicates.push(index + 1);
+    } else {
+      seen.add(item);
+      items.push(item);
+    }
+  });
+
+  return { items, duplicates };
+}
 function checkFields() {
-  const tasks = $("detail").value.split(/\r?\n/).filter(line => line.trim().startsWith("- ")).length;
+  const {items,duplicates}=previewParts($("detail").value);
+  const tasks=items.length;
+  const merged=duplicates.length ? "已合并重复子项 "+duplicates.length+" 条（原第 "+
+    duplicates.slice(0,8).join("、")+(duplicates.length>8?" 等":"")+" 行） · " : "";
   for (const [id,limit] of Object.entries(lengths)) {
     const input = $(id);
     const count = Array.from(input.value).length;
-    const extra = id === "detail" ? "预计 "+(tasks || 1)+" 项 · " : "";
+    const extra = id === "detail" ? "预计 "+(tasks || 1)+" 项 · "+merged : "";
     text(id+"Count",extra+count+" / "+limit);
     const message = !input.value.trim() ? "请填写此项。" :
       count > limit ? "请将内容缩短到 "+limit+" 字以内。" :
-      id === "detail" && tasks > 5 ? "每次最多五项。" : "";
+      id === "detail" && tasks > 5 ? "合并重复子项后每次最多五项。" : "";
     input.setCustomValidity(input.required ? message : "");
   }
 }
@@ -1539,7 +1585,10 @@ function openCommand(op) {
   text("dialogTitle",title);
   const ref = item ? "#"+item.id+" · "+item.title+" · 第 "+item.attempt+" 次执行\n" : "";
   const extra = op === "return" ? (item.checks ? "本次退回后等待你批准重试。" : "首次退回会自动修订并再次独验，可能使用账号额度。") : "";
-  text("description",ref+description+extra);
+  const source=state.team?.portfolio?.snapshot;
+  const preview = op==="import" && source ? "v"+source.version+" · "+source.source+
+    " · 共 "+source.total+" 项 · 新增 "+source.added+" 项 · 已存在 "+source.existing+" 项。当前增量 "+source.incremental+" 项另计。\n" : "";
+  text("description",preview+ref+description+extra);
   const create = op === "new";
   show("newFields",create);
   show("reasonField",Boolean(reason));
@@ -1583,8 +1632,8 @@ const receipts = {
   new:"工单已批准，正在读取最新进度。",accept:"已接受本次结果。",return:"已退回，请核对工单状态。",
   recover:"已提交核对依据，请查看原工单的最新状态。",retry:"已批准重试。",pause:"已暂停新派发。",
   split:"旧反例已分列。工单仍待核对。",
-  resume:"已恢复派发。",backup:"已创建备份，可在运行维护页核对。",import:"已导入项目清单。",
-  restart:"已提交重启，等待本机服务恢复。",stop:"已提交安全停止。"
+  resume:"已恢复派发。",backup:"已创建备份，可在运行维护页核对。",import:"已导入本版内置快照，未派发工单。",
+  restart:"已提交重启请求。",stop:"已提交安全停止。"
 };
 $("command").onsubmit = async event => {
   event.preventDefault();
@@ -1611,10 +1660,7 @@ $("command").onsubmit = async event => {
   try {
     const response = await post("/api/command",body,controller.signal);
     if (response.status === 403) {
-      denied = true;
-      const reason = "凭据已失效。"+openLauncher;
-      disconnected(reason);
-      notice("commandError",reason);
+      notice("commandError","操作未获准。请先复制填写内容，取消后核对访问权和最新状态。");
       return;
     }
     const reply = await response.json();
@@ -1797,6 +1843,10 @@ $("teamForm").onsubmit = async event => {
   const {area,expected,fixed,fields} = edit;
   const ag = area === "seat" && fixed.actor === AG_ACTOR;
   const conversation = area === "command_center" && Object.hasOwn(commandKinds,fixed.op);
+  if (conversation && fixed.op !== "ask" && commandHold()) {
+    updateCommandControls();
+    return;
+  }
   const currentAG = state.team?.gateway?.antigravity;
   if (token !== edit.token || state.team?.version !== expected ||
       (ag && (!validAGGuard(currentAG) || currentAG.guard !== fixed.guard ||
@@ -1841,8 +1891,8 @@ $("teamForm").onsubmit = async event => {
   try {
     const reply = await post(seat ? "/api/seat" : "/api/team",data,controller.signal);
     if (reply.status === 403) {
-      $("teamDialog").close();
-      result("操作未获准。请检查主控权限和当前连接。","warn");
+      edit.locked = true;
+      notice("teamError","操作未获准。请先复制填写内容，取消后核对访问权和最新状态。");
       return;
     }
     const response = await reply.json();
@@ -1859,6 +1909,8 @@ $("teamForm").onsubmit = async event => {
         result("操作冲突。"+message+" 请核对刷新后的记录再操作。","warn");
       } else {
         notice("teamError",message);
+        if (conversation && body.op !== "ask" && reply.status === 409)
+          offerCommandOrder(body,message);
         $("teamError").scrollIntoView({block:"nearest"});
       }
       return;
@@ -1907,8 +1959,50 @@ $("teamForm").onsubmit = async event => {
 // Command history is scoped to one original order. Polling never rebuilds an open form.
 let commandJob = null;
 const commandKinds = {ask:"本机提问",analysis:"独立分析",task:"指令转工单"};
+function commandHold() {
+  if (state.paused) return "派发已暂停。草稿保留在此处，仍可在指挥页本机提问。";
+  if (edit.token !== token || edit.expected !== state.team?.version)
+    return "原单或协作版本已变。请先复制草稿，关闭后核对原单和最新材料。";
+  return "";
+}
+function updateCommandControls() {
+  if (state?.paused) $("commandAnalyze").disabled = $("commandTask").disabled = true;
+  if (!$("teamDialog").open || !$("commandHold")) return;
+  const hold = commandHold();
+  notice("commandHold",hold);
+  if (hold) {
+    $("teamSubmit").disabled = true;
+    if ($("commandDuplicate")) notice("teamError","");
+  } else if ($("commandDuplicate")) $("teamSubmit").disabled = true;
+}
+function offerCommandOrder(body,message) {
+  const match = /^已有同一事项，查看关联原单 #([1-9][0-9]*)$/.exec(message);
+  if (!match || !Number.isSafeInteger(+match[1])) return;
+  const id = Number(match[1]), draft = edit;
+  function currentOrder() {
+    if (!online || edit !== draft || commandHold() || !state.items.some(j=>j.id===body.job) ||
+        draft.fields.some(f=>f.input.value.trim() !== String(body[f.name]))) return;
+    const order = state.items.find(j=>j.id===id);
+    if (!order) return;
+    const same = body.op === "task" ? order.detail === body.text :
+      order.detail.startsWith("分析本工程原单 #"+body.job+" ") && order.detail.endsWith("\n本次问题："+body.text);
+    if (same) return order;
+  }
+  if (!currentOrder()) return;
+  const open = el("button","查看关联原单 #"+id);
+  open.type = "button";
+  open.id = "commandDuplicate";
+  open.onclick = () => {
+    const order = currentOrder();
+    if (!order) return notice("teamError","草稿或原单已变，请保留草稿并核对原件。");
+    $("teamDialog").close();
+    jumpToOrder(order);
+  };
+  $("teamError").replaceChildren("已有同一事项，",open);
+}
 function commandDialog(op) {
   const snapshot = state;
+  if (op !== "ask" && snapshot.paused) return;
   if (!snapshot.team?.command_center || !snapshot.items.some(row => row.id === commandJob)) return;
   const lead = {
     ask:"可直接追问，例如“现在进展如何？”或“为什么阻塞？”。答复依据本机当前记录，不调用模型。",
@@ -1922,6 +2016,19 @@ function commandDialog(op) {
   teamForm("command_center",commandKinds[op],lead[op],{op},fields,
     {ask:"本机查答",analysis:"确认建立分析单",task:"确认转工单"}[op]);
   if (!job.input) return;
+  if (op !== "ask") {
+    const hold = el("p",null,"notice warn wide");
+    hold.id = "commandHold";
+    hold.setAttribute("role","status");
+    $("teamFields").append(hold);
+    for (const {input} of fields) input.addEventListener("input",()=>{
+      if ($("commandDuplicate")) {
+        notice("teamError","");
+        connection();
+      }
+    });
+  }
+  connection();
   const context = group("stack tight small");
   context.id = "commandContext";
   context.tabIndex = 0;

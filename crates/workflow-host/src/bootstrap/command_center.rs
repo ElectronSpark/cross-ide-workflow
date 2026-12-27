@@ -252,6 +252,47 @@ fn answer(j: &Job, q: &str, progress: &str) -> String {
     .to_owned()
 }
 
+// A recorded conversion identifies its own order, even after more local questions.
+// Without that link, design_order also rejects identical material under a new title.
+fn prior_order(
+    c: &Center,
+    s: &Office,
+    job: u64,
+    kind: &str,
+    text: &str,
+    detail: &str,
+) -> R<Option<u64>> {
+    let conflict = "既有工单关联缺失或不唯一，请保留草稿并核对原件";
+    let question = text.replace("\r\n", "\n");
+    let mut turns = c.turns.iter().filter(|t| {
+        t["job"] == job
+            && t["kind"] == kind
+            && t["text"]
+                .as_str()
+                .is_some_and(|v| v.replace("\r\n", "\n") == question)
+    });
+    if let Some(turn) = turns.next() {
+        let id = turn["linked"].as_u64().ok_or(conflict)?;
+        let item = s.items.iter().find(|i| i.id == id).ok_or(conflict)?;
+        let matches = if kind == "analysis" {
+            item.title == format!("独立分析 · #{job}")
+                && item.detail.ends_with(&format!("\n本次问题：{question}"))
+        } else {
+            item.detail == detail
+        };
+        if !matches || turns.any(|t| t["linked"] != id) {
+            return Err(conflict.into());
+        }
+        return Ok(Some(id));
+    }
+    let mut orders = s.items.iter().filter(|i| i.detail == detail);
+    let first = orders.next().map(|i| i.id);
+    if orders.next().is_some() {
+        return Err(conflict.into());
+    }
+    Ok(first)
+}
+
 fn converse(c: &mut Center, s: &mut Office, b: &Value, next: &Value) -> R<Value> {
     let job = b["job"].as_u64().ok_or("请明确工单号")?;
     let j = s
@@ -294,14 +335,9 @@ fn converse(c: &mut Center, s: &mut Office, b: &Value, next: &Value) -> R<Value>
             } else {
                 (field(b, "title", 120)?, text.clone())
             };
-            if c.turns
-                .iter()
-                .any(|t| t["job"] == job && t["kind"] == kind && t["text"] == text)
-                || s.items
-                    .iter()
-                    .any(|i| i.title == title && i.detail == detail)
-            {
-                return Err("已有同一事项，查看关联原单".into());
+            let detail = detail.replace("\r\n", "\n");
+            if let Some(id) = prior_order(c, s, job, kind, &text, &detail)? {
+                return Err(format!("已有同一事项，查看关联原单 #{id}"));
             }
             let linked = engine::design_order(s, title, &detail)?;
             (
@@ -375,6 +411,26 @@ fn save(tx: &mut dyn Tx, c: &mut Center) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ambiguous_material_requires_an_intact_conversion_link() {
+        let mut state = Office::default();
+        for id in 1..=2 {
+            state.items.push(Job {
+                id,
+                detail: "same".into(),
+                ..Default::default()
+            });
+        }
+        let mut c = Center::default();
+        let lookup = |c: &Center| prior_order(c, &state, 1, "task", "same", "same");
+        assert!(lookup(&c).is_err());
+        c.turns
+            .push(json!({"kind":"task","job":1,"text":"same","linked":2}));
+        assert_eq!(lookup(&c).unwrap(), Some(2));
+        c.turns[0]["linked"] = json!(3);
+        assert!(lookup(&c).is_err());
+    }
+
     #[test]
     fn asking_is_not_approval() {
         assert_eq!(query_kind("为什么不能查看结果"), "block");

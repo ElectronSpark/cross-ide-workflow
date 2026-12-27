@@ -783,9 +783,7 @@ pub(super) fn command(home: &Path, cfg: &Config, db: &SqliteLedger, bytes: &[u8]
         match d.op.as_str() {
             "new" => enqueue(&mut s, &d)?,
             "import" if cfg.mode == "selfhost" && s.backlog.is_empty() => {
-                s.backlog =
-                    serde_json::from_str(include_str!("../../../../docs/design/bootstrap.json"))
-                        .map_err(|_| Error::InvalidData)?;
+                s.backlog = super::portfolio::snapshot()?.to_vec();
                 s.log(format!("只读导入项目清单 {} 项 · 未派发", s.backlog.len()))
             }
             "backup" => s.log("申请当前水位备份，结果见最近备份"),

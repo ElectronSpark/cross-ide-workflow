@@ -31,6 +31,19 @@ def check_advice(p, job, kind, question):
     return advice
 
 
+def check_duplicate(p, original, op, **fields):
+    before = p.status()
+    cmd = request(p, 'command_center', op, **fields)
+    for _ in range(2):
+        reply = p.call('team', cmd, want=409)
+        assert reply['error'] == f'已有同一事项，查看关联原单 #{original}'
+    after = p.status()
+    assert before['items'] == after['items']
+    assert before['team']['version'] == after['team']['version']
+    assert before['team']['command_center'] == after['team']['command_center']
+    assert not after['team']['gateway']['codex']['used']
+
+
 def check(p):
     assert not center(p)['turns']
     assert len(p.status()['team']['portfolio']['rows'])>=21
@@ -49,17 +62,26 @@ def check(p):
     post(p,'ask',job=1,text='目标和要求')
     assert 'rename ONLY' in center(p)['turns'][-1]['answer']
     assert len(p.status()['items'])==1
+    stale = request(p, 'command_center', 'task', job=1, text='run', title='new')
     p.action('pause')
     assert not any(r['active'] for r in center(p)['requests'])
     assert center(p)['next']['1']['kind'] == 'paused'
+    assert '版本冲突' in p.call('team', stale, want=409)['error']
     post(p,'task',409,job=1,text='run',title='new')
+    post(p,'analysis',409,job=1,text='compare')
+    assert len(p.status()['items']) == 1 and len(center(p)['turns']) == 2
+    check_advice(p, 1, 'paused', '暂停时为什么卡住？')
     p.action('resume')
     post(p,'analysis',job=1,text='compare')
-    post(p,'analysis',409,job=1,text='compare')
+    post(p, 'ask', job=1, text='最近结果？')
+    check_duplicate(p, 2, 'analysis', job=1, text='compare')
     q=p.status()['items'][-1]
     assert q['id']==2 and '为什么卡住' in q['detail'] and 'rename ONLY' not in q['detail']
-    post(p,'task',job=1,text='fresh goal',title='goal')
+    post(p,'task',job=1,text='fresh goal\r\nonly',title='goal')
     assert len(p.status()['items'])==3 and center(p)['turns'][-1]['linked']==3
+    check_duplicate(p, 3, 'task', job=1, title='goal', text='fresh goal\nonly')
+    check_duplicate(p, 3, 'task', job=2, title='renamed', text='fresh goal\r\nonly')
+    print('S78D-08: pause and stale writes blocked, local query, original #2/#3, unchanged replay')
     assert not p.status()['team']['gateway']['codex']['used']
     rows=center(p)['requests']
     assert len(rows)==3 and rows[0]==first and len({r['key'] for r in rows})==3

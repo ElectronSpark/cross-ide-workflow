@@ -57,6 +57,16 @@ fn plan_progress(phase: &str, goals: &[&serde_json::Value]) -> &'static str {
     }
 }
 
+// The preview and import share one immutable source. No workspace file is read.
+pub(super) fn snapshot() -> Result<&'static [Value], Error> {
+    static ROWS: std::sync::OnceLock<Option<Vec<Value>>> = std::sync::OnceLock::new();
+    ROWS.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../../docs/design/bootstrap.json")).ok()
+    })
+    .as_deref()
+    .ok_or(Error::InvalidData)
+}
+
 fn catalog(s: &Office) -> Vec<Value> {
     let mut rows = s.backlog.clone();
     let extra: Vec<Value> = serde_json::from_str(include_str!("../../../../docs/design/s7.json"))
@@ -142,14 +152,35 @@ pub(super) fn view(tx: &dyn Tx, s: &Office, board: &Value) -> Result<Value, Erro
         .filter_map(|g| g["group"].as_u64())
         .filter(|g| !linked.contains(g))
         .collect();
+    let built_in = snapshot()?;
+    let existing = built_in
+        .iter()
+        .filter(|r| rows.iter().any(|row| row["id"] == r["id"]))
+        .count();
     Ok(
-        json!({"rows":rows,"unlinked":unlinked,"unfinished":s.items.iter().filter(|j|j.state!="done").count()}),
+        json!({"rows":rows,"unlinked":unlinked,"unfinished":s.items.iter().filter(|j|j.state!="done").count(),
+        "snapshot":{"source":"docs/design/bootstrap.json","version":BUILD,
+            "total":built_in.len(),"existing":existing,"added":if s.backlog.is_empty() {built_in.len()-existing} else {0},
+            "incremental":rows.len()-s.backlog.len()}}),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn embedded_snapshot_has_distinct_ids_and_no_incremental_overlap() {
+        let snapshot = snapshot().unwrap();
+        let ids: BTreeSet<_> = snapshot.iter().map(|r| r["id"].as_str().unwrap()).collect();
+        assert_eq!(ids.len(), snapshot.len());
+        assert_eq!(snapshot.len(), 40);
+        assert!(
+            catalog(&Office::default())
+                .iter()
+                .all(|r| !ids.contains(r["id"].as_str().unwrap()))
+        );
+    }
+
     #[test]
     fn status_needs_consistent_goal_evidence() {
         let signed = json!({"closed":true,"closable":true,"integrated":true});
