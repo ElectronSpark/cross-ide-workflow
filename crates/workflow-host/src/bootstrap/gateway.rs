@@ -50,6 +50,10 @@ pub(super) struct Budget {
     evidence: String,
     #[serde(default)]
     groups: BTreeSet<u64>,
+    // Membership is always checked against groups. Preserve the approved
+    // prefix for audit and narrowing, including after a group is signed off.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    scope_order: Vec<u64>,
     #[serde(default)]
     pending_group: Option<u64>,
     #[serde(default)]
@@ -68,6 +72,18 @@ impl Budget {
     }
     pub(super) fn pending(&self) -> Option<u64> {
         self.pending
+    }
+    pub(super) fn order_locked(&self, epoch: &str) -> bool {
+        self.pending.is_some()
+            || self.pending_group.is_some()
+            || (self.same_epoch(epoch) && self.until > now() && self.recorded_scope().is_some())
+    }
+    pub(super) fn scope_groups(&self) -> Vec<u64> {
+        if self.scope_order.is_empty() {
+            self.groups.iter().copied().collect()
+        } else {
+            self.scope_order.clone()
+        }
     }
 
     pub(super) fn grant_reason(&self, epoch: &str, at: u64, group: Option<u64>) -> &'static str {
@@ -100,6 +116,16 @@ impl Budget {
         self.reason(epoch, Some(group)).is_empty()
     }
     pub fn apply(&mut self, b: &Value, epoch: &str, at: u64, unfinished: &[u64]) -> R<Value> {
+        self.apply_in_order(b, epoch, at, unfinished, false)
+    }
+    pub(super) fn apply_in_order(
+        &mut self,
+        b: &Value,
+        epoch: &str,
+        at: u64,
+        unfinished: &[u64],
+        ordered: bool,
+    ) -> R<Value> {
         let change: Change = serde_json::from_value(b.clone()).map_err(|_| "通道字段无效")?;
         let next = self.version.checked_add(1).ok_or("通道版本已耗尽")?;
         match change {
@@ -145,11 +171,15 @@ impl Budget {
                 {
                     return Err("请指定未完成的目标编号，不能留空或重复".into());
                 }
+                if ordered && !unfinished.starts_with(&selected) {
+                    return Err("请按当前目标顺序从队首连续核准".into());
+                }
                 self.remaining = Some(limit);
                 self.epoch = epoch.into();
                 self.until = until;
                 self.evidence = evidence.to_owned();
                 self.groups = scope;
+                self.scope_order = if ordered { selected } else { Vec::new() };
                 self.retry_left = u8::from(retry_unstarted);
             }
         }
@@ -218,7 +248,7 @@ impl Budget {
         let reason = self.reason(epoch, group);
         json!({"same_epoch":self.same_epoch(epoch),"enabled":reason.is_empty()&&!paused,"reason":if paused{"已暂停新派发"}else{reason},
           "pending":self.pending,"until":self.until,"remaining":self.remaining,"used":self.used,
-          "groups":self.groups,"retry_left":self.retry_left,
+          "groups":self.scope_groups(),"retry_left":self.retry_left,
           "failures":self.failures,"version":self.version,"cooldown":self.cooldown})
     }
 }
@@ -257,6 +287,57 @@ mod tests {
 
     fn grant(version: u64, limit: u64) -> Value {
         json!({"op":"codex_budget","version":version,"limit":limit,"until":now()+300,"evidence":"verified"})
+    }
+
+    #[test]
+    fn only_explicit_plans_change_legacy_scope_and_default_head() {
+        let mut gate = Budget::default();
+        let mut req = grant(0, 3);
+        req["groups"] = json!([4, 1]);
+        gate.apply(&req, "a", now(), &[1, 3, 4]).unwrap();
+        assert_eq!(gate.scope_groups(), [1, 4]);
+        let old = json!(gate);
+        assert!(old.get("scope_order").is_none());
+        let mut gate: Budget = serde_json::from_value(old).unwrap();
+        assert!(gate.order_locked("a"));
+        assert!(!gate.order_locked("b"));
+        let order = [4, 1, 3];
+        let before = gate.clone();
+        for bad in [
+            json!([1]),
+            json!([1, 4]),
+            json!([4, 3]),
+            json!([4, 4]),
+            json!([]),
+        ] {
+            let mut invalid = grant(1, 3);
+            invalid["groups"] = bad;
+            assert!(
+                gate.apply_in_order(&invalid, "b", now(), &order, true)
+                    .is_err()
+            );
+            assert_eq!(gate, before);
+        }
+        gate.apply_in_order(&grant(1, 3), "b", now(), &order, true)
+            .unwrap();
+        assert_eq!(gate.scope_groups(), [4]);
+        req["version"] = json!(2);
+        gate.apply_in_order(&req, "b", now(), &order, true).unwrap();
+        let mut gate: Budget = serde_json::from_value(json!(gate)).unwrap();
+        assert_eq!(gate.view("b", false, Some(4))["groups"], json!([4, 1]));
+        assert!(!gate.ready_for("b", 3));
+        gate.reserve_for(8, "b", 4).unwrap();
+        assert!(gate.order_locked("c"));
+        let stop = json!({"op":"codex_stop", "version":gate.version});
+        gate.apply(&stop, "c", now(), &[]).unwrap();
+        assert!(gate.order_locked("c"));
+        gate.settle(8, true).unwrap();
+        assert!(!gate.order_locked("b"));
+        gate.apply(&grant(gate.version, 1), "b", now(), &[1, 3, 4])
+            .unwrap();
+        assert_eq!(gate.scope_groups(), [1]);
+        gate.until = now();
+        assert!(!gate.order_locked("b"));
     }
 
     #[test]

@@ -101,6 +101,10 @@ struct Center {
 }
 
 // Inspect the original JSON before Value can discard duplicate fields.
+pub(super) fn order_audit_ok(tx: &dyn Tx) -> Result<bool, Error> {
+    audit::valid(tx, &load(tx)?)
+}
+
 pub(super) fn check_call(bytes: &[u8]) -> R<()> {
     #[derive(Deserialize)]
     struct Envelope {

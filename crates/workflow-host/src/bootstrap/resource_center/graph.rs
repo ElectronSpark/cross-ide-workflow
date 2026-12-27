@@ -40,13 +40,13 @@ fn find_job(s: &Office, id: u64) -> Option<&Job> {
 }
 
 #[derive(Serialize)]
-pub(super) struct ScopeConflict<'a> {
+pub(super) struct ScopeConflict {
     pub(super) path: Vec<u64>,
     pub(super) barrier: u64,
-    groups: &'a BTreeSet<u64>,
+    groups: Vec<u64>,
 }
 
-impl ScopeConflict<'_> {
+impl ScopeConflict {
     pub(super) fn explanation(&self) -> String {
         let path = self
             .path
@@ -119,29 +119,38 @@ impl Center {
         None
     }
 
-    pub(super) fn scope_conflict<'a>(
+    pub(super) fn scope_conflict(
         &self,
         s: &Office,
-        budget: &'a gateway::Budget,
+        budget: &gateway::Budget,
         edit: Option<(u64, &[u64])>,
-    ) -> Option<ScopeConflict<'a>> {
+    ) -> Option<ScopeConflict> {
         let groups = budget.recorded_scope()?;
-        let gap = s
-            .items
+        let order = s.ordered_indices();
+        let gap = order
             .iter()
+            .map(|&i| &s.items[i])
             .position(|j| j.state != "done" && !groups.contains(&j.group))?;
         // Waiting for an unapproved prerequisite is normal. The contradiction
         // is an approved prerequisite stranded *behind* the unapproved group.
-        let prefix = s.items[..gap]
+        let prefix = order[..gap]
             .iter()
+            .map(|&i| &s.items[i])
             .filter(|j| j.state != "done")
             .map(|j| j.id);
-        let beyond = |id| {
-            id > s.items[gap].id
-                && find_job(s, id).is_some_and(|j| {
-                    !matches!(j.state.as_str(), "done" | "acceptance") && groups.contains(&j.group)
-                })
-        };
+        // Job numbers are durable identities, not positions in the plan.
+        let stranded: BTreeSet<_> = order[gap + 1..]
+            .iter()
+            .map(|&i| &s.items[i])
+            .filter(|j| {
+                !matches!(j.state.as_str(), "done" | "acceptance") && groups.contains(&j.group)
+            })
+            .map(|j| j.id)
+            .collect();
+        if stranded.is_empty() {
+            return None;
+        }
+        let beyond = |id| stranded.contains(&id);
         let path = if let Some((job, prior)) = edit {
             // Only a path through an added edge can be new. A legacy conflict
             // must not prevent removing a link or repairing it in stages.
@@ -157,8 +166,8 @@ impl Center {
         };
         Some(ScopeConflict {
             path,
-            barrier: s.items[gap].group,
-            groups,
+            barrier: s.items[order[gap]].group,
+            groups: budget.scope_groups(),
         })
     }
 
@@ -200,16 +209,33 @@ impl Center {
                 .collect::<Vec<_>>()
                 .join(" → ");
             Some(format!("等待关系成环 {path}"))
-        } else if let Some(head) = s.items.iter().find(|j| j.state != "done")
-            && s.native
-                .grant_reason(epoch, now(), Some(head.group))
-                .is_empty()
+        } else if let Some(&head) = s.unfinished_groups().first()
+            && s.native.grant_reason(epoch, now(), Some(head)).is_empty()
         {
             self.scope_conflict(s, &s.native, Some((job, &prior)))
                 .map(|c| c.explanation())
         } else {
             None
         };
+        // A dependency added after a plan change must respect the same
+        // sequence as a dependency present when the plan was approved.
+        // Keep removals possible even if a restored link is inconsistent.
+        let error = error.or_else(|| {
+            if !s.has_order() {
+                return None;
+            }
+            s.ordered_indices()
+                .into_iter()
+                .rev()
+                .map(|i| &s.items[i])
+                .take_while(|p| p.id != job)
+                .find(|p| {
+                    p.state != "done"
+                        && after.binary_search(&p.id).is_ok()
+                        && prior.binary_search(&p.id).is_err()
+                })
+                .map(|p| format!("前置 #{} 排在工单 #{job} 之后，请先核对目标顺序", p.id))
+        });
         if let Some(error) = error {
             if let Some(prior) = old {
                 self.links.insert(job, prior);
@@ -323,6 +349,97 @@ mod tests {
                 .collect(),
             ..Office::default()
         }
+    }
+
+    #[test]
+    fn gap_and_edit_checks_use_plan_positions_even_when_job_numbers_decrease() {
+        let mut s = office();
+        s.test_order(vec![4, 3, 1]);
+        let mut c = Center::default();
+        // A restored non-prefix grant still needs an explanation. The
+        // unapproved barrier is #3, even though #1 has the lowest job id.
+        let grant = json!({"op":"codex_budget","version":0,"groups":[1,4],
+            "limit":9,"until":now()+300,"evidence":"isolated"});
+        s.native.apply(&grant, "e", now(), &[1, 3, 4]).unwrap();
+        let denied = c
+            .depend(&s, 4, vec![1], "new edge".into(), "e")
+            .unwrap_err();
+        assert!(denied.contains("#4 等 #1，目标 3 未批"));
+        assert!(c.links.is_empty());
+        c.links.insert(4, vec![1]);
+        let (rows, _) = c.panel(&s, "e", now());
+        assert_eq!(rows[0]["job"], 4);
+        assert_eq!(rows[0]["scope_conflict"]["path"], json!([4, 1]));
+        assert_eq!(rows[1]["job"], 3);
+        assert_eq!(rows[2]["job"], 1);
+        assert_eq!(rows[2]["scope_conflict"]["barrier"], 3);
+        assert_eq!(rows[3]["after"], json!([1]));
+        assert_eq!(c.choose(&s, "e"), Some(3));
+        assert!(!c.eligible(&s, &s.items[3], "e", now()));
+        c.depend(&s, 4, vec![], "remove".into(), "e").unwrap();
+        assert!(c.scope_conflict(&s, &s.native, None).is_none());
+    }
+
+    #[test]
+    fn new_prerequisites_must_follow_the_plan_but_removals_can_repair_it() {
+        let mut s = office();
+        let mut c = Center::default();
+        c.depend(&s, 1, vec![4], "legacy".into(), "e").unwrap();
+        s.test_order(vec![4, 1, 3]);
+        let prior = c.links.clone();
+        let denied = c
+            .depend(&s, 1, vec![4, 3], "later".into(), "e")
+            .unwrap_err();
+        assert!(denied.contains("前置 #3 排在工单 #1 之后"));
+        assert_eq!(c.links, prior);
+        c.links.insert(1, vec![3, 4]);
+        c.depend(&s, 1, vec![4], "repair".into(), "e").unwrap();
+        assert_eq!(c.links, prior);
+        c.depend(&s, 3, vec![2], "earlier".into(), "e").unwrap();
+        assert_eq!(c.predecessors(&s, 3), [2]);
+    }
+
+    #[test]
+    fn planned_selection_preserves_group_chain_stops_and_fairness() {
+        let mut s = office();
+        let mut c = Center::default();
+        let grant = json!({"op":"codex_budget","version":0,"groups":[4,1],
+            "limit":9,"until":now()+300,"evidence":"isolated"});
+        s.test_order(vec![4, 1, 3]);
+        let order = s.unfinished_groups();
+        s.native
+            .apply_in_order(&grant, "e", now(), &order, true)
+            .unwrap();
+        assert_eq!(c.choose(&s, "e"), Some(3));
+        c.priority.insert(3, 0);
+        assert_eq!(c.choose(&s, "e"), Some(3)); // no clock, same rank, no #3 approval
+        c.tick(&s, "e", now());
+        assert_eq!(c.choose(&s, "e"), Some(3));
+        c.priority.insert(1, 1);
+        assert_eq!(c.choose(&s, "e"), Some(0));
+        s.items[3].plan.held = true;
+        assert_eq!(c.choose(&s, "e"), Some(3));
+        let (rows, _) = c.panel(&s, "e", now());
+        assert_eq!(rows[0]["reason"], "已停派");
+        assert_eq!(rows[1]["queue_barrier"], 4);
+        s.items[3].plan.held = false;
+        s.paused = true;
+        assert_eq!(c.choose(&s, "e"), Some(3));
+        for state in ["running", "reviewing", "uncertain"] {
+            s.items[2].state = state.into();
+            assert_eq!(c.choose(&s, "e"), Some(2));
+        }
+        s.items[2].state = "queued".into();
+        s.paused = false;
+        s.items[3].state = "acceptance".into();
+        assert_eq!(c.choose(&s, "e"), Some(3));
+        s.items[3].state = "done".into();
+        assert_eq!(c.choose(&s, "e"), Some(0));
+        s.items[0].state = "done".into();
+        assert_eq!(c.choose(&s, "e"), Some(1));
+        s.items[1].state = "done".into();
+        assert_eq!(c.choose(&s, "e"), Some(2));
+        assert!(!s.native.ready_for("e", 3));
     }
 
     #[test]

@@ -10,6 +10,8 @@ pub(super) struct Plan {
     iteration: u64,
     lane: String,
     moves: Vec<Value>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub brief: String,
 }
 impl Default for Plan {
     fn default() -> Self {
@@ -20,6 +22,7 @@ impl Default for Plan {
             iteration: 1,
             lane: "工程".into(),
             moves: vec![],
+            brief: String::new(),
         }
     }
 }
@@ -90,6 +93,7 @@ fn short(v: &Value, k: &str) -> R<String> {
         .ok_or_else(|| format!("请填写 {k}，不超过 500 字"))
 }
 fn board(s: &mut Office, b: &Value) -> R<Value> {
+    let ordered = s.has_order();
     let op = short(b, "op")?;
     match op.as_str() {
         "close" => {
@@ -151,6 +155,27 @@ fn board(s: &mut Office, b: &Value) -> R<Value> {
                 return Err("已领取的原单须沿复核和签收路径办理".into());
             }
             let prev = column(j).to_owned();
+            // A brief defines the text deliverable, not the goal or a permission.
+            // Only an unclaimed, held item can bind it, and only once.
+            if let Some(value) = b.get("brief") {
+                let brief = value.as_str().ok_or("候选说明必须为文本")?.trim();
+                if !brief.is_empty() {
+                    if !ordered
+                        || op != "move"
+                        || b["column"] != "todo"
+                        || !j.plan.held
+                        || j.plan.cancelled
+                        || j.attempt != 0
+                        || j.run != 0
+                        || !j.plan.brief.is_empty()
+                        || brief.chars().count() > 2200
+                        || brief.contains('\0')
+                    {
+                        return Err("只能在新排程中首次恢复未领取的挂起单时，绑定一次候选说明（最多 2200 字）".into());
+                    }
+                    j.plan.brief = brief.into();
+                }
+            }
             match op.as_str() {
                 "cancel" if !j.plan.cancelled => {
                     j.plan.cancelled = true;
@@ -235,6 +260,7 @@ pub(super) fn view(db: &SqliteLedger, s: &Office, epoch: &str, cfg: &Config) -> 
     db.transact(|tx| {
         let team=Team::load(tx)?;
         let mut v=team.view(s,1);
+        v["planning"]=planning::view(s,epoch);
         v["portfolio"]=portfolio::view(tx,s,&v["board"])?;
         v["design"]=design::view(tx,s)?;
         v["resource_center"]=resource_center::view(tx,s,epoch)?;
@@ -459,6 +485,7 @@ fn handle(
         && matches!(
             cmd.area.as_str(),
             "board"
+                | "planning"
                 | "gateway"
                 | "routes"
                 | "portfolio"
@@ -469,7 +496,9 @@ fn handle(
     {
         return Err("非主控岗位".into());
     }
-    if cmd.area == "gateway" {
+    if cmd.area == "planning" {
+        planning::check_call(bytes)?;
+    } else if cmd.area == "gateway" {
         gateway::check_call(bytes)?;
     } else if cmd.area == "command_center" {
         command_center::check_call(bytes)?;
@@ -514,6 +543,7 @@ fn handle(
             Err("派发已暂停，请先核对停令".into())
         } else {
             match cmd.area.as_str() {
+                "planning" => planning::apply(tx, &mut s, &cmd.body, epoch)?,
                 "board" => board(&mut s, &cmd.body),
                 "portfolio" => portfolio::apply(tx, &s, &cmd.body)?,
                 "design" => design::apply(tx, &mut s, &cmd.body)?,
@@ -539,11 +569,17 @@ fn handle(
         }) {
             if !matches!(
                 cmd.area.as_str(),
-                "board" | "portfolio" | "design" | "command_center" | "resource_center"
+                "board"
+                    | "portfolio"
+                    | "design"
+                    | "command_center"
+                    | "resource_center"
+                    | "planning"
             ) {
                 // Advance the existing reader floor only with the first durable loss.
                 // Office::put retires the untagged serial in this transaction.
                 if t.decisions.has_roster_loss()
+                    && !s.has_order()
                     && tx.get("office", "resource_schema")?.as_deref() != Some(ROSTER_FLOOR)
                 {
                     tx.put("office", "resource_schema", ROSTER_FLOOR.to_vec())?;

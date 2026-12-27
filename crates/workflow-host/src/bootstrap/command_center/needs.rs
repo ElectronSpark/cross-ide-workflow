@@ -15,8 +15,9 @@ fn candidates(s: &Office, epoch: &str) -> Vec<Value> {
     let mut seen = std::collections::BTreeSet::new();
     let mut rows = Vec::new();
     for j in s
-        .items
-        .iter()
+        .ordered_indices()
+        .into_iter()
+        .map(|i| &s.items[i])
         .filter(|j| j.state != "done" && seen.insert(j.group))
     {
         let gate = s.native.view(epoch, s.paused, Some(j.group));
@@ -40,26 +41,27 @@ fn candidates(s: &Office, epoch: &str) -> Vec<Value> {
             .filter(|x| x.group == j.group && x.state != "done")
             .map(|x| x.id)
             .collect();
-        let key = format!(
-            "{:x}",
-            Sha256::digest(
-                json!([
-                    PROJECT,
-                    epoch,
-                    j.id,
-                    j.group,
-                    j.run,
-                    j.attempt,
-                    j.phase,
-                    kind,
-                    gate["version"],
-                    affected,
-                    j.title,
-                    j.detail
-                ])
-                .to_string()
-            )
-        );
+        let mut stamp = json!([
+            PROJECT,
+            epoch,
+            j.id,
+            j.group,
+            j.run,
+            j.attempt,
+            j.phase,
+            kind,
+            gate["version"],
+            affected,
+            j.title,
+            j.detail
+        ]);
+        if s.has_order() {
+            stamp
+                .as_array_mut()
+                .expect("array")
+                .push(json!([s.order_version(), j.plan.brief]));
+        }
+        let key = format!("{:x}", Sha256::digest(stamp.to_string()));
         rows.push(json!({"key":key,"job":j.id,"group":j.group,"phase":j.phase,"kind":kind,"run":j.run,
             "title":j.title,"attempt":j.attempt,"reason":reason,"affected":affected,
             "version":gate["version"],"evidence":format!("#{} · {} · {} · {}",j.id,j.phase,j.run,j.state)}));

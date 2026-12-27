@@ -60,13 +60,17 @@ impl Center {
         self.inherited(s, &mut out);
         out
     }
-    pub(super) fn queue(&self, s: &Office, at: u64) -> Vec<Value> {
+    pub(super) fn queue<'a>(&self, s: &'a Office, at: u64) -> Vec<(&'a Job, Value)> {
         let ranks = self.ranks(s, at);
-        s.items.iter().filter(|j|j.state!="done").map(|j|{
-        let c=self.clocks.get(&j.id);
-        json!({"job":j.id,"group":j.group,"phase":j.phase,"state":j.state,"base":self.base(j.id),"effective":ranks[&j.id],"after":self.predecessors(s,j.id),
-        "passed":c.map_or(0,|c|c.passed),"ready_seconds":c.map_or(0,|c|c.elapsed(at)),"order":c.map(|c|c.sequence)})
-    }).collect()
+        s.ordered_indices().into_iter()
+            .map(|i| &s.items[i])
+            .filter(|j| j.state != "done")
+            .map(|j| {
+                let c = self.clocks.get(&j.id);
+                let row = json!({"job":j.id,"group":j.group,"phase":j.phase,"state":j.state,"base":self.base(j.id),"effective":ranks[&j.id],"after":self.predecessors(s,j.id),
+                    "passed":c.map_or(0,|c|c.passed),"ready_seconds":c.map_or(0,|c|c.elapsed(at)),"order":c.map(|c|c.sequence)});
+                (j, row)
+            }).collect()
     }
     pub(super) fn eligible(&self, s: &Office, j: &Job, epoch: &str, at: u64) -> bool {
         self.predecessors(s, j.id).is_empty()
@@ -84,8 +88,9 @@ impl Center {
                 .any(|j| j.id == *id && j.state == "queued" && !j.plan.cancelled)
         });
         for j in s
-            .items
-            .iter()
+            .ordered_indices()
+            .into_iter()
+            .map(|i| &s.items[i])
             .filter(|j| j.state == "queued" && !j.plan.cancelled)
         {
             let active = !s.paused
@@ -142,7 +147,9 @@ impl Center {
             } else {
                 2
             };
-            (band, rank, c.map_or(u64::MAX, |t| t.sequence), j.id)
+            // min_by_key retains the first candidate on ties. Candidate
+            // order is the explicit group order, or the legacy job order.
+            (band, rank, c.map_or(u64::MAX, |t| t.sequence))
         })
     }
 }

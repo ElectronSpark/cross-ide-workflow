@@ -17,7 +17,7 @@ fn verify(tx: &mut dyn Tx) -> Result<(), Error> {
     let c = Center::load(tx)?;
     let schema = match tx.get("office", "resource_schema")? {
         None => 1,
-        Some(bytes) if bytes == b"1" || bytes == ROSTER_FLOOR => 1,
+        Some(bytes) if bytes == b"1" || bytes == ROSTER_FLOOR || bytes == ORDER_FLOOR => 1,
         _ => return Err(Error::InvalidData),
     };
     engine::verify_groups(tx, &s)?;

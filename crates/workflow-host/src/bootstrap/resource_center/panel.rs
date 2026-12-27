@@ -82,18 +82,31 @@ impl Center {
         ("已具备条件", "调度器", "按调度顺序复查并领取")
     }
     pub(super) fn panel(&self, s: &Office, epoch: &str, at: u64) -> (Vec<Value>, Value) {
-        let mut rows = self.queue(s, at);
+        let mut rows = Vec::new();
         // Retain the original scope across a restart for diagnosis only.
         let conflict = self.scope_conflict(s, &s.native, None);
         let mut blocked = 0;
-        for (row, j) in rows
-            .iter_mut()
-            .zip(s.items.iter().filter(|j| j.state != "done"))
-        {
+        let mut last_group = None;
+        let mut barrier = None;
+        for (j, mut row) in self.queue(s, at) {
             let (reason, owner, next) = self.guidance(s, j, epoch, at);
             row["reason"] = json!(reason);
             row["owner"] = json!(owner);
             row["next"] = json!(next);
+            if s.has_order() && last_group != Some(j.group) {
+                last_group = Some(j.group);
+                if !Self::queue_open(s, j, epoch) {
+                    barrier.get_or_insert(j.id);
+                }
+            }
+            if let Some(id) = barrier
+                && reason == "已具备条件"
+            {
+                row["queue_barrier"] = json!(id);
+                row["reason"] = json!("前序目标待处理");
+                row["owner"] = json!("指挥者");
+                row["next"] = json!(format!("先核对前序工单 #{id} 的状态与核准范围"));
+            }
             if let Some(c) = &conflict
                 && (c.path.first() == Some(&j.id) || c.path.last() == Some(&j.id))
             {
@@ -110,10 +123,13 @@ impl Center {
             if j.state == "blocked"
                 || j.state == "uncertain"
                 || (j.state == "queued"
-                    && (row.get("scope_conflict").is_some() || !self.eligible(s, j, epoch, at)))
+                    && (row.get("scope_conflict").is_some()
+                        || row.get("queue_barrier").is_some()
+                        || !self.eligible(s, j, epoch, at)))
             {
                 blocked += 1
             }
+            rows.push(row);
         }
         (
             rows,

@@ -193,6 +193,9 @@ body:has(dialog[open]){overflow:hidden}
 }
 #teamDialog{width:min(625px,94vw)}
 #teamDialog .field small{text-align:left}
+#planningJobs{max-height:14rem;overflow:auto;background:var(--canvas);padding:10px 14px;border-radius:9px}
+#planningJobs li+li{margin-top:8px;padding-top:8px;border-top:1px solid var(--line)}
+#planningJobs li{list-style:none}
 #seatValue{user-select:all}
 .gateway-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
 .gateway-stats div{padding:12px;background:var(--canvas);border-radius:9px}
@@ -366,6 +369,16 @@ body:has(dialog[open]){overflow:hidden}
       </div>
     </div>
     <div class="row heading" id="workApprovals" hidden></div>
+    <div class="panel padded between heading" id="planningPanel" hidden>
+      <div class="stack tight">
+        <strong id="planningState"></strong>
+        <small id="planningHold" hidden></small>
+      </div>
+      <div class="row">
+        <button id="planningHead">查看队首原单</button>
+        <button id="planningOpen" data-team>调整排程</button>
+      </div>
+    </div>
     <div class="notice between heading" id="scheduler" hidden><div class="stack tight">
       <strong id="schedulerState"></strong><span id="schedulerAction"></span><small id="schedulerProgress"></small>
     </div><button id="schedulerOpen">查看原单</button></div>
@@ -1057,6 +1070,7 @@ function renderWorkDetail(item) {
   detail.append(fieldList(["来源",item.origin],["当前负责人",workOwner(item)],["执行次数",item.attempt ? String(item.attempt) : "未领取"],
     ["最近操作号",item.run ? String(item.run) : ""],["执行方",revising ? "" : item.author],
     ["独验方",revising ? "" : item.reviewer]),evidence("任务要求与验收标准",item.detail));
+  if(item.plan?.brief) detail.append(evidence("本次候选范围",item.plan.brief));
   if (revising) {
     detail.append(el("small","尚无新候选。上次退回的候选和意见保存在历史记录中。"));
   } else {
@@ -1066,9 +1080,22 @@ function renderWorkDetail(item) {
   }
   if (item.prior?.length) detail.append(group("fragment stack tight",el("h3","历史记录"),...item.prior.map(revision)));
 }
+// Sort projections only. Persisted ticket IDs and the order within a group never change.
+function byPlan(groupOf) {
+  const order = new Map(state?.team?.planning?.groups?.map((id,i)=>[id,i]));
+  return (a,b) => (order.get(groupOf(a)) ?? order.size) - (order.get(groupOf(b)) ?? order.size);
+}
+function unfinishedGroups() {
+  const groups = new Map();
+  for (const job of state.items.filter(j=>!finished(j)).sort(byPlan(j=>j.group))) {
+    if (!groups.has(job.group)) groups.set(job.group,[]);
+    groups.get(job.group).push(job);
+  }
+  return groups;
+}
 // Count decisions per request, in-flight work per ticket and closure per goal.
 function actionCounts(model) {
-  const active=(model?.requests||[]).filter(r=>r.active);
+  const active=(model?.requests||[]).filter(r=>r.active).sort(byPlan(r=>r.group));
   return {active,approve:active.filter(r=>r.approval==="approval"),activate:active.filter(r=>r.approval==="activate")};
 }
 function revealCommand(id) {
@@ -1133,7 +1160,8 @@ function renderQueue() {
   const rank = item => mine(item) ? 0 : finished(item) ? 3 : item.state === "queued" ? 2 : 1;
   const rows = items.filter(item => accept(item) && (number!==null ? item.id===number : !query || statusOf(item)[0].includes(query) ||
     matches({...item,owner:workOwner(item)},query)));
-  rows.sort((a,b) => rank(a)-rank(b));
+  const planned = byPlan(j=>j.group);
+  rows.sort((a,b) => rank(a)-rank(b) || (!finished(a) ? planned(a,b) : 0));
   text("workMatches","显示 "+rows.length+" / "+items.length+" 项 · 待处理优先");
   const item = rows.find(row => row.id === selected) || (!query || rows.length===1 ? rows[0] : null);
   selected = item?.id;
@@ -1361,7 +1389,10 @@ function connection() {
   if ($("permitPanel")) updatePermitControls();
   $("teamSubmit").disabled = !online || !state?.team || sending || ($("teamDialog").open && !!edit?.locked);
   updateCommandControls();
-  if($("teamDialog").open) edit?.rosterCheck?.();
+  if($("teamDialog").open) {
+    edit?.rosterCheck?.();
+    edit?.orderCheck?.();
+  }
   $("teamCancel").disabled = sending;
   $("refresh").disabled = sending || Boolean(pairing);
   $("reconnect").disabled = sending || Boolean(pairing);
@@ -1386,7 +1417,8 @@ function update(snapshot) {
   notice("network","");
   text("syncTime",new Date().toLocaleTimeString("zh-CN",{hour12:false}));
   const changed = JSON.stringify(before?.items) !== JSON.stringify(data.items);
-  if (changed || !!before?.team?.resource_center !== !!data.team?.resource_center) renderQueue();
+  if (changed || !!before?.team?.resource_center !== !!data.team?.resource_center ||
+      JSON.stringify(before?.team?.planning) !== JSON.stringify(data.team?.planning)) renderQueue();
   else {
     // Answering a ballot or closing a goal changes no job fields.
     if (JSON.stringify(before?.team) !== JSON.stringify(data.team)) workSummary(data.team?.command_center);
@@ -1660,10 +1692,12 @@ $("command").onsubmit = async event => {
   reading?.abort();
   reading = null;
   connection();
-  text("confirm","提交中…");
+  // Stop and restart take the same full snapshot as backup before replying.
+  const snapshot = ["backup","restart","stop"].includes(op);
+  text("confirm",snapshot ? "正在备份，请稍候…" : "提交中…");
   notice("commandError","");
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(),30000);
+  const timeout = setTimeout(() => controller.abort(),snapshot ? 300000 : 30000);
   try {
     const response = await post("/api/command",body,controller.signal);
     if (response.status === 403) {
@@ -1689,7 +1723,12 @@ $("command").onsubmit = async event => {
     result(receipts[op]);
   } catch {
     $("modal").close();
-    result("未收到明确回执，请先核对工单及运行记录。操作号 "+body.request+"，本页不会自动重发。","warn");
+    const next = op === "backup" ?
+      "请在私有运行目录核对 backups/receipt-"+body.request+" 记载的快照名和摘要，再核对运行维护中的最近备份。" :
+      snapshot ? "请按原请求号核对宿主记录，并核实原进程 "+state.pid+"、最近备份和服务启停状态。" :
+      "请按原号核对工单及运行记录。";
+    result(operations[op][0]+(controller.signal.aborted ? "等待超时" : "未收到明确回执")+"。请求号 "+body.request+
+      "。"+next+"结果未核清前请勿重交，本页不会自动重发。","warn");
   } finally {
     clearTimeout(timeout);
     sending = false;
@@ -1738,7 +1777,7 @@ function localTime(seconds) {
 }
 function teamField(spec) {
   const {name,label,type,value,choices,limit,hint,optional} = spec;
-  const input = el(type === "long" ? "textarea" : choices ? "select" : "input");
+  const input = el(type === "long" || spec.multiline ? "textarea" : choices ? "select" : "input");
   const caption = el("label",label+(optional ? "（可选）" : ""));
   input.id = "team-"+name;
   caption.htmlFor = input.id;
@@ -1849,6 +1888,7 @@ $("teamForm").onsubmit = async event => {
   event.preventDefault();
   if (!edit || edit.locked || !online || sending || !$("teamForm").reportValidity()) return;
   if(edit.rosterCheck && !edit.rosterCheck()) return;
+  if(edit.orderCheck && !edit.orderCheck()) return;
   const {area,expected,fixed,fields} = edit;
   const ag = area === "seat" && fixed.actor === AG_ACTOR;
   const conversation = area === "command_center" && Object.hasOwn(commandKinds,fixed.op);
@@ -1909,7 +1949,7 @@ $("teamForm").onsubmit = async event => {
       const message = rejection(response.error);
       if (reply.status === 412 || (reply.status === 409 &&
           /版本.*(?:冲突|变化|不符|过期)|请求号冲突|修订不匹配|StaleVersion/.test(message))) {
-        if (area === "design" || area === "command_center") {
+        if (area === "design" || area === "command_center" || area === "planning") {
           edit.locked = true;
           notice("teamError","版本已变。请先复制本次内容，关闭后查看最新记录，勿直接重交。");
           return;
@@ -1928,6 +1968,8 @@ $("teamForm").onsubmit = async event => {
     $("teamDialog").close();
     if (ag) result(body.op === "ag_enable" ? "Antigravity 接入已启用。请复制提示词，在受信工程中核验本机接口。" : "已撤销 Antigravity 接入。");
     else if (seat && ["issue","observe"].includes(body.op)) revealSeat(body.actor,response.seat,body.op === "observe");
+    else if (area === "planning")
+      result("排程已签认。请核对新队首和原单状态，派发需另行核准。请求号 "+data.request);
     else if (area === "command_center" && body.op === "ballot")
       result("已记录 "+body.answers.length+" 题答复。未勾选项保持原状。批准不会自动启用派发，请逐项核对原件。");
     else if (area === "command_center" && body.op === "read")
@@ -1949,7 +1991,7 @@ $("teamForm").onsubmit = async event => {
       result($("teamTitle").textContent+"已完成"+(id ? " · 编号 #"+id : "")+"。");
     }
   } catch {
-    if ((area === "design" || area === "command_center") && edit) {
+    if ((area === "design" || area === "command_center" || area === "planning") && edit) {
       edit.locked = true;
       notice("teamError","回执未确认。请先复制内容，关闭后核对原件，不要重交。操作号 "+data.request);
       return;
@@ -1963,6 +2005,131 @@ $("teamForm").onsubmit = async event => {
     connection();
     await readStatus();
   }
+};
+
+function planningHold(plan,groups) {
+  if (!plan || !Number.isSafeInteger(plan.version) || typeof plan.blocked !== "string" ||
+      JSON.stringify(plan.groups) !== JSON.stringify([...groups.keys()]))
+    return "排程版本或未完范围不一致，请刷新核对。";
+  return plan.blocked || (groups.size < 2 ? "至少需要两个未完目标才能调整排程。" : "");
+}
+function renderPlanning(plan) {
+  const groups = unfinishedGroups();
+  show("planningPanel",Boolean(plan && groups.size));
+  if (!plan || !groups.size) return;
+  const head = groups.values().next().value[0];
+  const hold = planningHold(plan,groups);
+  text("planningState","排程 v"+plan.version+" · "+groups.size+" 个未完目标 · 队首目标 #"+head.group+
+    " · 原单 #"+head.id+" "+statusOf(head)[0]);
+  notice("planningHold",hold);
+  text("planningOpen",hold ? "查看排程" : "调整排程");
+  $("planningHead").onclick = () => jumpToOrder(head);
+}
+function orderIssues(current,proposed,queue,jobs) {
+  const positions = new Map(), duplicates = new Set(), issues = [];
+  proposed.forEach((id,index)=>{
+    if (positions.has(id)) duplicates.add(id);
+    positions.set(id,index);
+  });
+  const missing = current.filter(id=>!positions.has(id));
+  const extra = [...positions.keys()].filter(id=>!current.includes(id));
+  if (missing.length) issues.push("遗漏目标 "+ids(missing));
+  if (duplicates.size) issues.push("重复目标 "+ids([...duplicates]));
+  if (extra.length) issues.push("非未完组号 "+ids(extra));
+  if (issues.length) return issues.join("。");
+  if (current.every((id,i)=>id===proposed[i])) return "新序与当前排程相同。";
+  for (const [id,row] of queue) {
+    for (const prior of row.after || []) {
+      const before = jobs.get(prior), after = jobs.get(id);
+      if (before && after && positions.get(before.group) > positions.get(after.group))
+        return "原单 #"+id+" 等待 #"+prior+"，请把目标 #"+before.group+" 排在 #"+after.group+" 之前。";
+    }
+  }
+  return "";
+}
+$("planningOpen").onclick = () => {
+  const plan = state.team?.planning;
+  if (!plan || !online || sending || $("teamDialog").open) return;
+  const groups = unfinishedGroups(), current = [...groups.keys()];
+  const hold = planningHold(plan,groups);
+  const order = field("groups","新序 · 全部未完目标组号","ids",{wide:true,multiline:true,value:current,
+    hint:"按组号填写，每组一次，用逗号或空格分隔。组内原单顺序和未完前置保持不变。"});
+  const reason = field("reason","调整原因","long",{limit:200,hint:"最多 200 字，勿填写账号或凭据。"});
+  teamForm("planning",hold ? "查看排程" : "调整排程",state.project+" · 排程 v"+plan.version+
+    " · "+current.length+" 个未完目标（含挂起）\n仅调整组序。挂起和前置继续生效，不改变通道额度或启用派发。旧申请和答复保留供查，改序后须按新申请另行核准。",
+    {op:"order",version:plan.version},[order,reason],"签认新排程");
+  const form = edit;
+  const gate = state.team.gateway?.codex;
+  const queue = new Map((state.team.resource_center?.queue || []).map(row=>[row.job,row]));
+  const jobs = new Map();
+  const list = el("ol",null,"wide");
+  list.id = "planningJobs";
+  list.tabIndex = 0;
+  list.setAttribute("aria-label","当前排程及原单状态");
+  for (const [groupId,items] of groups) {
+    const row = el("li");
+    row.append(el("strong",(list.childElementCount+1)+" · 目标 #"+groupId));
+    for (const job of items) {
+      jobs.set(job.id,job);
+      const entry = queue.get(job.id);
+      row.append(el("p",["原单 #"+job.id,statusOf(job)[0],entry?.reason,
+        entry?.after?.length ? "前置 "+ids(entry.after) : "",job.title].filter(Boolean).join(" · "),"small"));
+    }
+    list.append(row);
+  }
+  const summary = group("wide stack tight",fieldList(["当前顺序",ids(current)],["上次原因",plan.reason],
+    ["通道原范围",gate ? ids(gate.groups)+" · 剩余 "+(gate.remaining ?? "未知")+" 次" : "未核实"]));
+  if (plan.history?.length) {
+    const history = el("details",null,"revision");
+    history.append(el("summary","最近 "+plan.history.length+" 次排程签认"));
+    for (const entry of plan.history) history.append(group("fragment stack tight",
+      el("strong","排程 v"+entry.version+" · "+format(entry.at)),
+      fieldList(["原序",ids(entry.before)],["新序",ids(entry.groups)],["原因",entry.reason])));
+    summary.append(history);
+  }
+  $("teamFields").prepend(summary,list);
+  const preview = el("div",null,"wide stack tight");
+  preview.id = "planningPreview";
+  preview.setAttribute("aria-live","polite");
+  order.box.after(preview);
+  const warning = el("p",null,"wide notice warn");
+  warning.id = "planningWarning";
+  warning.setAttribute("role","status");
+  const check = el("label",null,"wide permission");
+  const confirm = el("input");
+  confirm.id = "planningConfirmed";
+  confirm.type = "checkbox";
+  confirm.required = true;
+  check.append(confirm,el("span","我已核对排程 v"+plan.version+" 的全部未完目标、预演新序和原因，确认只变更排程。"));
+  $("teamFields").append(warning,check);
+  if (hold) order.box.hidden = reason.box.hidden = check.hidden = true;
+  let lastInput, issue;
+  form.orderCheck = () => {
+    const fresh = state.team?.planning;
+    const stale = form.token !== token || form.expected !== state.team?.version ||
+      fresh?.version !== plan.version || JSON.stringify(fresh?.groups) !== JSON.stringify(plan.groups);
+    const blocked = fresh?.blocked || (stale ? "排程或协作版本已变。请复制草稿，关闭后重新核对。" : hold);
+    const draft = JSON.stringify([order.input.value,reason.input.value]);
+    if (!hold && lastInput !== draft) {
+      lastInput = draft;
+      confirm.checked = false;
+      preview.replaceChildren();
+      try {
+        const proposed = parseField(order);
+        issue = orderIssues(current,proposed,queue,jobs);
+        preview.append(fieldList(["预演新序",ids(proposed)],["队首目标","#"+current[0]+" → #"+proposed[0]]));
+        if (!issue) parseField(reason);
+      } catch (error) { issue = error.message; }
+    }
+    notice("planningWarning",blocked || issue || "");
+    confirm.disabled = Boolean(blocked || issue || form.locked || sending || !online);
+    if (blocked) confirm.checked = false;
+    $("teamSubmit").disabled = confirm.disabled || !confirm.checked;
+    return !$("teamSubmit").disabled;
+  };
+  order.input.oninput = reason.input.oninput = confirm.onchange = form.orderCheck;
+  form.orderCheck();
+  if (hold) $("teamCancel").focus();
 };
 
 // Command history is scoped to one original order. Polling never rebuilds an open form.
@@ -2171,16 +2338,13 @@ function permitScope() {
       "当前有在途或待核操作，请先核对原件。" :
     codex.cooldown > now ? "通道冷却至 "+format(codex.cooldown)+"。" : "";
   if (blocked) return {op,ranges,reason:blocked+"仍可撤销后续授权。"};
-  const unfinished = new Map();
-  for (const job of state.items) {
-    if (job.state !== "done" && !unfinished.has(job.group)) unfinished.set(job.group,job);
-  }
+  const unfinished = unfinishedGroups();
   const groups = [], keys = [], answers = [];
   let changedRefs = false;
   let limit = live ? codex.remaining : 30;
   let until = live ? codex.until : now+86400;
   for (const group of live ? codex.groups : unfinished.keys()) {
-    const job = unfinished.get(group);
+    const job = unfinished.get(group)?.[0];
     if (!job) break;
     if (!live) {
       const request = model.requests.find(r => r.active && r.group === group && r.job === job.id);
@@ -2410,7 +2574,7 @@ function renderCommandExtras(model) {
     row.append(actions);
     return row;
   }
-  const active = requests.filter(request => request.active);
+  const active = requests.filter(request => request.active).sort(byPlan(r=>r.group));
   const past = requests.filter(request => !request.active).reverse();
   const pending = group("panel padded stack",
     group("between",el("h2","当前申请"),badge(active.length ? active.length+" 项当前申请" : "暂无申请",active.length ? "warn" : "")));
@@ -2788,9 +2952,11 @@ function renderCommandCenter(model) {
   }
   const term = queryBox.value.trim().toLowerCase();
   const number = ticketNumber(term), goal = /^目标\s*#?(\d+)$/.exec(term);
+  const planned = byPlan(j=>j.group);
   const rows = state.items.filter(item => !term || (number!==null ? item.id === number : goal ? item.group === +goal[1] :
     item.title.toLowerCase().includes(term) || String(item.id) === term || String(item.group || "") === term))
-    .sort((a,b) => b.id-a.id);
+    .sort((a,b) => state.team?.planning?.active ?
+      Number(finished(a))-Number(finished(b)) || planned(a,b) || a.id-b.id : b.id-a.id);
   const active = rows.find(item => item.id === commandJob) || (!term || rows.length === 1 ? rows[0] : null);
   commandJob = active?.id ?? null;
   renderAudit(model);
@@ -2849,9 +3015,14 @@ function jumpToOrder(item) {
 }
 function move(card,target) {
   const choices = mutableColumns.filter(key => key !== card.column).map(key => [key,columns[key]]);
+  const fields=[field("column","移至","text",{choices,value:target,wide:true})];
+  if(card.column==="hold" && state.team.planning?.active && !state.items.find(x=>x.id===card.id)?.plan.brief) {
+    fields.push(field("brief","本次候选范围（可选）","long",{wide:true,limit:2200,optional:true,
+      hint:"首次恢复时可一次性指定制作和独验的交付要求。保留原单全文，不改变验收标准或授予执行权。"}));
+  }
   teamForm("board","移动工单 #"+card.id,
     "当前在「"+columns[card.column]+"」，卡片版本 "+card.version+"。挂起会暂停后续派发。移动不替代领取或签收。",
-    cardCommand(card,"move"),[field("column","移至","text",{choices,value:target,wide:true})],"确认移动");
+    cardCommand(card,"move"),fields,"确认移动");
 }
 function setDropZone(lane,key) {
   lane.ondragover = event => {
@@ -4227,7 +4398,7 @@ function renderGateway({epoch,codex,surfaces,routes,antigravity}) {
   show("dispatchHint",queued && !codex.enabled && !state.paused && pendingRun == null);
   const center=state.team?.command_center;
   const {active,approve,activate}=actionCounts(center);
-  const front=state.items.find(j=>j.id===state.scheduler?.item) || state.items.find(j=>j.state==="queued"&&live(j));
+  const front=state.items.find(j=>j.id===state.scheduler?.item) || unfinishedGroups().values().next().value?.[0];
   const hint=center?.next?.[front?.id];
   const r=active.find(r=>r.job===front?.id) || activate[0] || approve[0] || active[0];
   const enable=r?.approval==="activate";
@@ -4263,7 +4434,7 @@ $("codexBudget").onclick = () => {
   const {version,pending,groups} = state.team.gateway.codex;
   if (pending != null) return result("请先沿原工单核对操作 "+pending+"。","warn");
   if (!Array.isArray(groups)) return result("请先核对宿主版本并刷新页面，当前无法确认目标范围。","warn");
-  const unfinished = [...new Set(state.items.filter(item=>item.state!=="done").map(item=>item.group))];
+  const unfinished = [...unfinishedGroups().keys()];
   if (!unfinished.length) return result("请先建立待办目标，再设置派发上限。","warn");
   teamForm("gateway","高级操作 · 整批替换通道授权",
     "这是独立新批，会全新替换此前的范围、次数与期限。请先核对订阅和执行能力。默认只填队首目标。制作、自检和独验分别预占一次，模型请求可能联网并使用账号额度。",
@@ -4295,6 +4466,7 @@ $("codexBudget").onclick = () => {
 $("observeSeat").onclick = () => configureSeat(undefined,true);
 function renderTeam() {
   const model = state.team;
+  renderPlanning(model?.planning);
   for (const button of all("[data-team-nav]")) button.hidden = !model;
   renderCommandCenter(model?.command_center);
   renderDesign();

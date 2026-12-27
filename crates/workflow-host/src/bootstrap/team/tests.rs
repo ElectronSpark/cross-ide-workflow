@@ -1,5 +1,37 @@
 use super::*;
 
+#[test]
+fn scoped_brief_binds_once_only_on_release() {
+    let mut s = Office::default();
+    s.items.push(Job {
+        id: 1,
+        group: 1,
+        state: "queued".into(),
+        ..Job::default()
+    });
+    s.items.push(Job {
+        id: 2,
+        group: 2,
+        state: "queued".into(),
+        ..Job::default()
+    });
+    s.items[1].plan.held = true;
+    let mut b = json!({"op":"move","id":2,"version":1,"column":"todo","brief":"检查回退"});
+    assert!(board(&mut s, &b).is_err());
+    s.test_order(vec![2, 1]);
+    board(&mut s, &b).unwrap();
+    assert_eq!(s.items[1].plan.brief, "检查回退");
+    assert!(!s.items[1].plan.held);
+    board(
+        &mut s,
+        &json!({"op":"move","id":2,"version":2,"column":"hold"}),
+    )
+    .unwrap();
+    b["version"] = json!(3);
+    assert!(board(&mut s, &b).is_err());
+    assert!(s.items[1].plan.held);
+}
+
 fn project_db() -> (tempfile::TempDir, Config, SqliteLedger) {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("project");

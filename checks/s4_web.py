@@ -13,6 +13,9 @@ import uuid
 
 
 class Pilot:
+    # Bound the wait, never retry a command whose effects might be durable.
+    request_timeout = 10
+
     def __init__(self, exe, root, work, *, executor=None):
         self.exe = exe
         self.work = work
@@ -45,7 +48,7 @@ class Pilot:
             headers.update({'X-Workflow-Access':self.access, 'X-Workflow-Token':self.token})
         else:
             headers['X-Workflow-Seat'] = self.seats[actor]
-        con = HTTPConnection('127.0.0.1', self.port, timeout=10)
+        con = HTTPConnection('127.0.0.1', self.port, timeout=self.request_timeout)
         try:
             con.request('POST' if payload is not None else 'GET', '/api/'+uri,
                         None if payload is None else json.dumps(payload).encode(), headers)
@@ -79,7 +82,7 @@ class Pilot:
     def kill(self):
         if self.p.poll() is None:
             self.p.kill()
-        self.p.wait(10)
+        self.p.wait(self.request_timeout)
 
 
 @contextmanager

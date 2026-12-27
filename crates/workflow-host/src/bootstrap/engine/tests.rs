@@ -1,6 +1,22 @@
 use super::*;
 
 #[test]
+fn assignment_only_goes_to_a_work_packet_before_self_check() {
+    let mut j = Job {
+        title: "test".into(),
+        detail: "original requirements".into(),
+        phase: "work".into(),
+        ..Job::default()
+    };
+    j.plan.brief = "new scoped brief".into();
+    let req = make_request(&j).unwrap();
+    assert!(req.prompt.contains(&j.detail) && req.prompt.contains(&j.plan.brief));
+    j.phase = "check".into();
+    let check = make_request(&j).unwrap();
+    assert!(!check.prompt.contains(&j.detail) && !check.prompt.contains(&j.plan.brief));
+}
+
+#[test]
 fn stale_retry_cannot_retry_new_run_with_same_attempt() {
     let (_temp, c, db) = setup();
     send(&db, &c, 1, "new", 0, 0).unwrap();

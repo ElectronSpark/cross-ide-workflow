@@ -111,13 +111,7 @@ pub(super) fn change(
     epoch: &str,
 ) -> R<Value> {
     let at = now();
-    let mut unfinished: Vec<_> = s
-        .items
-        .iter()
-        .filter(|j| j.state != "done")
-        .map(|j| j.group)
-        .collect();
-    unfinished.dedup();
+    let unfinished = s.unfinished_groups();
     let gate = s.native.view(epoch, s.paused, unfinished.first().copied());
     let version = &gate["version"];
     let op = b["op"].as_str().ok_or("缺少核准操作")?;
@@ -147,9 +141,15 @@ pub(super) fn change(
                 groups
             } else {
                 let groups = list(&b["groups"])?;
+                let mut parent = list(&gate["groups"])?;
+                if s.has_order() {
+                    // A completed group cannot be granted again. Keep the
+                    // original order and the single remaining balance.
+                    parent.retain(|group| unfinished.contains(group));
+                }
                 if !valid
                     || !bounded(
-                        &list(&gate["groups"])?,
+                        &parent,
                         &groups,
                         remaining,
                         b["limit"].as_u64().unwrap_or_default(),
@@ -181,7 +181,7 @@ pub(super) fn change(
     };
     // Check the exact proposed scope before publishing either the budget or its permit.
     let mut proposed = s.native.clone();
-    let result = proposed.apply(&cmd, epoch, at, &unfinished)?;
+    let result = proposed.apply_in_order(&cmd, epoch, at, &unfinished, s.has_order())?;
     if matches!(op, "activate" | "codex_budget") {
         resource_center::check_scope(tx, s, &proposed)?;
     }
@@ -224,6 +224,67 @@ pub(super) fn before_dispatch(tx: &mut dyn Tx, epoch: &str) -> Result<bool, Erro
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn activation_and_narrowing_follow_the_signed_prefix_not_numeric_ids() {
+        let mut s = Office {
+            items: (1..=3)
+                .map(|id| Job {
+                    id,
+                    group: id,
+                    state: "queued".into(),
+                    phase: "work".into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        s.test_order(vec![3, 1, 2]);
+        let mut c = Center::default();
+        let until = now() + 300;
+        for id in 1..=3 {
+            let key = id.to_string();
+            c.requests
+                .push(json!({"id":id,"key":key,"group":id,"kind":"dispatch",
+                "active":true,"version":0,"affected":[id]}));
+            c.answers
+                .push(json!({"id":id,"key":key,"group":id,"choice":"approve",
+                "version":0,"epoch":"e","references":[],"limit":5,"until":until}));
+        }
+        workflow_store::MemoryLedger::default()
+            .transact(|tx| {
+                let mut activate = json!({"op":"activate","keys":["1","3"],"limit":5,
+                "until":until,"evidence":"isolated"});
+                assert!(change(tx, &mut c, &mut s, &Value::Null, &activate, "e").is_err());
+                let direct = json!({"op":"codex_budget","version":0,"groups":[3,2],
+                "limit":5,"until":until,"evidence":"isolated"});
+                assert!(change(tx, &mut c, &mut s, &Value::Null, &direct, "e").is_err());
+                assert!(c.permits.is_empty());
+                activate["keys"] = json!(["3", "1", "2"]);
+                change(tx, &mut c, &mut s, &Value::Null, &activate, "e").unwrap();
+                assert_eq!(c.permits[0]["groups"], json!([3, 1, 2]));
+                assert_eq!(c.permits[0]["answers"], json!([3, 1, 2]));
+                let mut narrow = json!({"op":"narrow","groups":[1],"limit":4,
+                "until":until,"evidence":"reduce"});
+                assert!(change(tx, &mut c, &mut s, &Value::Null, &narrow, "e").is_err());
+                narrow["groups"] = json!([3, 1]);
+                change(tx, &mut c, &mut s, &Value::Null, &narrow, "e").unwrap();
+                assert_eq!(c.permits[1]["groups"], json!([3, 1]));
+                s.native.reserve_for(7, "e", 3)?;
+                s.native.settle(7, true)?;
+                s.items[2].state = "done".into();
+                narrow["groups"] = json!([1]);
+                assert!(change(tx, &mut c, &mut s, &Value::Null, &narrow, "e").is_err());
+                narrow["limit"] = json!(3);
+                change(tx, &mut c, &mut s, &Value::Null, &narrow, "e").unwrap();
+                assert_eq!(c.permits[2]["answers"], json!([1]));
+                assert_eq!(c.permits[2]["used"], 1);
+                assert_eq!(s.native.view("e", false, Some(1))["remaining"], 3);
+                assert!(!s.native.ready_for("e", 2));
+                Ok(())
+            })
+            .unwrap();
+    }
+
     #[test]
     fn child_uses_one_balance() {
         assert!(bounded(&[1, 2], &[1], 3, 3, 100, 100, 50));

@@ -208,7 +208,7 @@ fn hint(
     let reason = row["reason"].as_str().unwrap_or("条件待核");
     let kind = match reason {
         "已具备条件" | "执行席占用中" | "通道待核准" => "queued",
-        "前置未签收" => "waiting",
+        "前置未签收" | "前序目标待处理" => "waiting",
         _ => "resource",
     };
     show(

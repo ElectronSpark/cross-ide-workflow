@@ -5,6 +5,14 @@ fn wake_at(now: u64, deadlines: &[u64]) -> Option<u64> {
 }
 
 impl Center {
+    // A missing pool or an unmet dependency can leave another approved group
+    // eligible. A held card, a non-queued stage or missing approval cannot.
+    pub(super) fn queue_open(s: &Office, j: &Job, epoch: &str) -> bool {
+        j.state == "queued"
+            && !j.plan.held
+            && !j.plan.cancelled
+            && s.native.ready_for(epoch, j.group)
+    }
     pub(super) fn choose(&self, s: &Office, epoch: &str) -> Option<usize> {
         // Always collect the actual outstanding operation, even if a pool just changed.
         if let Some(i) = s
@@ -14,25 +22,26 @@ impl Center {
         {
             return Some(i);
         }
-        let first = s.items.iter().position(|j| j.state != "done")?;
+        let order = s.ordered_indices();
+        let first = order
+            .iter()
+            .copied()
+            .find(|&i| s.items[i].state != "done")?;
         if s.paused || s.native.pending().is_some() {
             return Some(first);
         }
         let mut seen = BTreeSet::new();
         let mut candidates = Vec::new();
         let at = now();
-        for (i, j) in s.items.iter().enumerate().skip(first) {
+        for i in order {
+            let j = &s.items[i];
             if j.state == "done" || !seen.insert(j.group) {
                 continue;
             }
             if j.state == "acceptance" {
                 return Some(i);
             }
-            if j.state != "queued"
-                || j.plan.held
-                || j.plan.cancelled
-                || !s.native.ready_for(epoch, j.group)
-            {
+            if !Self::queue_open(s, j, epoch) {
                 break;
             }
             if self.eligible(s, j, epoch, at) {

@@ -19,6 +19,25 @@ mod wakeup;
 use std::collections::{BTreeMap, BTreeSet};
 pub(super) use wakeup::{delay, drain, position, select};
 
+pub(super) fn order_ok(tx: &dyn Tx, s: &Office, groups: &[u64]) -> Result<bool, Error> {
+    let c = Center::load(tx)?;
+    if c.leases.iter().any(|l| l.state == "held") {
+        return Ok(false);
+    }
+    let rank: BTreeMap<_, _> = groups.iter().enumerate().map(|(i, g)| (*g, i)).collect();
+    Ok(s.items.iter().filter(|j| j.state != "done").all(|j| {
+        c.predecessors(s, j.id).into_iter().all(|id| {
+            s.items.iter().find(|p| p.id == id).is_some_and(|p| {
+                if p.group == j.group {
+                    p.id < j.id
+                } else {
+                    rank.contains_key(&p.group) && rank.get(&p.group) < rank.get(&j.group)
+                }
+            })
+        })
+    }))
+}
+
 fn valid_pool(name: &str) -> bool {
     let bytes = name.as_bytes();
     (1..=48).contains(&bytes.len())

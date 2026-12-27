@@ -16,6 +16,7 @@ mod command_center;
 mod design;
 mod engine;
 mod gateway;
+mod planning;
 mod portfolio;
 mod resource_center;
 mod scheduler;
@@ -23,7 +24,8 @@ mod team;
 mod web;
 
 const PROJECT: &str = "workflow-35";
-const BUILD: &str = "5.30.0";
+const BUILD: &str = "5.31.0";
+const ORDER_FLOOR: &[u8] = b"1+order";
 // Resource layout 1 with a reader requirement. A 5.25 reader would silently
 // discard a seat withdrawal and could permit an obsolete decision to pass.
 const ROSTER_FLOOR: &[u8] = b"1+roster";
@@ -117,6 +119,8 @@ struct Job {
 }
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
 struct Office {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    orders: Vec<planning::Order>,
     #[serde(default)]
     native: gateway::Budget,
     #[serde(default)]
@@ -148,11 +152,15 @@ impl Office {
         if raw.get("serial_s77").is_some() != floor.is_some()
             || floor
                 .as_deref()
-                .is_some_and(|f| f != b"1" && f != ROSTER_FLOOR)
+                .is_some_and(|f| f != b"1" && f != ROSTER_FLOOR && f != ORDER_FLOOR)
         {
             return Err(Error::InvalidData);
         }
-        serde_json::from_slice(&data).map_err(|_| Error::InvalidData)
+        let state: Self = serde_json::from_slice(&data).map_err(|_| Error::InvalidData)?;
+        if state.has_order() != (floor.as_deref() == Some(ORDER_FLOOR)) || !state.check_orders() {
+            return Err(Error::InvalidData);
+        }
+        Ok(state)
     }
     fn put(&mut self, tx: &mut dyn Tx) -> Result<(), Error> {
         self.revision = self
@@ -161,6 +169,14 @@ impl Office {
             .ok_or(Error::SequenceExhausted)?;
         // A legacy reader ignores new optional fields. Retire the mandatory
         // legacy serial on the first incompatible commit, keeping the API stable.
+        if self.has_order() {
+            if !self.check_orders() {
+                return Err(Error::InvalidData);
+            }
+            if tx.get("office", "resource_schema")?.as_deref() != Some(ORDER_FLOOR) {
+                tx.put("office", "resource_schema", ORDER_FLOOR.to_vec())?;
+            }
+        }
         let tagged = tx.get("office", "resource_schema")?.is_some();
         let mut data = serde_json::to_value(&*self).map_err(|_| Error::InvalidData)?;
         if tagged

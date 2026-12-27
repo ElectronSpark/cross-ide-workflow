@@ -13,7 +13,18 @@ from s4b_web import budget
 from verify_snapshot import verify
 
 
+# 首次支持相应账本格式的版本。后续版本仍须实际重开同一份试验库。
+RESOURCE_READER = (5, 25)
+ROSTER_READER = (5, 30)
+
+
+def release(version):
+    major, minor, _ = version.split('.', 2)
+    return int(major), int(minor)
+
+
 def offline(p, exe):
+    assert p.p.poll() is not None and p.path == p.work / 'pilot'
     result = subprocess.run([exe, 'status', p.path], capture_output=True, check=True, timeout=15)
     return json.loads(result.stdout)
 
@@ -81,11 +92,14 @@ def drill(steps, digests, new, restore=False):
 
 
 def refuse_downgrade(p, old, reason):
-    assert p.p.poll() is not None
     before = offline(p, p.exe)
-    probe = subprocess.run([old, 'status', p.path], capture_output=True, timeout=15)
-    assert probe.returncode != 0 and b'InvalidData' in probe.stderr and b'Busy' not in probe.stderr, reason
-    assert offline(p, p.exe) == before, 'downgrade probe changed the current tip'
+    active = p.path / 'ledger' / 'active'
+    witness = active.read_bytes()
+    for op in ('status', 'serve'):
+        probe = subprocess.run([old, op, p.path], cwd=p.work, capture_output=True, timeout=15)
+        assert probe.returncode != 0 and b'InvalidData' in probe.stderr and b'Busy' not in probe.stderr, (op, reason)
+        assert active.read_bytes() == witness, 'downgrade probe changed generation or head'
+        assert offline(p, p.exe) == before, 'downgrade probe changed the current tip'
 
 
 def settled_failure(old, new, old_version):
@@ -108,10 +122,10 @@ def settled_failure(old, new, old_version):
         assert gate['failures'] == 1 and not gate['enabled'] and gate['pending'] is None
         version = state['version']
         private_plans = state['team'].get('resource_center', {}).get('schema') == 1
-        if version == '5.30.0':
+        if release(version) >= RESOURCE_READER:
             assert private_plans
-        # 5.20 不认识资源格式。5.25 已支持该格式，此例没有岗位失效记录。
-        protected = private_plans and old_version != '5.25.0'
+        # 此例只写入私有资源计划，没有岗位失权或改序记录。
+        protected = private_plans and release(old_version) < RESOURCE_READER
         p.action('pause')
         for exe in (old, new):
             assert p.action('stop')['action'] == 'stop' and p.p.wait(15) == 0
@@ -131,10 +145,11 @@ def settled_failure(old, new, old_version):
         return version
 
 
-def lost_role_downgrade(old, new, digest):
-    # 同一试验库先验证仅开单不阻止 5.25 读取，再验证失权后不可降级。
+def lost_role_downgrade(old, new, digests, old_version):
+    # 未发生失权前可回读。产生失权记录后，新旧读者按是否支持该记录分别验证。
     with trial(new) as p:
         p.action('pause')
+        digest = digests[new]
         version = check_live(p, digest, True, [], 0)
         for role in (2, 3, 4):
             p.team(1, 'inbox_role', role=role, groups=[], active=True)
@@ -153,7 +168,7 @@ def lost_role_downgrade(old, new, digest):
         assert pending['gate'] == 'pending' and not pending.get('lost_roles')
         head = stop(p, [], version, 0)
         readable = offline(p, old)
-        assert readable['build'] == '5.25.0' and readable['head'] == head
+        assert readable['build'] == old_version and readable['head'] == head
         p.start()
         assert check_live(p, digest, True, [], head) == version and original() == pending
         p.team(1, 'inbox_role', role=3, groups=[], active=False)
@@ -161,11 +176,20 @@ def lost_role_downgrade(old, new, digest):
         returned = original()
         assert returned['lost_roles'] == [3] and returned['gate'] == 'returned'
         head = stop(p, [], version, head)
-        refuse_downgrade(p, old, '5.25 accepted a decision with a lost role')
+        if release(old_version) < ROSTER_READER:
+            refuse_downgrade(p, old, 'old reader accepted a decision with a lost role')
+            outcome = 'refused'
+        else:
+            p.exe = old
+            p.start()
+            assert check_live(p, digests[old], True, [], head) == old_version and original() == returned
+            head = stop(p, [], old_version, head)
+            p.exe = new
+            outcome = 'preserved'
         p.start()
         assert check_live(p, digest, True, [], head) == version and original() == returned
         stop(p, [], version, head)
-        print('5.25 read the pending decision and refused after role loss. Original returned and unsigned.')
+        print(old_version, outcome, 'after role loss. Original returned and unsigned.')
 
 
 if __name__ == '__main__':
@@ -181,7 +205,7 @@ if __name__ == '__main__':
     print('old', digests[old], 'new', digests[new])
     old_version = drill((old, new, old, new), digests, new)
     new_version = settled_failure(old, new, old_version)
-    if (old_version, new_version) == ('5.25.0', '5.30.0'):
-        lost_role_downgrade(old, new, digests[new])
+    if release(old_version) >= RESOURCE_READER and release(new_version) >= ROSTER_READER:
+        lost_role_downgrade(old, new, digests, old_version)
     drill((new, new), digests, new, restore=True)
     print('Cold rollout, rollback, re-upgrade and current-tip restore passed')
