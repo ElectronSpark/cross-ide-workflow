@@ -502,7 +502,10 @@ fn handle(
                 _ => Err("未知协作区域".into()),
             }
         };
-        if reply.is_ok() {
+        if reply
+            .as_ref()
+            .is_ok_and(|value| cmd.area != "design" || value["unchanged"] != true)
+        {
             if !matches!(cmd.area.as_str(), "board" | "portfolio" | "design") {
                 tx.put(
                     "team",

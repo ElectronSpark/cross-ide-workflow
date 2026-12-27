@@ -2080,7 +2080,7 @@ function designProposal(item,version,latest) {
   const steps = el("details",null,"revision");
   steps.id = "designSteps";
   steps.append(el("summary","任务分解与验收建议 · "+proposal.steps.length+" 项"),
-    el("p","仅供设计评议，尚未生成实施工单。","small"));
+    el("p",version.plan ? "原方案建议。已生成的草案见本版实施与验收计划。" : "仅供设计评议，尚未生成实施工单。","small"));
   for (const step of proposal.steps) {
     steps.append(group("fragment stack tight",el("h3",step.clause+" · "+step.work),
       fieldList(["验证方法",step.test],["预期结果",step.expected],["验收证据",step.evidence])));
@@ -2123,6 +2123,36 @@ function designDecision(item,version) {
   freeze.id = "designFreeze";
   return group("action between",group("copy",el("h3","签认设计基线"),
     el("p","仅可签认已独验的推荐方案「"+proposal.chosen+"」。改选需修订并重新独验。")),freeze);
+}
+function designPlan(item,version,latest) {
+  const {baseline,revision,plan} = version;
+  const label = "需求 #"+item.id+" · 第 "+revision+" 版";
+  if (!plan) {
+    const generate = teamButton("生成待核准草案",() => teamForm("design","生成实施工单草案与验收计划",
+      label+" · "+baseline.option+"\n基线摘要 "+baseline.digest+
+      "\n仅在设计中心按条款生成待核准草案，不进入执行队列、不派发、不占用额度或席位。实施须另行核准。",
+      {op:"generate",id:item.id,revision,digest:baseline.digest},[],"确认生成草案"),"primary");
+    generate.id = "designGenerate";
+    return group("action between",group("copy",el("h3","实施与验收计划"),
+      el("p","按本版基线生成工单草案和验收步骤，等待另行核准。")),generate);
+  }
+  const status = value => badge(value === "awaiting_approval" ? "待核准" : "状态待核","warn");
+  const panel = group("fragment stack",
+    group("between",el("h3","实施与验收计划 · "+plan.cards.length+" 项"),status(plan.state)),
+    fieldList(["依据",label+(latest ? " · 最新" : " · 历史只读")],["设计工单","#"+plan.job],
+      ["采纳方案",plan.option],["基线摘要",plan.baseline],["排除项",plan.exclude]),
+    el("p","草案未派发。验收步骤和所需证据供核准时检查，尚不代表验收通过。","small"));
+  panel.id = "designPlan";
+  const covered = new Set(plan.cards.map(card => card.clause));
+  const missing = version.criteria.split(/\r?\n/).map(line => line.split("|",1)[0].trim())
+    .filter(clause => clause && !covered.has(clause));
+  if (missing.length) panel.append(el("p","缺少草案的条款　"+missing.join("、"),"notice warn"));
+  for (const card of plan.cards) {
+    panel.append(record(group("between",el("h3","条款 "+card.clause),status(card.state)),
+      fieldList(["验收条款",card.criterion],["工单草案",card.id],["实施范围",card.work],
+        ["验收编号",card.check_id],["验证方法",card.test],["预期结果",card.expected],["所需证据",card.evidence])));
+  }
+  return panel;
 }
 function renderDesignDetail(item) {
   const body = $("designBody");
@@ -2167,6 +2197,7 @@ function renderDesignDetail(item) {
   if (version.reason) body.append(evidence("修订理由",version.reason));
   if (version.proposal || !version.baseline) body.append(designProposal(item,version,latest));
   if (version.disputed || version.baseline || (latest && version.proposal)) body.append(designDecision(item,version));
+  if (version.plan || (latest && version.baseline && !version.disputed)) body.append(designPlan(item,version,latest));
   for (const node of body.querySelectorAll("details[id]")) if (expanded.includes(node.id)) node.open = true;
 }
 function renderDesign() {

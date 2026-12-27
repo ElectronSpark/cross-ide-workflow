@@ -2,6 +2,7 @@
 use super::*;
 mod baseline;
 mod options;
+mod plan;
 use std::collections::BTreeSet;
 
 fn criteria_lines(input: &str) -> Option<Vec<String>> {
@@ -53,6 +54,8 @@ struct Version {
     proposal: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     baseline: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan: Option<Value>,
     // Preserve fields written by a newer host if a previous version is used for recovery.
     #[serde(flatten)]
     extensions: std::collections::BTreeMap<String, Value>,
@@ -170,6 +173,7 @@ impl Version {
             request: None,
             proposal: None,
             baseline: None,
+            plan: None,
             extensions: Default::default(),
         })
     }
@@ -267,6 +271,9 @@ fn change(data: &mut Register, s: &mut Office, b: &Value) -> R<Value> {
         }
         return data.update(b, now());
     }
+    if b["op"] == "generate" {
+        return plan::generate(r.id, s, v, b);
+    }
     if b["op"] == "freeze" {
         baseline::freeze(s, v, b, now())?;
     } else if v.baseline.is_some() {
@@ -280,7 +287,7 @@ fn change(data: &mut Register, s: &mut Office, b: &Value) -> R<Value> {
 pub(super) fn apply(tx: &mut dyn Tx, s: &mut Office, b: &Value) -> Result<R<Value>, Error> {
     let mut data = load(tx)?;
     let reply = change(&mut data, s, b);
-    if reply.is_ok() {
+    if reply.as_ref().is_ok_and(|value| value["unchanged"] != true) {
         tx.put(
             "office",
             "designs",

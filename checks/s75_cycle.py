@@ -46,6 +46,7 @@ def cycle(p, previous=None):
     assert proposal['options'][0]['prototype'] == proto and proposal['job']==1
     assert len(proposal['feedback'])==1
     print('b: accepted original, no pre-accept import, bound feedback, controlled text, no duplicate')
+    act('generate', digest='missing', want=409)
     signature = dict(job=1, option='Beta', digest=proposal['candidate_digest'],
                      reason='lower cost', resolution='no outstanding concern', clear=True)
     for bad in [dict(clear=False),dict(clear='true'),dict(option='Alpha'),dict(job=3),
@@ -67,20 +68,44 @@ def cycle(p, previous=None):
             assert p.p.wait(15)==0
             p.exe=executor
             p.start()
+        act('generate',digest=frozen['digest'])
+        assert current()['plan']['baseline']==frozen['digest']
         installed=p.exe
         switch(previous)
         assert p.status()['version']=='5.5.0'
         act('feedback',option='Beta',note='added by 5.5 after signature')
         switch(installed)
-        assert 'baseline' not in current() and current()['disputed']==frozen
+        assert 'plan' not in current() and 'baseline' not in current() and current()['disputed']==frozen
         assert len(current()['disputed']['feedback'])==1 and len(current()['proposal']['feedback'])==2
         act('freeze',want=409,**signature)
+        act('generate',digest=frozen['digest'],want=409)
         print('Downgrade write detected, original signature preserved as disputed')
         return
     print('c: review linked to signed draft, stale binding denied, no implicit execution')
+    digest=frozen['digest']
+    act('generate',digest=digest,actor=20,want=409)
+    act('generate',digest=proposal['candidate_digest'],want=409)
+    p.action('pause')
+    act('generate',digest=digest,want=409)
+    p.action('resume')
+    assert not current().get('plan')
+    act('generate',digest=digest)
+    plan=current()['plan']
+    assert plan['job']==1 and plan['baseline']==digest and plan['option']=='Beta'
+    assert plan['exclude']=='execution' and plan['state']=='awaiting_approval'
+    assert [card['id'] for card in plan['cards']]==['D1-v1-C1','D1-v1-C2']
+    for card,step in zip(plan['cards'],reversed(case['steps']),strict=True):
+        assert step.items()<=card.items() and card['check_id']==card['id']+'-check'
+        assert card['state']=='awaiting_approval' and card['clause']+' | '+card['criterion'] in fields['criteria']
+    head=p.status()['revision']
+    assert act('generate',digest=digest)['result']['unchanged']
+    assert p.status()['revision']==head and current()['plan']==plan and p.status()['items']==original
+    print('d: ordered pending drafts, exclusions and provenance intact, repeated generation has no effect')
     mutate(p, 'revise', id=1, revision=1, **dict(fields, criteria='C1 | changed\nC2 | verify\nC4 | new'), reason='exercise')
     assert not current().get('proposal') and not current().get('baseline')
     assert designs(p)[0]['versions'][0]['baseline']==frozen
+    assert not current().get('plan') and designs(p)[0]['versions'][0]['plan']==plan
+    act('generate',digest=digest,want=409)
     mutate(p, 'freeze', id=1, revision=2, want=409, **signature)
     assert designs(p)[0]['versions'][0]['proposal']==proposal
     act('feedback', option='Alpha', note='late', want=409)

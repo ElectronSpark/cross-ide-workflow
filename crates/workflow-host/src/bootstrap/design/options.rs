@@ -62,6 +62,29 @@ fn fields(obj: &Value, names: &[&str]) -> R<()> {
     Ok(())
 }
 
+fn validate_steps(criteria: &str, steps: &[Value]) -> R<()> {
+    let mut expected: BTreeSet<_> = criteria
+        .lines()
+        .map(clause)
+        .collect::<R<Vec<_>>>()?
+        .into_iter()
+        .map(|p| p.0)
+        .collect();
+    for step in steps {
+        fields(step, &["clause", "work", "test", "expected", "evidence"])?;
+        if !expected.remove(step["clause"].as_str().unwrap_or_default()) {
+            return Err("未知或重复的条款编号".into());
+        }
+    }
+    if !expected.is_empty() {
+        return Err(format!(
+            "缺少条款的实施和验收步骤　{}",
+            expected.into_iter().collect::<Vec<_>>().join("、")
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn candidate(s: &Office, v: &Version) -> R<Value> {
     let j = s
         .items
@@ -94,23 +117,7 @@ pub(super) fn candidate(s: &Office, v: &Version) -> R<Value> {
     {
         return Err("方案重名、缺少推荐或风险依据".into());
     }
-    let mut expected: BTreeSet<_> = v
-        .criteria
-        .lines()
-        .map(clause)
-        .collect::<R<Vec<_>>>()?
-        .into_iter()
-        .map(|p| p.0)
-        .collect();
-    for step in &draft.steps {
-        fields(step, &["clause", "work", "test", "expected", "evidence"])?;
-        if !expected.remove(step["clause"].as_str().unwrap_or_default()) {
-            return Err("未知或重复的条款编号".into());
-        }
-    }
-    if !expected.is_empty() {
-        return Err("验收条款覆盖不完整".into());
-    }
+    validate_steps(&v.criteria, &draft.steps)?;
     let mut out = serde_json::to_value(draft).map_err(err)?;
     out["job"] = json!(j.id);
     out["run"] = json!(j.run);
@@ -168,6 +175,13 @@ pub(super) fn update(s: &mut Office, v: &mut Version, b: &Value, time: u64) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_steps_name_the_unmapped_clauses() {
+        let row = json!({"clause":"C2","work":"x","test":"y","expected":"z","evidence":"w"});
+        let issue = validate_steps("C1 | one\nC2 | two\nC3 | three", &[row]).unwrap_err();
+        assert!(issue.contains("C1、C3") && !issue.contains("C2"));
+    }
+
     #[test]
     fn distinct_and_bounded_names() {
         assert!(distinct_options(&["A", "B"]));
