@@ -234,11 +234,56 @@
     "checks": "S7.7j"
   },
   {
+    "id": "S78A",
+    "phase": "S7.8a",
+    "title": "统一编号、对象定位与原单双向导航",
+    "summary": "按工单号精确定位，关联需求、清单、目标与签收证据，返回时恢复原视图。",
+    "depends": "S7.7j",
+    "source": "docs/design/s78.md",
+    "checks": "S7.8a"
+  },
+  {
+    "id": "S78B",
+    "phase": "S7.8b",
+    "title": "资源调度与安全恢复",
+    "summary": "区分两类许可与本次持有，按授权和前置选单。隔离验证协作让出与局部恢复。",
+    "depends": "S7.8a",
+    "source": "docs/design/s78.md",
+    "checks": "S7.8b"
+  },
+  {
+    "id": "S78C",
+    "phase": "S7.8c",
+    "title": "首页待办、问卷、通知与进度答复",
+    "summary": "首页和原单给出一致的下一步，分开答复与启用，积压通知不遮挡申请。",
+    "depends": "S7.8b",
+    "source": "docs/design/s78.md",
+    "checks": "S7.8c"
+  },
+  {
+    "id": "S78D",
+    "phase": "S7.8d",
+    "title": "建单、转单、清单导入与临时配对恢复",
+    "summary": "统一预览与提交规则，重复转单返回原号，说明快照来源和重新配对步骤。",
+    "depends": "S7.8c",
+    "source": "docs/design/s78.md",
+    "checks": "S7.8d"
+  },
+  {
+    "id": "S78E",
+    "phase": "S7.8e",
+    "title": "反馈、岗位选择、端到端回归与正式冷升级",
+    "summary": "分主题本地导出反馈，预览收件名单与席位冲突，复验全流程并核对原库冷升级。",
+    "depends": "S7.8d",
+    "source": "docs/design/s78.md",
+    "checks": "S7.8e"
+  },
+  {
     "id": "S7D",
     "phase": "S7d",
     "title": "跨 IDE 动态岗位",
     "summary": "S7.5 仅以此为设计案例。三端身份、可用性和换岗另待实施授权。",
-    "depends": "S7.7j",
+    "depends": "S7.8e",
     "source": "docs/design/s7.md",
     "checks": "S7d"
   },

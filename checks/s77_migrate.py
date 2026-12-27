@@ -18,7 +18,7 @@ from s77_wake import _accept, _queued
 
 
 OLD = '5.20.0'
-NEW = '5.25.0'
+NEW = '5.26.0'
 
 
 def _stop(p):

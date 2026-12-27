@@ -251,6 +251,22 @@
 .resources .focusbox{padding:14px}
 .resources .resource-message{padding:10px 12px;border-left:3px solid var(--sea);background:#f6faf9;margin-bottom:14px}
 @media(min-width:1101px) and (max-width:1260px){.zone button span{display:none}}
+/* S7.8 工作台与恢复 */
+.workbench :is(input,textarea,select){display:block;width:100%;max-width:100%;min-width:0;margin:5px 0;font:inherit;color:inherit;padding:7px 10px;border:1px solid #b9caca;border-radius:8px}
+.workbench textarea{resize:vertical}
+.workbench .mctrl :is(input,select){display:inline-block;width:auto}
+.workbench .mctrl button[aria-pressed=true]{background:var(--ink);color:white}
+.workbench .mctrl>*{max-width:100%;min-width:0}
+.workbench .ticket+.ticket,.workbench .mctrl+.msides,.workbench .mctrl+.ticket{margin-top:12px}
+.workbench .ticket .mctrl:first-child{margin-top:0}
+.workbench .wb-list{display:grid;gap:4px;margin:10px 0;list-style:none;padding:0}
+.workbench .wb-list li{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;padding:6px 8px;gap:4px;background:var(--bg);border-radius:5px}
+.workbench .wb-list li small{flex-basis:100%}
+.workbench .wb-hits{max-height:14em;overflow:auto}
+.workbench .wb-count{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px}
+.workbench .wb-count button{flex:1 1 86px;padding:6px}
+.workbench .wb-count b{display:block;font-size:20px}
+.workbench pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px}
 </style>
 </head>
 <body>
@@ -849,7 +865,18 @@ const resourceSteps=[
 pages.push(...resourceSteps.map(([label,sub,title,intro,feedback])=>[label,sub,title,intro,'s77',feedback]));
 zones.push(['资源管理中心','S7.7',resourceSteps.map((_,i)=>resourcePage+i)]);
 zoneTitles.push(['资源管理中心 · 本机试验池','S7.7 离线模拟　/　记录只留在本页。无真实授权、预扣、派发或设备操作。未启用跨端接管及 S7d。']);
-const zoneOrder=[bootZone,designZone,commandZone,resourceZone,runZone,runZone+1,0,1,5,4,2,3];
+const wbPage=pages.length,wbZone=zones.length;
+const wbSteps=[
+ ['查单与追溯','01 · 06 · 07','要在哪张单上操作？','试搜 #1、#41 或 #999，再从原单查看实施依据或发起提问。','任务管理'],
+ ['排队与恢复','02 · 03','获批的前置单能继续吗？','先核对等待原因，再看占用凭据。切到协作让出，可以改变现场并比较恢复范围。','抢占'],
+ ['首页与审批','04 · 05 · 11','下一步该谁办理？','两单排队，共用一份申请。先问进度，再去核准、启用和核对收尾。','决策与请求'],
+ ['建单与重连','08 · 09 · 10','这次提交会新增几张单？','对比原稿和去重结果。试试停派、重启或临时配对失效后能保留什么。','任务管理'],
+ ['反馈与岗位','12 · 13','意见归哪里，谁可以收件？','在几个页面间切换并预览本地反馈。试选重叠组，核对两名独立复核者。','多播与组播']
+];
+pages.push(...wbSteps.map(([name,sub,title,intro,topic])=>[name,sub,title,intro,'s78',[topic,'验收方案']]));
+zones.push(['工作台与恢复','S7.8',wbSteps.map((_,i)=>wbPage+i)]);
+zoneTitles.push(['工作台与恢复 · 交互评审','S7.8 离线模拟　/　各例使用独立的合成记录。无真实审批、派发、抢占或重启，不启用 S7d。']);
+const zoneOrder=[bootZone,designZone,commandZone,resourceZone,wbZone,runZone,runZone+1,0,1,5,4,2,3];
 const runButton=(key,label,main=false,disabled=false)=>'<button data-run="'+key+'" '+(main?'class="primary" ':'')+(disabled?'disabled':'')+'>'+label+'</button>';
 const runTicket=(label,state,kind,owner,next,actions='')=>'<section class="ticket '+(kind==='good'?'ready':kind==='plain'?'wait':'')+'"><div class="between"><strong>'+label+'</strong>'+pill(state,kind)+'</div><p>'+owner+'</p><small>'+next+'</small>'+actions+'</section>';
 function runFrame(heading,inner,keys){
@@ -1913,6 +1940,7 @@ function showPage(){
  if(zone===designZone)designScreen();
  if(zone===commandZone)commandScreen();
  if(zone===resourceZone)resourceLab.screen();
+ if(zone===wbZone)workbench.screen();
  if(page===1){
  $('demo').innerHTML=split(pick('p','申请者基准优先级',['P0 未核准','P0 已核准','P1','P2','P3','P4'])+pick('mode','资源管理方式',['逻辑预约','只读观测','受控分配'])+pick('condition','当前条件',['安全点已核实','提交临界区','外部效果未知','独立复核中','信号或回读缺失'])+'<label class="check"><input type="checkbox" data-field="stop" '+(choices.stop?'checked':'')+'>存在有效停令</label>');
  schedule();
@@ -1943,6 +1971,7 @@ $('zones').addEventListener('click',e=>{
  $('zones').querySelector('[aria-pressed=true]').focus({preventScroll:true});
 });
 $('demo').addEventListener('input',e=>{
+ if(zone===wbZone&&e.target.dataset.wbInput&&!e.isComposing)workbench.input(e.target);
  if(zone===commandZone&&'answer' in e.target.dataset){
   command.draft[e.target.dataset.answer]=e.target.value;
  }
@@ -1956,6 +1985,7 @@ $('demo').addEventListener('input',e=>{
 $('demo').addEventListener('click',e=>{
  const b=e.target.closest('button');if(!b||b.disabled)return;
  const d=b.dataset;
+ if(zone===wbZone&&'wb' in d){workbench.act(d.wb);return;}
  if(zone===resourceZone&&'resource' in d){resourceLab.act(d.resource);return;}
  if(zone===commandZone&&'command' in d){commandAction(d.command);return;}
  if(zone===designZone&&('design'in d||'trial'in d)){designAction(d.design??'trial'+d.trial);return;}
@@ -1990,6 +2020,7 @@ $('demo').addEventListener('click',e=>{
 });
 $('demo').addEventListener('change',e=>{
  const el=e.target;
+ if(zone===wbZone&&el.dataset.wbSelect){workbench.select(el.dataset.wbSelect,el.value);return;}
  if(el.id==='versionGuard'){versionCase=+el.value;versionChecked=false;versionScreen();mFocus('#versionGuard');return;}
  if(el.id==='outage'){outage=+el.value;rescueStep=0;rescueHeld=false;rescueScreen();mFocus('#outage');return;}
  if(el.id==='dualFault'){dual=newDual(+el.value);dualScreen();mFocus('#dualFault');return;}
@@ -2030,7 +2061,279 @@ $('export').addEventListener('click',()=>{
  downloadJSON(result,'workflow-design-feedback.json');
  $('tip').textContent='已请求浏览器下载 '+topics.length+' 项评审表，未填写的主题标为未评议。';
 });
-showPage();saveNote();
+// S7.8 合成样例。只在用户操作时改变场景，查看和切换页面不触发调度。
+const workbench=(()=>{
+ const actions=new Map(),fields=new Map();
+ const btn=(key,label,action,enabled=true,kind='')=>{
+  if(enabled)actions.set(key,action);
+  return '<button data-wb="'+key+'"'+(enabled?'':' disabled')+
+   (kind==='primary'?' class="primary"':typeof kind==='boolean'?' aria-pressed="'+kind+'"':'')+'>'+label+'</button>';
+ };
+ const bar=(...items)=>'<div class="mctrl">'+items.join('')+'</div>';
+ const tabs=(key,labels,index,set)=>bar(...labels.map((label,i)=>btn(key+i,label,()=>set(i),true,i===index)));
+ const panel=(name,body)=>'<section class="ticket"><h3>'+name+'</h3>'+body+'</section>';
+ const pair=(left,right)=>'<div class="msides"><div>'+left+'</div><div>'+right+'</div></div>';
+ const list=rows=>'<ul class="wb-list">'+rows.map(row=>'<li>'+row+'</li>').join('')+'</ul>';
+ const field=(key,title,value,set,rows=0)=>{
+  fields.set(key,set);
+  const attr=' data-wb-input="'+key+'"';
+  return '<label>'+title+(rows?'<textarea rows="'+rows+'"'+attr+'>'+safe(value)+'</textarea>':
+   '<input type="search"'+attr+' value="'+safe(value)+'">')+'</label>';
+ };
+ const dropdown=(key,title,items,index,set)=>{
+  fields.set(key,set);
+  return '<label>'+title+'<select data-wb-select="'+key+'">'+items.map((name,i)=>
+   '<option value="'+i+'"'+(index===i?' selected':'')+'>'+name+'</option>').join('')+'</select></label>';
+ };
+ function input(el){
+  const key=el.dataset.wbInput,pos=el.selectionStart;
+  fields.get(key)(el.value);
+  screen();
+  const current=$('demo').querySelector('[data-wb-input="'+key+'"]');
+  current.focus({preventScroll:true});current.setSelectionRange(pos,pos);
+ }
+ function select(key,value){
+  fields.get(key)(+value);screen();mFocus('[data-wb-select="'+key+'"]');
+ }
+ function act(key){
+  actions.get(key)?.();
+  screen();mFocus('[data-wb="'+key+'"]');
+ }
+ // A · 编号只在同类对象中精确匹配。多条命中时须重新指定办理对象。
+ const jobs=Array.from({length:41},(_,i)=>i+1);
+ const title=n=>({3:'指令转单',36:'S7.7f 结算',40:'S77J 迁入',41:'S77J 自托管'}[n]||'例行核对');
+ const matching=q=>jobs.filter(n=>q.startsWith('#')?q==='#'+n:('#'+n+' '+title(n)).toLowerCase().includes(q.toLowerCase()));
+ const identity=()=>({query:'#41',entry:0,job:41,other:0,ask:0,evidence:false,defect:false});
+ let a=identity();
+ function search(q){
+  const hits=matching(q.trim());
+  Object.assign(a,{query:q,job:hits.length===1?hits[0]:0,other:0,ask:0,evidence:false});
+ }
+ function openJob(n){search('#'+n);}
+ // 地址只带经过限定的视图与原号。筛选、正文和滚动位置留在本页。
+ function question(n){
+  a.scroll=window.scrollY;a.ask=n;
+  history.replaceState(null,'','#s78/job/'+a.job);
+  history.pushState(null,'','#s78/ask/'+n);
+ }
+ function follow(){
+  const m=location.hash.match(/^#s78\/(job|ask)\/([1-9]\d?)$/);
+  if(!m||!jobs.includes(+m[2]))return;
+  const n=+m[2];
+  if(m[1]==='ask')a.ask=n;
+  else if(a.job===n)a.ask=0;
+  else openJob(n);
+  page=wbPage;showPage();
+  if(!a.ask)window.scrollTo(0,a.scroll||0);
+ }
+ window.addEventListener('popstate',follow);
+ function locate(){
+  if(!a.ask&&location.hash.startsWith('#s78/'))history.replaceState(null,'',a.job?'#s78/job/'+a.job:'#s78');
+  if(a.ask)return panel('指挥与审批 · #'+a.ask+' '+title(a.ask),
+   detail('就 #'+a.ask+' 提问 · 限定上下文预览','仅附原号、阶段和待办摘要，不附原单正文。尚未启动分析。')+
+   bar(btn('back','返回原筛选',()=>{if(a.scroll!=null)history.back();else{openJob(a.ask);history.replaceState(null,'','#s78/job/'+a.job);}}),
+    btn('history','查看 #1 历史对话',()=>{a.ask=1;history.replaceState(null,'','#s78/ask/1');},a.ask!==1)));
+  const hits=matching(a.query.trim()),n=a.job;
+  const choose=id=>btn('job'+id,'#'+id+' '+title(id),()=>{a.job=id;a.other=0;a.evidence=false;},true,id===n);
+  const results=panel('跨页定位',tabs('entry',['工单中心','协作看板','指挥与审批','项目清单'],a.entry,i=>{a.entry=i;a.other=0;})+
+   field('query','工单号或正文',a.query,search)+'<small>命中 '+hits.length+' / 41 · # 加编号精确查单</small>'+
+   '<div class="wb-hits">'+bar(...hits.map(choose))+'</div>');
+  if(!n)return pair(results,detail('未选择办理对象',hits.length?'请点选一张原单。':'无匹配工单，已清空旧选择。',true));
+  const linked=n>=40;
+  const selected=panel('当前工单 #'+n+' · '+title(n),
+   bar(btn('ask','就 #'+n+' 提问',()=>question(n),true,'primary'),
+    linked?btn('evidence','反查 S77J',()=>{a.evidence=!a.evidence;}):'')+
+   dropdown('other','关联另一张单',[ '请手选',...jobs.filter(id=>id!==n).map(id=>'#'+id+' '+title(id))],
+    jobs.filter(id=>id!==n).indexOf(a.other)+1,i=>{a.other=jobs.filter(id=>id!==n)[i-1]||0;})+
+   (a.other?detail('关联确认 · #'+n+' 与 #'+a.other,'预览关系，不改变原单。'):'<small>第二张单未选，不能确认。</small>'));
+  const evidence=linked&&(a.evidence||a.entry===3)?panel('项目清单 S77J · 目标已关闭',
+   '<p>需求 #29 已登记 · 设计签认另核 · 两单均已签收</p>'+
+   bar(...[40,41].map(id=>btn('receipt'+id,'签收证据 → #'+id,()=>openJob(id))),
+    btn('defect','查看复发依据',()=>{a.defect=true;}))+
+   (a.defect?detail('历史缺陷 S2-01 · 对照样例','核对来源与旧断言。关联和同因确认另办，不自动重开。'):'')
+  ):'';
+  return pair(results,selected+evidence);
+ }
+ // B · 三个互不写入彼此数据的试验。资源许可与通道授权分开查。
+ const scheduling=()=>({tab:0,old:false,fixed:false,approved:false,cycle:false,capacity:false,
+  proof:0,round:1,guard:0,step:0,changed:0,stop:false,lost:false,stale:false});
+ let b=scheduling();
+ function queue(){
+  const blocked=!b.approved&&!b.fixed;
+  const outcome=blocked?(b.old?'原范围冲突 · 暂停相关新领':'新配置拒绝保存'):'边界已核清 · 仅预演';
+  const first=b.fixed?'A 已无此依赖，先核 A。':'A 仍需等待 C 签收。';
+  const route=b.fixed?'A 可按原顺序办理':b.approved?'B、C 可按就绪顺序重新评估':'C 位于首个未批准目标 B 之后';
+  return pair(panel('目标队列 · A → B → C',
+   tabs('policy',['试配新范围','核对旧范围'],+b.old,i=>{Object.assign(b,{old:!!i,approved:false,fixed:false});})+
+   list(['A · 已批'+pill(b.fixed?'已核实误连':'等待 C','cool'),
+    'B · 队列边界'+pill(b.approved?'另批已启用':'未批',b.approved?'good':'risk'),'C · 已批'+pill(blocked?'边界外':'按原顺序核对')])+
+   detail(outcome,first+route+'。未增加预留或预扣。',blocked)+
+   bar(btn('correct','模拟查证 A 误连并更正',()=>{b.fixed=true;},blocked),
+    btn('approveB','模拟另批并启用 B',()=>{b.approved=true;},blocked))),
+   panel('整组申请 · 试验单 X',
+    '<p>需要独占测试台和执行席各 1 份。未满足整组时不先占其中一项。</p>'+
+    list(['测试台'+pill('空闲 1','good'),'执行席'+pill(b.capacity?'空闲 1':'由 Y 持有',b.capacity?'good':'risk')])+
+    detail(b.capacity?'整组可申请 · 仍待最终核权':'X 等待 Y · 占用 0 / 2',
+     b.cycle?'拒绝 Y → X → Y 的等待环，原图与占用不变。':'试让 Y 反过来等待 X。审批缺口和容量等待分别核对。')+
+    bar(btn('cycle','试加反向依赖',()=>{b.cycle=true;},!b.capacity),
+     btn('capacity','核实 Y 归还执行席',()=>{b.capacity=true;b.cycle=false;},!b.capacity))));
+ }
+ function leases(){
+  const first=b.round===1;
+  const proof=[
+   ['资源许可 2 · #41','操作 390 → 申请 #13 → 通道授权 25。后续撤销记录注明池名、许可号及“阶段结束”。'],
+   ['通道授权 25 · #41','申请 #13 · 操作 390，反查制作租约使用资源许可 2。'],
+   ['通道授权 2 · #29','历史撤销记录，只属 #29。与操作 390 无关联。']
+  ][b.proof];
+  return pair(panel('历史租约 · #41 制作 · 操作 390',
+   tabs('proof',['资源许可 2','通道授权 25','通道授权 2'],b.proof,i=>{b.proof=i;})+detail(...proof)+
+   bar(btn('origin','返回工单 #41',()=>{openJob(41);page=wbPage;showPage();}))),
+   panel('独立样例 · 三池各 1 份',
+    tabs('round',['排队','首次制作','退修制作'],b.round,i=>{b.round=i;})+
+    list([['bench · 每次',true],['initial · 仅首次',b.round<2],['revision · 仅重试',b.round===2]].map(([pool,use])=>
+     pool+pill(!use?'跳过':b.round?'本次已持有':'可申请',use?'good':'plain')))+
+    '<small>'+(b.round?'按操作 '+(first?1:2)+' 的实领租约显示，受阻 0。另一请求仍被 bench 独占挡住。':'按当前空闲量预估，尚未占用。')+'</small>'));
+ }
+ // 先核实原件，再沿产物的直接依赖逐项判断。第 4 项对照与测量无关。
+ function recoveryPlan(){
+  const invalid=new Set();
+  const rows=[['校验包',[]],['测量',['校验包']],['汇总',['测量']],['独立对照',[]]].map(([name,parents])=>{
+   const cause=parents.find(p=>invalid.has(p));
+   const reason=cause?cause+' 需重做':b.changed===2&&name==='校验包'?'包摘要不符':
+    b.changed===1&&name==='测量'?'临时测量数据丢失':'';
+   if(reason)invalid.add(name);
+   return name+pill(reason?'重做':'复用',reason?'risk':'good')+'<small>'+(reason||'摘要、输入及适用环境已核')+'</small>';
+  });
+  return list(rows)+detail('重做 '+invalid.size+' / 4 项','保留原检查点和独立结果。只重做失效项及引用它的下游。');
+ }
+ function yieldLab(){
+  const s=b.step,held=s<3,ready=s===4&&!b.stop&&!b.lost;
+  const notices=['P1 的其余条件已齐，只有测试台被 P4 占用。','持有人可以拒绝。须在安全点确认停写、核清效果，再回读检查点 K40。',
+   '已停写并核实 K40。尚未收到释放凭据，保持原占用。','核实释放后重新竞争，P1 获得测试台。原单 #40 挂起。',
+   'P1 已归还。原单须复核权限、版本和整组容量。','原单第 2 次取得测试台，旧票失效。先恢复环境再核查结果。',
+   '测试台已按 K40 重配并通过回读。下表仅列重做范围，未重放外部动作。'];
+  const guard=['安全点','提交中 · 不可抢占','独验中 · 不可抢占','原操作未决 · 只对账'];
+  const notice=b.lost?'回执未决 · 保留占用，按原操作对账，禁止重放。':b.stop?'停令生效，禁止重新领取。':s===0&&b.guard?guard[b.guard]+'。保留原票，等待核清。':notices[s];
+  const next=['请求协作让出','同意并封存 K40','核实释放并重新竞争','核实 P1 归还','复核并整组重领','重配测试台并核验'];
+  const advance=s===0?!b.guard:s===4?ready:!b.lost;
+  return pair(panel('隔离仲裁器 · 测试台 1 台',
+   (s===0?dropdown('guard','原 #40 所处阶段',guard,b.guard,i=>{b.guard=i;}):'')+
+   list(['当前持有者'+pill(held?'#40 · P4 · 栅栏 10':s===3?'P1 · 栅栏 11':s===4?'无':'#40 · P4 · 栅栏 12','cool'),
+    '原单 #40'+pill(['执行中','待同意','待核释放','已挂起','待重领','待核验','已核验'][s])])+
+   detail('第 '+(s+1)+' 步 · '+(next[s]||'核验完成'),notice,!advance)+
+   bar(s<6?btn('next',next[s],()=>{b.step++;},advance,'primary'):'',
+    s===1?btn('refuse','持有人拒绝',()=>{b.step=0;}):'',
+    s===2?btn('lost',b.lost?'按原号查到释放凭据':'模拟回执丢失',()=>{b.lost=!b.lost;}):'',
+    s===4?btn('stop',b.stop?'解除停令':'模拟停令',()=>{b.stop=!b.stop;}):'',
+    s>=3?btn('stale','试用旧票',()=>{b.stale=true;}):'',
+    btn('restart','重置让出演练',()=>{b=scheduling();b.tab=2;}))+
+   (b.stale?'<p>拒绝旧栅栏 10，未改变归属。</p>':'')),
+   panel('沿 K40 核对 · 只重做必要步骤',
+    (s<6?dropdown('changed','归还后的现场',['仅测试台配置变化','临时测量数据丢失','校验包摘要不符'],b.changed,i=>{b.changed=i;}):
+     '<p>重配并核验通过 · '+['仅配置变化','临时测量数据丢失','校验包摘要不符'][b.changed]+'</p>')+
+    (s===6?recoveryPlan():route(['校验包','测量','汇总'])+
+     '<p>另有独立对照。可复用的结果要核对摘要和依赖。测试台须重配并核验，丢失的临时数据须重建。</p><small>未核实效果、身份或释放凭据时不得接续。真实执行席不参与抢占。</small>')));
+ }
+ function resources(){
+  return tabs('pool',['队列与防环','许可与实领','协作让出与恢复'],b.tab,i=>{b.tab=i;})+[queue,leases,yieldLab][b.tab]();
+ }
+ // C · 顶部数字与问答共用同一阶段。阅读通知不改变审批或已读状态。
+ const approval=()=>({stage:0,focus:-1,question:0,notice:0,reading:false,read:new Set()});
+ let c=approval();
+ function inbox(){
+  const i=c.stage,ask=['主控核准申请 #8','主控启用已批范围','制作岗交回 · 无需重发','签收岗验收两单','主控核对覆盖后关闭目标','无需后续办理'][i];
+  const stages=['待核准 · 未领取','已批准 · 未领取','首单制作中，次单排队','两单待验收','已签收 · 目标待关闭','已签收 · 目标已关闭'];
+  const stats=[['待我批准',+(i===0)],['待启用',+(i===1)],['排队',i<2?2:i===2?1:0],['在途',+(i===2)],['待验收',i===3?2:0]];
+  const count='<div class="wb-count">'+stats.map(([label,n],j)=>btn('stat'+j,label+'<b>'+n+'</b>',()=>{c.focus=j;},n>0)).join('')+'</div>';
+  const local=bar(btn('status','现在进展如何？',()=>{c.question=1;}),btn('todo','下一步要我做什么？',()=>{c.question=2;}));
+  const answer=c.question?detail((c.question===1?'进度 · ':'下一步 · ')+stages[i],ask+'。本机查询，新增执行单 0。'):'';
+  const task=panel('申请 #8 · 仅 #1、#2',
+   '<p>'+stages[i]+' · '+(i<2?'启动 0':'仅限原范围')+'</p>'+local+answer+
+   bar(i<5?btn('task',ask+' →',()=>{c.focus=i<2?i:i+1;},true,'primary'):'')+
+   (c.focus>=0?detail(c.focus===2?'排队详情 · #1、#2':ask,
+    ['核对问卷。答复仅保留决定，不产生实领。','核对订阅、绑定、能力。限 #1、#2 共 6 次，有效 2 小时。','仅 #1 在途，#2 排队。','分别核对两单独验结果和交付物。','覆盖 2 / 2，另行办理关闭。'][i]+
+    bar(btn('advance',['模拟批准','启用原批准范围','模拟依序交回并独验','模拟逐单验收','模拟关闭目标'][i],()=>{c.stage++;c.focus=-1;c.question=0;},c.focus!==2,'primary'))):'')+
+   '<details><summary>高级操作 · 整批替换预览</summary>示例旧范围 #1、#2 余 6 次 / 2 小时 → 新范围 #1 余 3 次 / 1 小时。旧范围和余额会被替换。</details>');
+  const n=c.notice;
+  const notices=panel('通知 · 未读 '+(150-c.read.size)+' / 150',
+   '<p>按工单聚合 · #1、#2 各 75 条</p><small>第 '+(n+1)+' / 15 页 · 每页 10 条</small>'+
+   list([1,2].map(j=>'#'+j+' · 5 条'+pill('本页未读 '+Array.from({length:5},(_,k)=>n*10+2*k+j).filter(v=>!c.read.has(v)).length)))+
+   bar(btn('prev','上一页',()=>{c.notice--;c.reading=false;},n>0),btn('more','下一页',()=>{c.notice++;c.reading=false;},n<14),
+    btn('read','查看本页首条',()=>{c.reading=true;}))+
+   (c.reading?detail('通知 '+(n*10+1)+' · #1','历史进度提醒。'+bar(btn('mark','标记此条已读',()=>c.read.add(n*10+1),!c.read.has(n*10+1)))):''));
+  return count+pair(task,notices);
+ }
+ // D · 去重与数量上限用同一份预览。断线、恢复和查询均不重放提交。
+ const intake=()=>({draft:'A\nA\nB',paused:false,link:0,created:0,repeat:false,preview:false,imported:false});
+ let d=intake();
+ function forms(){
+  const lines=d.draft.split(/\r?\n/).map(v=>v.trim()).filter(Boolean),items=[...new Set(lines)];
+  const enabled=!d.paused&&!d.link;
+  const states=['正常 · 临时配对','正在重启 · 等待服务恢复','服务不可达 · 先查原实例','配对失效 · 服务正常'];
+  const form=panel('拆单预览 · 最多 5 项',field('draft','每行一项',d.draft,v=>{d.draft=v;d.created=0;},5)+
+   detail(lines.length+' 行 → '+items.length+' 项','按首现顺序合并 '+(lines.length-items.length)+' 行重复内容。'+
+    (items.length>5?'去重后仍超限。':'')+safe(items.join('、')),items.length>5)+
+   bar(btn('pause',d.paused?'解除停派':'模拟停派',()=>{d.paused=!d.paused;},!d.link),
+    btn('create','模拟建单',()=>{d.created=items.length;},enabled&&items.length>0&&items.length<=5&&!d.created,'primary'),
+    btn('repeat','重复转单查重',()=>{d.repeat=true;},!d.link))+
+   (d.created?'<p>同一预览已建 '+d.created+' 单。未派发。</p>':'')+
+   (d.repeat?bar(btn('job3','已有关联 #3 · 查看进度',()=>{openJob(3);page=wbPage;showPage();})):'' )+
+   (d.paused?'<small>已停派，可查看进度，保留原稿。</small>':''));
+  const connect=panel('连接状态',dropdown('link','模拟本机入口',states,d.link,i=>{d.link=i;})+
+   (d.link===3?detail('临时配对失效 · 403','本机服务已响应。核对工程和申请号，在本机重新核准。配对不恢复派发权限。'+
+    bar(btn('pair','模拟本机重新配对',()=>{d.link=0;})),true):'<small>长期入口和临时配对有效期不同。重连不补发。</small>')+
+   bar(btn('exportDraft','下载当前拆单草稿',()=>downloadJSON({draft:d.draft},'s78-draft.json'))));
+  return pair(form,connect+panel('导入本版本内置快照',
+   '<p>5.25.0 · 编译时嵌入 bootstrap.json，未扫描项目目录。</p>'+
+   (d.imported?detail('已导入 · 71 条','执行单和授权均新增 0。'):
+    d.preview?detail('31 → 71 条 · 新增历史 40 条','只补清单，执行单和授权均新增 0。'+
+     bar(btn('cancel','取消',()=>{d.preview=false;}),btn('import','模拟导入',()=>{d.imported=true;},enabled))):
+    bar(btn('preview','预览变更',()=>{d.preview=true;})))));
+ }
+ // E · 工作台反馈和页脚的设计评议互相独立。导出只列显式意见。
+ const menu=['工单中心','指挥与审批','协作看板','协作收件','决定与知识','设计中心','资源管理中心','入口与通道','项目清单','运行维护'];
+ const feedback=()=>({topic:1,notes:menu.map(()=>''),preview:false,group:new Set(),filter:'',roster:false,dirty:false});
+ let e=feedback();
+ const opinions=()=>menu.map((topic,i)=>({topic,note:e.notes[i]})).filter(row=>row.note.trim());
+ function people(){
+  const entries=[['校对组',[2,3]],['验收组',[3,4]],['甲岗 · 制作人',[2]],['乙岗 · 盲审',[3]],['丙岗 · 操作复核',[4]]];
+  const users=[...new Set([...e.group].flatMap(i=>entries[i][1]))].sort();
+  const missing=[3,4].filter(id=>!users.includes(id));
+  const eligible=!missing.length&&!users.includes(2);
+  const topics=panel('来自当前页的反馈',
+   dropdown('topic','工作台页面',menu,e.topic,i=>{e.topic=i;e.preview=false;})+
+   field('opinion',menu[e.topic]+' · 意见',e.notes[e.topic],value=>{e.notes[e.topic]=value;e.dirty=true;e.preview=false;},3)+
+   '<small>已填 '+opinions().length+' 类 · '+(e.dirty?'离开前请导出，刷新将丢失意见。':'仅本页保留，不上传。')+'</small>'+
+   bar(btn('json','预览本地 JSON',()=>{e.preview=true;}),
+    btn('save','下载反馈',()=>{downloadJSON(opinions(),'s78-feedback.json');e.dirty=false;},!!opinions().length))+
+   (e.preview?'<pre>'+safe(JSON.stringify(opinions(),null,2))+'</pre>':''));
+  return pair(topics,panel('协作收件 · 决定必需席',
+   field('findSeat','搜索组或岗位',e.filter,v=>{e.filter=v;})+
+   bar(...entries.map(([name],i)=>name.includes(e.filter.trim())?btn('seat'+i,name,()=>{
+    if(e.group.has(i))e.group.delete(i);else e.group.add(i);
+   },true,e.group.has(i)):''),
+    btn('roster','查看名册',()=>{e.filter='';e.roster=true;}))+
+   (e.roster?'<p>甲岗 #2 制作 · 乙岗 #3 盲审 · 丙岗 #4 操作复核</p>':'')+
+   detail('预期收件 '+users.length+' 人 · 已去重',users.map(id=>'#'+id).join('、')+
+    (users.includes(2)?' · 制作人 #2 与独验冲突。':'')+
+    (missing.length?' 缺独立席 '+missing.map(id=>'#'+id).join('、')+'。':'')+
+    (eligible?' 两席符合示例资格。':'')+' 主控不能代签。',!eligible)));
+ }
+ const screens=[locate,resources,inbox,forms,people];
+ const reset=[()=>{a=identity();},()=>{b=scheduling();},()=>{c=approval();},()=>{d=intake();},()=>{e=feedback();}];
+ function screen(){
+  actions.clear();fields.clear();
+  const tab=page-wbPage;
+  const top='<div class="mactive">'+pill('S78'+'ABCDE'[tab]+' · 问题 '+wbSteps[tab][1],'cool')+
+   btn('reset','重置本组样例',reset[tab],tab!==4||!e.dirty)+'</div>';
+  $('demo').innerHTML='<div class="journey resources workbench">'+top+screens[tab]()+'</div>';
+ }
+ window.addEventListener('beforeunload',event=>{
+  if(e.dirty){event.preventDefault();event.returnValue=true;}
+ });
+ return {screen,act,input,select,follow};
+})();
+showPage();saveNote();workbench.follow();
 </script>
 </body>
 </html>

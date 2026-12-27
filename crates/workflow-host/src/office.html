@@ -813,6 +813,76 @@ function result(message,level="good") {
   show("result",true);
   $("result").scrollIntoView({block:"nearest"});
 }
+function ticketNumber(query) {
+  const text = query.trim();
+  if (!text.startsWith('#')) return null;
+  if (!/^#[1-9][0-9]*$/.test(text)) return 0;
+  const number = Number(text.slice(1));
+  return Number.isSafeInteger(number) ? number : 0;
+}
+// Browser history carries only a local view index. Filters and object IDs never enter the URL.
+let viewSeq=0;
+const views=new Map();
+function viewState() {
+  return {name:document.querySelector("[data-page][aria-current=page]")?.dataset.page || "work",
+    filter,selected,chosen,commandJob,designId,designRevision,selectedResource,y:scrollY,
+    fields:Object.fromEntries(["workSearch","planSearch","phase","commandQuery","designQuery",
+      "boardQuery","iteration","resourceQuery"].map(id=>[id,$(id).value]))};
+}
+function navigate(name,prepare) {
+  if (!state) return page(name);
+  const prev=viewState();
+  if (name===prev.name&&!prepare) return;
+  const key=history.state?.view ?? ++viewSeq;
+  views.set(key,prev);
+  history.replaceState({view:key},"");
+  page(name);
+  scrollTo(0,0);
+  prepare?.();
+  const id=++viewSeq;
+  views.set(id,viewState());
+  history.pushState({view:id},"");
+  while(views.size>80) views.delete(views.keys().next().value);
+}
+window.addEventListener("popstate",event=>{
+  const v=views.get(event.state?.view);
+  if(!state||!v||document.querySelector('[data-page="'+v.name+'"]')?.hidden) return;
+  for(const [id,value] of Object.entries(v.fields)) $(id).value=value;
+  ({selected,chosen,commandJob,designId,designRevision,selectedResource}=v);
+  page(v.name);
+  if(v.name==="work") setFilter(v.filter);
+  if(v.name==="plan") renderPlan();
+  if(v.name==="design") renderDesign();
+  if(v.name==="board") renderBoard();
+  if(v.name==="resources") renderResources();
+  if(v.name==="commandCenter") renderCommandCenter(state.team?.command_center);
+  scrollTo(0,v.y);
+});
+function viewButton(label,action) {
+  const button=el("button",label);
+  button.onclick=action;
+  return button;
+}
+function planLink(row) {
+  const button=viewButton("清单 "+row.id,()=>navigate("plan",()=>{
+    $("phase").value="";
+    $("planSearch").value=row.id;
+    chosen=row.id;renderPlan();showDetail("plan");
+  }));
+  button.dataset.planId=row.id;
+  return button;
+}
+let previousCommand=null;
+function commandFor(item,focus) {
+  if(commandJob && commandJob!==item.id) previousCommand=commandJob;
+  navigate("commandCenter",()=>{
+    $("commandQuery").value="#"+item.id;
+    commandJob=item.id;
+    auditFilter=null;
+    renderCommandCenter(state.team.command_center);
+    if(focus) $(focus)?.scrollIntoView({block:"start"});
+  });
+}
 function page(name) {
   for (const button of all("[data-page]")) {
     const active = name === button.dataset.page;
@@ -822,7 +892,7 @@ function page(name) {
   }
 }
 for (const button of all("[data-page],[data-go]")) {
-  button.onclick = () => page(button.dataset.page || button.dataset.go);
+  button.onclick = () => navigate(button.dataset.page || button.dataset.go);
 }
 $("dismiss").onclick = () => show("result",false);
 const states = {
@@ -913,11 +983,11 @@ let detailKey = null;
 function renderWorkDetail(item) {
   const detail = $("workDetail");
   const guidance = queueGuidance(item);
-  const key = JSON.stringify([item,!!state.team?.resource_center,guidance]);
+  const key = JSON.stringify([item,!!state.team?.resource_center,guidance,state.team?.portfolio?.rows.filter(r=>r.groups.includes(item?.group)).map(r=>r.id)]);
   if (detailKey === key) return;
   detailKey = key;
   if (!item) {
-    detail.replaceChildren(el("p","调整筛选条件以查看工单详情。","empty"));
+    detail.replaceChildren(el("p","请在列表中选择一张工单，或调整筛选条件。","empty"));
     return;
   }
   const [label,color,title,help] = statusOf(item);
@@ -942,7 +1012,15 @@ function renderWorkDetail(item) {
   if (siblings.length > 1) detail.append(el("small","同一目标的第 "+(position+1)+" / "+siblings.length+" 项　"+
     siblings.map(row => "#"+row.id).join(" → ")));
   detail.append(next);
-  if (state.team?.resource_center) detail.append(toolsRow(resourceJobLink(item)));
+  const related=toolsRow();
+  if(state.team?.command_center) {
+    const button=viewButton("就此单提问与审批",()=>commandFor(item));
+    button.id="workCommand";
+    related.append(button);
+  }
+  if (state.team?.resource_center) related.append(resourceJobLink(item));
+  for(const plan of state.team?.portfolio?.rows || []) if(plan.groups.includes(item.group)) related.append(planLink(plan));
+  if(related.childElementCount) detail.append(related);
   if (item.error) detail.append(el("p",item.error,"notice bad"));
   if (item.reason) detail.append(evidence("处理意见",item.reason));
   const revising = item.phase === "work" && item.prior?.length;
@@ -970,14 +1048,14 @@ function renderQueue() {
   show("welcome",!items.length);
   show("queue",items.length);
   if (!items.length) return;
-  const query = $("workSearch").value.trim().toLowerCase().replace(/^#(?=\d)/,"");
+  const query = $("workSearch").value.trim().toLowerCase(), number=ticketNumber(query);
   const accept = {all:()=>true,mine,live,done:finished}[filter];
   const rank = item => mine(item) ? 0 : finished(item) ? 3 : item.state === "queued" ? 2 : 1;
-  const rows = items.filter(item => accept(item) && (!query || statusOf(item)[0].includes(query) ||
+  const rows = items.filter(item => accept(item) && (number!==null ? item.id===number : !query || statusOf(item)[0].includes(query) ||
     matches({...item,owner:workOwner(item)},query)));
   rows.sort((a,b) => rank(a)-rank(b));
   text("workMatches","显示 "+rows.length+" / "+items.length+" 项 · 待处理优先");
-  const item = rows.find(row => row.id === selected) || rows[0];
+  const item = rows.find(row => row.id === selected) || (!query || rows.length===1 ? rows[0] : null);
   selected = item?.id;
   replaceList("work",rows.map(row => {
     const [label,color] = statusOf(row);
@@ -992,7 +1070,7 @@ function setFilter(name) {
   renderQueue();
 }
 for (const button of all("[data-filter]")) button.onclick = () => setFilter(button.dataset.filter);
-$("workSearch").oninput = renderQueue;
+$("workSearch").oninput = ()=>{selected=null;renderQueue()};
 
 function renderPlan(resetPhases=false) {
   if (!state) return;
@@ -1048,8 +1126,11 @@ function renderPlan(resetPhases=false) {
   }
   if (portfolio) text("planOverview","历史快照 "+state.backlog.length+" 项 · 清单共 "+data.length+" 项 · 仅明确关联的目标计入进度。关联不会派发任务。");
   const query = $("planSearch").value.trim().toLowerCase();
-  const rows = data.filter(row => (!phase.value || phase.value === row.phase) && matches(row,query));
-  const item = rows.find(row => row.id === chosen) || rows[0];
+  const number=ticketNumber(query);
+  const groupId=state.items.find(j=>j.id===number)?.group;
+  const rows = data.filter(row => (!phase.value || phase.value === row.phase) &&
+    (number===null ? matches(row,query) : groupId && row.groups?.includes(groupId)));
+  const item = rows.find(row => row.id === chosen) || (!query || rows.length===1 ? rows[0] : null);
   chosen = item?.id;
   show("import",state.mode === "selfhost" && !state.backlog.length);
   text("planMatches","显示 "+rows.length+" / "+data.length+" 项");
@@ -1057,7 +1138,7 @@ function renderPlan(resetPhases=false) {
     () => { chosen = row.id; renderPlan(); showDetail("plan"); })),data.length ? "没有符合条件的条目" : "暂无项目清单");
   if (!item) {
     const empty = state.mode === "selfhost" ? "从本机项目目录导入清单后，即可按阶段查看条目。" : "试运行模式不导入项目清单。";
-    $("planDetail").replaceChildren(el("p",data.length ? "请调整阶段或搜索词。" : empty,"empty"));
+    $("planDetail").replaceChildren(el("p",rows.length ? "请从匹配结果中选择一项。" : data.length ? "请调整阶段或搜索词。" : empty,"empty"));
     return;
   }
   $("planDetail").replaceChildren(
@@ -1072,15 +1153,25 @@ function renderPlan(resetPhases=false) {
         .map(g=>[g.group,"#"+g.group+" · "+state.items.find(i=>i.id===g.group)?.title]);
       if (choices.length) tools.append(teamButton(label,()=>teamForm("portfolio",label,
         "清单 "+item.id+" · 不改变目标、权限或执行顺序。",{op,plan:item.id},
-        [field("group","执行目标","number",{choices}),explanation("关联或更正依据")])));
+        [field("group","执行目标","number",{choices:[["","请选择执行目标"],...choices]}),explanation("关联或更正依据")])));
     }
-    $("planDetail").append(el("strong","关联目标　"+ids(item.groups)),tools);
+    const jumps=toolsRow();
+    for(const j of state.items.filter(j=>item.groups.includes(j.group))) {
+      const open=viewButton("工单 #"+j.id+" · "+j.title,()=>jumpToOrder(j));
+      open.dataset.planJob=j.id;
+      jumps.append(open);
+    }
+    const req=state.team.design?.records.find(d=>d.source==="roadmap/"+item.id);
+    if(req) jumps.append(viewButton("需求 #"+req.id,()=>navigate("design",()=>{
+      $("designQuery").value=req.source;designId=req.id;designRevision=null;renderDesign();showDetail("design");
+    })));
+    $("planDetail").append(el("strong","关联目标　"+ids(item.groups)),jumps,tools);
     for(const entry of item.audit) $("planDetail").append(el("small",format(entry.time)+" · "+
       (entry.op==="attach"?"关联":"解除")+" #"+entry.group+" · "+entry.reason,"prose"));
   }
 }
 $("phase").onchange = () => renderPlan();
-$("planSearch").oninput = () => renderPlan();
+$("planSearch").oninput = () => { chosen=null;renderPlan(); };
 function dispatchStatus(state) {
   const codex = state.team?.gateway?.codex;
   const seat = state.executor_seat?.state;
@@ -2428,8 +2519,8 @@ function renderCommandCenter(model) {
     return;
   }
   const term = queryBox.value.trim().toLowerCase();
-  const number = /^#(\d+)$/.exec(term), goal = /^目标\s*#?(\d+)$/.exec(term);
-  const rows = state.items.filter(item => !term || (number ? item.id === +number[1] : goal ? item.group === +goal[1] :
+  const number = ticketNumber(term), goal = /^目标\s*#?(\d+)$/.exec(term);
+  const rows = state.items.filter(item => !term || (number!==null ? item.id === number : goal ? item.group === +goal[1] :
     item.title.toLowerCase().includes(term) || String(item.id) === term || String(item.group || "") === term))
     .sort((a,b) => b.id-a.id);
   const active = rows.find(item => item.id === commandJob) || (!term || rows.length === 1 ? rows[0] : null);
@@ -2456,6 +2547,8 @@ function renderCommandCenter(model) {
       fieldList(["工程",state.project],["目标",active.group ? "#"+active.group : "未关联"],["更新于",format(active.updated)]));
     const guidance = queueGuidance(active);
     if (guidance) $("commandFacts").append(el("small",guidance));
+    const prior=state.items.find(j=>j.id===previousCommand);
+    if(prior && prior!==active) $("commandFacts").append(viewButton("返回上次对话 #"+prior.id,()=>commandFor(prior)));
   } else $("commandFacts").replaceChildren();
   const orders = new Map(state.items.map(item => [item.id,item]));
   entries("commandTurns",turns.map(turn => commandTurn(turn,orders)),active ? "还没有对话。可以先问“最近一次结果是什么？”" :
@@ -2477,13 +2570,14 @@ function cardCommand(card,op) {
   return {op,id:card.id,version:card.version};
 }
 function jumpToOrder(item) {
-  $("workSearch").value = "";
+  navigate("work",()=>{
+  $("workSearch").value = "#"+item.id;
   selected = item.id;
   setFilter("all");
-  page("work");
   $("workDetail").focus({preventScroll:true});
   $("workDetail").scrollIntoView({block:"start"});
   $("workList").querySelector('[aria-pressed="true"]')?.scrollIntoView({block:"nearest"});
+  });
 }
 function move(card,target) {
   const choices = mutableColumns.filter(key => key !== card.column).map(key => [key,columns[key]]);
@@ -2592,7 +2686,8 @@ $("linkCard").onclick = () => {
   const choices = state.items.map(item => [item.id,"#"+item.id+" "+item.title]);
   if (choices.length < 2) return result("至少需要两张工单才可关联。","warn");
   teamForm("board","关联工单","登记本机工单间的关系，保留核对依据。",{op:"link"},[
-    field("from","来源工单","number",{choices}),field("to","目标工单","number",{choices,value:choices[1][0]}),
+    field("from","来源工单","number",{choices:[["","请选择来源工单"],...choices],value:ticketNumber($("boardQuery").value)||""}),
+    field("to","目标工单","number",{choices:[["","请选择目标工单"],...choices]}),
     field("kind","关系","text",{choices:Object.entries(relations),wide:true}),explanation("关联依据")
   ],"确认关联");
 };
@@ -2602,10 +2697,10 @@ function renderBoard() {
   const versions = [...new Set(cards.map(card => String(card.iteration)))].sort((a,b) => a-b);
   iteration.replaceChildren(new Option("全部迭代",""),...versions.map(value => new Option("迭代 "+value,value)));
   if (versions.includes(selectedIteration)) iteration.value = selectedIteration;
-  const term = query("boardQuery");
+  const term = $("boardQuery").value.trim().toLowerCase(), number=ticketNumber(term);
   const orders = new Map(state.items.map(item => [item.id,item]));
   const visible = cards.filter(card => (!iteration.value || iteration.value === String(card.iteration))
-    && orders.has(card.id) && (matches(card,term) || matches(orders.get(card.id),term)));
+    && orders.has(card.id) && (number!==null ? number===card.id : matches(card,term) || matches(orders.get(card.id),term)));
   const lanes = [];
   for (const key of ["todo","active","hold","review","acceptance"]) {
     const list = visible.filter(card => card.column === key);
@@ -2628,9 +2723,11 @@ function renderBoard() {
   }));
   show("archive",archive.length);
   if (archive.length && (archive.length === visible.length || archive.some(card => card.cancelled))) $("archive").open = true;
-  entries("coverage",goals.map(goalRow),"暂无目标。建单后在此核对条款覆盖。");
-  entries("links",links.map(linkRow),"暂无工单关系。关联与更正都会保留记录。");
-  text("boardSummary","显示 "+visible.length+" / "+cards.length+" 张工单 · "+goals.length+" 个目标 · 协作版本 "+state.team.version);
+  const groups=new Set(visible.map(c=>orders.get(c.id).group));
+  entries("coverage",goals.filter(g=>groups.has(g.group)).map(goalRow),"暂无目标。建单后在此核对条款覆盖。");
+  const shown=new Set(visible.map(c=>c.id));
+  entries("links",links.filter(l=>shown.has(l.from)||shown.has(l.to)).map(linkRow),"暂无工单关系。关联与更正都会保留记录。");
+  text("boardSummary","显示 "+visible.length+" / "+cards.length+" 张工单 · "+groups.size+" 个目标 · 协作版本 "+state.team.version);
 }
 $("iteration").onchange = renderBoard;
 $("boardQuery").oninput = renderBoard;
@@ -3139,6 +3236,8 @@ function renderDesignDetail(item) {
     evidence("需求",version.need),evidence("排除项",version.exclude),
     group("fragment stack tight",el("h3","可测验收条款"),criteria)
   );
+  const linked=state.team.portfolio?.rows.find(r=>"roadmap/"+r.id===item.source);
+  if(linked) body.append(toolsRow(planLink(linked),el("small","关联目标 "+ids(linked.groups)+" · 仅追溯，实施结果不代表设计签认。")));
   if (version.reason) body.append(evidence("修订理由",version.reason));
   if (version.proposal || !version.baseline) body.append(designProposal(item,version,latest));
   if (version.disputed || version.baseline || (latest && version.proposal)) body.append(designDecision(item,version));
@@ -3197,13 +3296,12 @@ const resourceStatus = code => ({
 function resourceJobLink(job,fromWork=true) {
   const button = el("button",fromWork ? "查看阶段需求与资源" : "阶段需求");
   if (fromWork) button.dataset.jobResources = job.id;
-  button.onclick = () => {
+  button.onclick = () => navigate("resources",()=>{
     $("resourceQuery").value = "#"+job.id;
-    page("resources");
     renderResources();
     $("resourceJob").focus({preventScroll:true});
     $("resourceJob").scrollIntoView({block:"start"});
-  };
+  });
   return button;
 }
 function resourceOrder(job) {
@@ -3616,22 +3714,22 @@ function renderResources() {
     (budget.until ? " · 到期 "+format(budget.until) : ""));
   text("resourceWatermark","已处理事件 "+(model.consumed ?? 0)+" / "+model.version);
   const term = $("resourceQuery").value.trim().toLowerCase();
-  const exact = /^#(\d+)$/.exec(term);
+  const exact=ticketNumber(term);
   const orders = new Map(state.items.map(job=>[job.id,job]));
   const byJob = new Map(model.queue.map(row=>[row.job,row]));
   const matchJob = id => {
-    if (exact) return id === +exact[1];
+    if (exact!==null) return id === exact;
     const row = byJob.get(id);
     return [id,orders.get(id)?.title,row?.reason,row?.owner,row?.next].some(v=>v != null && String(v).toLowerCase().includes(term));
   };
   const allPools = resourceIndex(model);
-  const pools = allPools.filter(r=>!term || [...r.jobs].some(matchJob) || (!exact &&
+  const pools = allPools.filter(r=>!term || [...r.jobs].some(matchJob) || (exact===null &&
     [r.name,r.label,...(r.pool?.aliases || []),...r.incidents.map(i=>i.cause),...r.refs.map(ref=>resourceStatus(ref.status))]
       .some(v=>v.toLowerCase().includes(term))));
   const linked = new Set(pools.flatMap(r=>[...r.jobs]));
-  const queue = model.queue.filter(row=>!term || matchJob(row.job) || (!exact && linked.has(row.job)));
+  const queue = model.queue.filter(row=>!term || matchJob(row.job) || (exact===null && linked.has(row.job)));
   text("resourceMatches","匹配 "+pools.length+" 条资源 · "+queue.length+" 张在办工单");
-  resourceJobPanel(model,exact ? orders.get(+exact[1]) : null);
+  resourceJobPanel(model,exact ? orders.get(exact) : null);
   const active = pools.find(r=>r.name === selectedResource) || pools[0];
   selectedResource = active?.name;
   const rows = pools.map(({pool,name,label,jobs})=>{

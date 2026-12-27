@@ -21,7 +21,7 @@ def pool(name, capacity=1, online=True, **extra):
 
 
 def catalog(p):
-    assert p.status()['version']=='5.25.0'
+    assert p.status()['version']=='5.26.0'
     assert not model(p)['pools']
     plan=p.status()['team']['portfolio']['rows']
     assert len([r for r in plan if r['id'].startswith('S77')])==10
