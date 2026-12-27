@@ -498,7 +498,11 @@ fn wakes_scheduler(route: &Route) -> bool {
                         | "waits"
                         | "workflow_query"
                         | "validation_query"
+                        | "proposal_query"
+                        | "proposal"
                         | "defect_query"
+                        | "retrieval_query"
+                        | "retrieval"
                         | "defects"
                         | "workflow"
                 )

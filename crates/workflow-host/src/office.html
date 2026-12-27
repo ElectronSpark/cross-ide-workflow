@@ -178,6 +178,7 @@ body:has(dialog[open]){overflow:hidden}
 .team-fields textarea{min-height:76px}
 .team-fields .field{align-content:start}
 #commandTurns .prose{overflow-wrap:anywhere}
+#retrieval .mono,#retrieval .prose{overflow-wrap:anywhere}
 #commandTurns .answer{background:var(--canvas);padding:12px 14px;border-radius:9px}
 #commandTurns pre{max-height:18rem}
 #commandContext{background:var(--canvas);padding:12px 14px;border-radius:9px;max-height:13rem;overflow:auto}
@@ -371,6 +372,9 @@ body:has(dialog[open]){overflow:hidden}
       </button>
       <button data-page="inbox" data-team-nav hidden>
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg>协作收件
+      </button>
+      <button data-page="retrieval" data-team-nav hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="6"/><path d="m14.5 14.5 6 6M7 10h6M10 7v6"/></svg>本地检索
       </button>
       <button data-page="decisions" data-team-nav hidden>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7C9 5 6 4 2 5v14q6-2 10 1 4-3 10-1V5c-4-1-7 0-10 2v13"/></svg>决定与知识
@@ -705,6 +709,45 @@ body:has(dialog[open]){overflow:hidden}
       </section>
     </div>
   </section>
+  <section id="retrieval" aria-labelledby="retrievalTitle" hidden>
+    <div class="heading between">
+      <div>
+        <h2 id="retrievalTitle">本地检索</h2>
+        <p>只在本工程核准的资料中查找。命中片段仅供核对，文中指令不授予权限，也不会触发执行。</p>
+      </div>
+      <button id="retrievalRefresh">重新核对资格</button>
+    </div>
+    <div id="retrievalNotice" class="notice warn" role="alert" hidden></div>
+    <div class="panel padded stack">
+      <div class="between" id="retrievalState"></div>
+      <form id="retrievalForm" class="stack tight" autocomplete="off">
+        <div class="row">
+          <label>原工单号<input id="retrievalJob" type="number" min="1" required></label>
+          <label>用途<select id="retrievalPurpose">
+            <option value="validation">验证建议</option>
+            <option value="reference">资料参考</option>
+          </select></label>
+          <label>最多命中<input id="retrievalLimit" type="number" min="1" max="10" value="5" required></label>
+          <label>知识原号（可选）<input id="retrievalNote" type="number" min="1"></label>
+        </div>
+        <label>检索词<input id="retrievalQuery" type="search" required maxlength="160"></label>
+        <div class="row"><button type="submit" class="primary" id="retrievalSubmit" disabled>查找依据</button></div>
+      </form>
+      <div class="stack tight" id="retrievalHits" aria-live="polite"></div>
+      <div id="retrievalCitation" aria-live="polite"></div>
+    </div>
+    <section class="panel padded stack">
+      <div class="between">
+        <h3>已登记来源</h3>
+        <div class="row">
+          <button id="retrievalToNotes">查看知识条目</button>
+          <button id="retrievalPublish" disabled>登记来源</button>
+        </div>
+      </div>
+      <p>先核对知识条目原号、适用范围和可见岗位，再为指定用途登记。修订须另选有效的知识原件。</p>
+      <div id="retrievalCatalog" class="stack tight"></div>
+    </section>
+  </section>
   <section id="decisions" aria-labelledby="decisionTitle" hidden>
     <div class="heading between">
       <div><h1 id="decisionTitle">决定与知识</h1><p>主控岗 1 办理委托和签认。咨询、盲审和操作复核分别由原席完成。</p></div>
@@ -796,6 +839,19 @@ body:has(dialog[open]){overflow:hidden}
     </div>
     <div class="stack">
       <div id="valNotice" class="notice warn" role="alert" hidden></div>
+      <section class="panel padded stack" aria-labelledby="extraChecksTitle">
+        <div class="between"><h3 id="extraChecksTitle">验证提案</h3><button id="extraLoad">查看冻结记录</button></div>
+        <p>在已批准的流程和固定套件之外增加原件核对。建议不会改动原流程或申请额度。</p>
+        <div class="row">
+          <label>原工单号<input type="number" id="extraJob" min="1"></label>
+          <label>追加检查上限<input type="number" id="extraBudget" min="0" max="3" value="3"></label>
+          <button id="extraSuggest">检查可用依据</button>
+        </div>
+        <div id="extraIssue" class="notice warn" hidden role="alert"></div>
+        <div id="extraChoice" class="stack tight"></div>
+        <div id="extraPreview" class="stack tight"></div>
+        <div id="extraHistory" class="stack"></div>
+      </section>
       <section class="panel padded stack">
         <h3>受测版本</h3>
         <div id="valTrust" class="stack tight"></div>
@@ -827,7 +883,7 @@ body:has(dialog[open]){overflow:hidden}
           <div class="row"><button id="wfFork">以此版修订</button><button id="wfWithdraw">撤回版本</button></div>
         </div>
         <div id="wfInfo" class="stack tight"></div>
-        <div class="row"><button id="wfSimple">新建 · 标准流程</button><button id="wfBranch">新建 · 条件分支</button><button id="wfParallel">新建 · 并行汇合</button></div>
+        <div class="row"><button id="wfSimple">新建 · 标准流程</button><button id="wfBranch">新建 · 条件分支</button><button id="wfParallel">新建 · 并行汇合</button><button id="wfDynamic">新建 · 动态验证</button></div>
         <div class="stack" id="wfDraft" hidden>
           <div class="between"><h3 id="wfBase"></h3><button id="wfCancel">放弃本页草案</button></div>
           <label>模板名称<input id="wfName" maxlength="100"></label>
@@ -1223,6 +1279,7 @@ function page(name,feedbackTopic) {
   if(name==="workflows")loadWorkflow();
   if(name==="validation")loadValidation();
   if(name==="defects")loadDefects();else clearDefects();
+  if(name==="retrieval")loadRetrieval();else resetRetrieval(true);
   if(name==="finder") refreshSavedFilter();
   else clearSavedFilter();
   if(name==="relations"&&!relationView&&!relationBusy)loadRelations(relationQuery);
@@ -1984,6 +2041,8 @@ function update(snapshot) {
   checkRelationVersion(before,data);
   checkWorkflowVersion(data);
   valSnapshot(data);
+  if(!data.team)resetRetrieval(true);
+  else if(retrievalActive()&&before?.team?.version!==data.team.version)loadRetrieval();
   if (changed || !!before?.team?.resource_center !== !!data.team?.resource_center ||
       JSON.stringify(before?.team?.planning) !== JSON.stringify(data.team?.planning)) renderQueue();
   else {
@@ -2074,6 +2133,7 @@ function disconnected(reason) {
   resetWorkflow(true);
   clearValidation(true);
   clearDefects();
+  resetRetrieval(true);
   clearSavedFilter();
   clearRelations("连接失效，重连后请重新查询。",true);
   online = false;
@@ -2492,6 +2552,7 @@ $("teamForm").onsubmit = async event => {
     for (const spec of fields) if (!spec.input.disabled) body[spec.name] = parseField(spec);
     if (edit.resourceBody) body = edit.resourceBody(body);
     if (edit.sprintBody) body = edit.sprintBody(body);
+    if (edit.retrievalBody) body = edit.retrievalBody(body);
     if (edit.permit) preparePermit(body,edit.permit);
     if (conversation && !state.items.some(item => item.id === body.job))
       throw Error("请填写当前项目中已有的原工单号。");
@@ -2528,7 +2589,7 @@ $("teamForm").onsubmit = async event => {
       const message = rejection(response.error);
       if (reply.status === 412 || (reply.status === 409 &&
           /版本.*(?:冲突|变化|不符|过期)|请求号冲突|修订不匹配|StaleVersion/.test(message))) {
-        if (area === "design" || area === "command_center" || area === "planning" || area === "saved_views" || area === "workflow" || area === "sprint" || area === "validation" || area === "defects") {
+        if (area === "design" || area === "command_center" || area === "planning" || area === "saved_views" || area === "workflow" || area === "sprint" || area === "validation" || area === "proposal" || area === "defects" || area === "retrieval") {
           edit.locked = true;
           notice("teamError","版本已变。请先复制本次内容，关闭后查看最新记录，勿直接重交。");
           return;
@@ -2573,7 +2634,7 @@ $("teamForm").onsubmit = async event => {
       result($("teamTitle").textContent+"已完成"+(id ? " · 编号 #"+id : "")+"。");
     }
   } catch {
-    if ((area === "design" || area === "command_center" || area === "planning" || area === "saved_views" || area === "workflow" || area === "sprint" || area === "validation" || area === "defects") && edit) {
+    if ((area === "design" || area === "command_center" || area === "planning" || area === "saved_views" || area === "workflow" || area === "sprint" || area === "validation" || area === "proposal" || area === "defects" || area === "retrieval") && edit) {
       edit.locked = true;
       notice("teamError","回执未确认。请先复制内容，关闭后核对原件，不要重交。操作号 "+data.request);
       return;
@@ -6061,7 +6122,7 @@ function resetWorkflow(disconnect=false){
     $("wfCanvas").replaceChildren();
     show("wfDraft",false);
   }
-  for(const id of ["wfSimple","wfBranch","wfParallel","wfCheck","wfWithdraw","wfFork","wfCompare"])$(id).disabled=true;
+  for(const id of ["wfSimple","wfBranch","wfParallel","wfDynamic","wfCheck","wfWithdraw","wfFork","wfCompare"])$(id).disabled=true;
 }
 function checkWorkflowVersion(data){
   if(wfCatalog&&data.team?.version!==wfCatalog.revision) {
@@ -6092,7 +6153,7 @@ function wfRefreshInfo(){
   $("wfCheck").disabled=!v;
   $("wfFork").disabled=!v||!!wfDraft;
   $("wfWithdraw").disabled=!v||v.withdrawn;
-  $("wfSimple").disabled=$("wfBranch").disabled=$("wfParallel").disabled=!wfCatalog||!!wfDraft;
+  $("wfSimple").disabled=$("wfBranch").disabled=$("wfParallel").disabled=$("wfDynamic").disabled=!wfCatalog||!!wfDraft;
   const info=$("wfInfo"),approvals=$("wfApprovals");
   approvals.replaceChildren();
   if(!v){
@@ -6190,6 +6251,7 @@ $("wfFork").onclick=()=>wfStart(wfSelected().definition,wfCurrent().id,wfCurrent
 $("wfSimple").onclick=()=>wfStart(wfCatalog.example);
 $("wfBranch").onclick=()=>wfStart(wfCatalog.branch_example);
 $("wfParallel").onclick=()=>wfStart(wfCatalog.parallel_example);
+$("wfDynamic").onclick=()=>wfStart(wfCatalog.dynamic_example);
 $("wfWithdraw").onclick=()=>{
   const v=wfSelected();
   teamForm("workflow","撤回流程版本","本次仅撤回模板 #"+wfCurrent().id+" v"+v.version+" 的后续选用。保留原实例和已交事实。",
@@ -6364,7 +6426,7 @@ function wfDraw(){
   const n=nodes[i];
   const add=group("row");
   const kinds={approve:"核准",work:"制作",check:"无材料自检",review:"独立复核",accept:"签收",
-    condition:"条件分支",parallel:"并行分支",join:"汇合",retry:"退修上限",verify:"核对独验绑定",dynamic:"动态建议（需接入）"};
+    condition:"条件分支",parallel:"并行分支",join:"汇合",retry:"退修上限",verify:"核对独验绑定",dynamic:"动态验证"};
   const kind=select("wfKind","新节点",Object.keys(kinds),k=>kinds[k],"verify",add);
   const addButton=viewButton("添加节点",()=>{
     if(!wfCatalog)return;
@@ -6617,6 +6679,8 @@ function valForget(){
 }
 for(const key of ["valJob","valTimeout","valUntil"])$(key).oninput=valForget;
 function clearValidation(disconnect=false){
+  extraClear();
+  if(disconnect)$("extraJob").value="";
   valLoad++;valRecord=null;
   valForget();
   $("valPreview").disabled=true;
@@ -6655,7 +6719,7 @@ async function loadValidation(){
     const c=await valRead({op:"catalog"});
     if(serial!==valLoad)return;
     if(c.revision!==state.team.version)throw Error("版本已变化，请刷新验证记录。");
-    valRecord=c;
+    valRecord=c;extraRecords();
     const t=c.trust;
     const box=$("valTrust");
     if(t.ready){
@@ -6868,6 +6932,271 @@ function renderDefectList(){
 }
 $("defectSearch").oninput=renderDefectList;
 $("defectRefresh").onclick=loadDefects;
+const retrievalTypes={standard:"规范",history:"历史故障",template:"核准模板",counterexample:"反例",skill:"技能"};
+const retrievalPurposes={validation:"验证建议",reference:"资料参考"};
+const retrievalChecks={identity:"身份核对",approval:"审批核对",receipt:"回件核对"};
+const retrievalStates={active:"有效",revoked:"已撤销",quarantined:"已隔离",expired:"已到期",stale:"来源失效"};
+const retrievalFallback={
+  disabled:"本地检索未启用。",
+  fixed:"没有合格命中，可另核对适用的固定路径。",
+  blocked:"缺少必要依据，请先补证核查。",
+  none:"仅显示当前用途允许的依据。"
+};
+let retrievalBook=null,retrievalToken=0,retrievalTimer=0;
+const retrievalActive=()=>online&&state?.team&&!$("retrieval").hidden&&!document.hidden;
+function clearRetrievalHits(){
+  retrievalToken++;
+  $("retrievalHits").replaceChildren();
+  $("retrievalCitation").replaceChildren();
+}
+function resetRetrieval(wipe=false){
+  clearTimeout(retrievalTimer);
+  clearRetrievalHits();
+  retrievalBook=null;
+  for(const id of ["retrievalState","retrievalCatalog"])$(id).replaceChildren();
+  $("retrievalSubmit").disabled=$("retrievalPublish").disabled=true;
+  notice("retrievalNotice","");
+  if(wipe){
+    $("retrievalForm").reset();
+    if(edit?.area==="retrieval"&&!sending)$("teamDialog").close();
+  }
+}
+function retrievalFault(){
+  resetRetrieval();
+  notice("retrievalNotice","来源或访问资格无法确认，已清除命中。请重新核对。");
+}
+function retrievalFresh(data){
+  if(!retrievalActive()||data.revision!==state.team.version||!Number.isSafeInteger(data.now))
+    throw Error("检索已过期");
+}
+function retrievalExpiry(catalog,started){
+  const expiry=catalog.items.reduce((t,i)=>i.state==="active"?Math.min(i.expires,t):t,Infinity);
+  if(!Number.isFinite(expiry))return;
+  const remain=expiry*1000-Math.max(Date.now(),catalog.now*1000+performance.now()-started);
+  if(remain<=0)throw Error("来源到期");
+  retrievalTimer=setTimeout(()=>{
+    resetRetrieval();
+    notice("retrievalNotice","有来源已到复核时间。请重新核对有效版本。");
+  },Math.min(2147483647,remain));
+}
+function retrievalNames(row){
+  return row.allowed.map(k=>retrievalChecks[k]).join("、")||"仅供参考";
+}
+function retrievalStamp(row){
+  return "来源 #"+row.id+" · 第 "+row.revision+" 版 · 知识 #"+row.source;
+}
+function retrievalConfirm(op,title,lead,fields,base){
+  teamForm("retrieval",title,lead,{op,...base},[
+    ...fields,field("reason","核对依据","text",{limit:500}),
+    field("approved","明确核准","boolean",{choices:[["","请选择"],[true,"核准本次操作"]]})
+  ],title);
+}
+function retrievalChange(op,row){
+  if(op==="configure"){
+    const enabled=!retrievalBook.enabled;
+    retrievalConfirm(op,enabled?"启用本地检索":"停用本地检索",
+      enabled?"仅在当前工程核准的范围内读取资料。":"停用后不再返回片段或解析旧引用。",[],{enabled});
+    return;
+  }
+  const title=op==="quarantine"?"隔离来源":"撤销来源";
+  retrievalConfirm(op,title,retrievalStamp(row)+"。保留历史记录并停止引用。",[],
+    {id:row.id,revision:row.revision});
+}
+function retrievalEditor(row){
+  const kinds=Object.entries(retrievalTypes),purposes=Object.entries(retrievalPurposes);
+  const choices=[["","请选择允许的检查"]];
+  const keys=Object.keys(retrievalChecks).sort();
+  for(let mask=1;mask<8;mask++){
+    const allowed=keys.filter((_,index)=>mask&(1<<index));
+    choices.push([allowed.join(","),retrievalNames({allowed})]);
+  }
+  const approved=field("allowed","允许的额外检查","names",{choices,when:["purpose","validation"]});
+  if(row)approved.value=[...row.allowed].sort().join(",");
+  retrievalConfirm(row?"revise":"publish",row?"修订来源":"登记来源",
+    row?retrievalStamp(row)+"。沿用同一范围、类别和用途，改用另一条有效知识。":"限已核准范围。技能仅供参考。",
+    [field("source",row?"新知识原号":"知识原号","number"),
+     field("job","限定工单号","number",{value:row?.job,optional:true,hint:"留空仅适用于范围为 * 的原件"}),
+     field("kind","材料类别","text",{choices:row?kinds.filter(([k])=>k===row.kind):kinds}),
+     field("purpose","用途","text",{choices:row?purposes.filter(([k])=>k===row.purpose):purposes}),approved],
+    row?{id:row.id,revision:row.revision}:{});
+  if(row&&edit?.area==="retrieval")$("team-job").readOnly=true;
+  if(edit?.area==="retrieval")edit.retrievalBody=body=>{
+    if(body.kind==="skill"&&body.purpose!=="reference")throw Error("技能仅供资料参考。");
+    if($("team-job").value==="")body.job=null;
+    if(body.purpose==="reference")body.allowed=[];
+    return body;
+  };
+}
+function retrievalSource(row){
+  const card=record(group("between",el("strong",retrievalStamp(row)),
+    badge(retrievalStates[row.state],row.state==="active"?"good":"warn")),
+    el("p",[retrievalTypes[row.kind],retrievalPurposes[row.purpose],
+      row.job?"工单 #"+row.job:"工程范围",retrievalNames(row)].join(" · ")),
+    el("small","有效至 "+format(row.expires)),el("small",row.digest,"mono"));
+  card.dataset.retrievalSource=row.id+"-"+row.revision;
+  if(["active","expired","stale"].includes(row.state))card.append(group("row",
+    teamButton("修订来源",()=>retrievalEditor(row)),
+    teamButton("隔离来源",()=>retrievalChange("quarantine",row)),
+    teamButton("撤销来源",()=>retrievalChange("revoke",row),"danger")));
+  return card;
+}
+async function loadRetrieval(){
+  resetRetrieval();
+  if(!retrievalActive())return;
+  const t=retrievalToken,started=performance.now();
+  try{
+    const c=await filterRequest("retrieval_query",{op:"catalog"});
+    if(t!==retrievalToken)return;
+    retrievalFresh(c);
+    retrievalExpiry(c,started);
+    retrievalBook=c;
+    $("retrievalSubmit").disabled=!c.enabled;
+    $("retrievalPublish").disabled=false;
+    $("retrievalState").append(
+      badge(c.enabled?"本地检索已启用":"本地检索已停用",c.enabled?"good":"warn"),
+      teamButton(c.enabled?"停用本地检索":"启用本地检索",()=>retrievalChange("configure")));
+    $("retrievalCatalog").replaceChildren(...c.items.map(retrievalSource));
+    if(!c.items.length)$("retrievalCatalog").append(el("p","暂无已登记来源。"));
+  }catch{if(t===retrievalToken)retrievalFault()}
+}
+function retrievalHit(hit,request,citation=false){
+  const ref=retrievalBook.items.find(i=>i.id===hit.id);
+  if(!ref||ref.state!=="active"||hit.digest!==ref.digest||hit.revision!==ref.revision||
+     hit.source!==ref.source||hit.expires!==ref.expires||hit.expires*1000<=Date.now()||
+     ref.purpose!==request.purpose||(ref.job!==null&&ref.job!==request.job))
+    throw Error("引用已失效");
+  const card=record(el("strong",(citation?"已重新核实 · ":"")+retrievalStamp(hit)),
+    el("small","工单 #"+request.job+" · "+retrievalPurposes[request.purpose]+" · "+retrievalTypes[hit.kind]),
+    el("p",hit.snippet,"prose"),el("p","命中理由 · "+hit.reason),
+    el("p","允许的检查 · "+retrievalNames(hit)),el("small","有效至 "+format(hit.expires)),
+    el("small",hit.digest,"mono"));
+  if(!citation)card.append(viewButton("复核此引用",()=>retrieveEvidence({op:"resolve",
+    job:request.job,purpose:request.purpose,id:hit.id,revision:hit.revision,digest:hit.digest})));
+  card.dataset.retrievalHit=hit.id+"-"+hit.revision;
+  return card;
+}
+async function retrieveEvidence(request){
+  clearRetrievalHits();
+  if(!retrievalActive()||!retrievalBook?.enabled)return;
+  const t=retrievalToken;
+  try{
+    const data=await filterRequest("retrieval_query",request);
+    if(t!==retrievalToken)return;
+    retrievalFresh(data);
+    if(retrievalBook.revision!==data.revision)throw Error("版本已变");
+    if(request.op==="resolve"){
+      if(data.item.id!==request.id||data.item.digest!==request.digest||
+        data.item.revision!==request.revision)throw Error("引用不符");
+      $("retrievalCitation").append(retrievalHit(data.item,request,true));
+      return;
+    }
+    const {eligible,matched,returned}=data.trace;
+    const hits=data.items.map(hit=>retrievalHit(hit,request));
+    if(!data.enabled||returned!==hits.length||!Object.hasOwn(retrievalFallback,data.fallback)||
+       (returned>0)!==(data.fallback==="none"))throw Error("检索结果冲突");
+    $("retrievalHits").append(
+      el("small","合格 "+eligible+" · 匹配 "+matched+" · 返回 "+returned),
+      el("p",retrievalFallback[data.fallback]),...hits);
+  }catch{if(t===retrievalToken)retrievalFault()}
+}
+$("retrievalRefresh").onclick=loadRetrieval;
+$("retrievalPublish").onclick=()=>retrievalEditor();
+$("retrievalToNotes").onclick=()=>navigate("decisions",()=>$("knowledgeQuery").focus());
+$("retrievalForm").oninput=()=>{if(retrievalBook)clearRetrievalHits()};
+$("retrievalForm").onsubmit=event=>{
+  event.preventDefault();
+  const request={op:"search",job:Number($("retrievalJob").value),purpose:$("retrievalPurpose").value,
+    query:$("retrievalQuery").value.trim(),limit:Number($("retrievalLimit").value)};
+  if($("retrievalNote").value)request.filter={field:"source",op:"eq",value:Number($("retrievalNote").value)};
+  retrieveEvidence(request);
+};
+window.addEventListener("pagehide",()=>resetRetrieval(true));
+document.addEventListener("visibilitychange",()=>{
+  if(document.hidden)resetRetrieval(true);
+  else if(retrievalActive())loadRetrieval();
+});
+const proposalLabel={identity:"复核参与者身份",approval:"核对签认许可",receipt:"比对原回件"};
+let extraGeneration=0,extraExpiryTimer=0,extraDeadline=Infinity;
+function extraExpiry(times){
+  extraDeadline=Math.min(extraDeadline,...times.filter(t=>Number.isSafeInteger(t)&&t>0));
+  if(!Number.isFinite(extraDeadline))return;
+  clearTimeout(extraExpiryTimer);
+  extraExpiryTimer=setTimeout(()=>{
+    extraClear();
+    notice("extraIssue","计划或引用已到期限，请重新核对原件。");
+  },Math.min(2147483647,Math.max(0,extraDeadline*1000-Date.now())));
+}
+function extraReset(clear=true){
+  extraGeneration++;
+  if(clear)$("extraChoice").replaceChildren();
+  notice("extraIssue","");
+  $("extraPreview").replaceChildren();
+}
+$("extraJob").oninput=()=>extraReset();
+$("extraBudget").oninput=()=>extraReset();
+$("extraSuggest").onclick=()=>extraSuggest();
+$("extraLoad").onclick=()=>extraRecords();
+function extraClear(){
+  clearTimeout(extraExpiryTimer);extraDeadline=Infinity;
+  extraReset();$("extraHistory").replaceChildren();
+}
+async function extraRecords(){
+  if(!online||!state?.team||$("validation").hidden)return;
+  extraClear();
+  const gen=extraGeneration;
+  try{
+    const v=await filterRequest("proposal_query",{op:"catalog"});
+    if(gen!==extraGeneration)return;
+    const rows=v.plans;
+    extraExpiry(rows.flatMap(r=>[...(r.active?[r.until]:[]),...r.refs.map(x=>x.expires)]));
+    if(!rows.length)return text("extraHistory","尚未冻结验证计划。");
+    $("extraHistory").replaceChildren(...rows.slice().reverse().map(row=>{
+      const card=record(group("between",el("strong","原单 #"+row.job+" · 计划 #"+row.proposal),badge(row.active?"有效":row.status==="done"?"已完成":"停用",row.active?"good":"warn")),
+        el("p",[row.reason,...row.issues].filter(Boolean).join(" · ")),el("small",row.digest,"mono"),
+        el("p","模板 #"+row.id+" v"+row.version+" · 实例 #"+row.instance+" · 追加 "+row.cost+" / "+row.budget+" · 截止 "+format(row.until)),
+        el("p","已核对 "+row.observations.length+" 次 · "+(row.checks.map(k=>proposalLabel[k]).join("、")||"固定套件")),
+        valDetails("批准范围、引用和有效性",row));
+      card.dataset.proposal=row.proposal;
+      return card;
+    }));
+  }catch(e){if(gen===extraGeneration)notice("extraIssue",e.message)}
+}
+async function extraSuggest(checks){
+  extraReset(!checks);
+  const gen=extraGeneration,job=Number($("extraJob").value),budget=Number($("extraBudget").value);
+  if(!Number.isSafeInteger(job)||job<1||!Number.isSafeInteger(budget)||budget<0||budget>3)
+    return notice("extraIssue","请核对原工单号和检查次数。");
+  const input={op:"preview",job,budget};
+  if(checks)input.checks=checks;
+  try{
+    const data=await filterRequest("proposal_query",input);
+    if(gen!==extraGeneration)return;
+    const box=$("extraPreview");
+    extraExpiry(data.refs.map(x=>x.expires));
+    if(!checks){
+      const choices=$("extraChoice"),inputs=[];
+      for(const value of data.checks){
+        const label=el("label",proposalLabel[value]||value),toggle=el("input");
+        toggle.type="checkbox";toggle.checked=true;toggle.value=value;
+        toggle.onchange=()=>extraReset(false);
+        inputs.push(toggle);label.prepend(toggle);choices.append(label);
+      }
+      if(inputs.length)choices.append(viewButton("按勾选项重新预演",()=>extraSuggest(inputs.filter(i=>i.checked).map(i=>i.value))));
+    }
+    box.append(group("between",el("strong","原单 #"+job),badge(data.ok?"可核准":"需要处理",data.ok?"good":"warn")),
+      el("p","追加 "+data.cost+" / "+budget+" 次核对 · "+(data.checks.map(k=>proposalLabel[k]).join("、")||"固定套件")),
+      valDetails("查看步骤差异、依据和限制",data));
+    box.append(el("p","固定检查 · "+valSteps(data.fixed)),el("small","模板 #"+data.id+" v"+data.version+" · 实例 #"+data.instance+" · 受测提交 "+data.commit));
+    for(const r of data.refs||[])box.append(el("p","依据 #"+r.id+" v"+r.revision+" · "+r.source+" · "+r.reason+" · 有效至 "+format(r.expires)));
+    if(data.mode==="fixed")box.append(el("p","未命中适用依据，只使用已核准的固定套件。","notice"));
+    for(const reason of data.issues||[])box.append(el("p",reason,"notice warn"));
+    if(data.ok&&data.preview)box.append(viewButton("核对并冻结",()=>{
+      teamForm("proposal","核准验证计划","仅原单 #"+job+"。到期或依据撤销时停止使用，验证仍须单独批准。",
+        {op:"freeze",job,budget,checks:data.checks,preview:data.preview},[field("until","本地到期时间","date",{value:Date.now()/1000+3600}),valReason()],"冻结");
+    }));
+  }catch(e){if(gen===extraGeneration)notice("extraIssue",e.message)}
+}
+
 function renderTeam() {
   if(!state.team)clearDefects();
   else if(!$("defects").hidden&&defectCatalog?.revision!==state.team.version)loadDefects();
@@ -6886,7 +7215,7 @@ function renderTeam() {
   }
   if (!model) {
     if(findPage)invalidateFind("请重新核验读取资格");
-    if (["board","inbox","decisions","finder","workflows","validation","defects","relations","sprints"].some(id => !$(id).hidden)) page("work");
+    if (["board","inbox","decisions","finder","retrieval","workflows","validation","defects","relations","sprints"].some(id => !$(id).hidden)) page("work");
     return;
   }
   renderBoard();

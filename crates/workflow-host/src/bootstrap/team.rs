@@ -6,6 +6,7 @@ mod delivery;
 pub(in crate::bootstrap) mod filter;
 mod registry;
 mod relations;
+pub(in crate::bootstrap) mod retrieval;
 mod saved_views;
 pub(super) use registry::{Reviewer, reviewer};
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -488,7 +489,10 @@ fn handle(
     site: Option<validation::Site<'_>>,
 ) -> R<Value> {
     let cmd: Call = serde_json::from_slice(bytes).map_err(err)?;
-    if matches!(cmd.area.as_str(), "filter" | "relations" | "waits") {
+    if matches!(
+        cmd.area.as_str(),
+        "filter" | "relations" | "waits" | "retrieval_query"
+    ) {
         filter::strict(bytes)?;
         let envelope: Value = serde_json::from_slice(bytes).map_err(err)?;
         if envelope.as_object().is_none_or(|fields| fields.len() != 2) || !cmd.body.is_object() {
@@ -497,6 +501,7 @@ fn handle(
         let query = match cmd.area.as_str() {
             "relations" => relations::query::<false>,
             "waits" => relations::query::<true>,
+            "retrieval_query" => retrieval::query,
             _ => filter::query,
         };
         return db
@@ -552,6 +557,15 @@ fn handle(
             return Err("非主控岗位".into());
         }
         return db.transact(|tx| defects::query(tx, bytes)).map_err(err)?;
+    }
+    if cmd.area == "proposal_query" {
+        if actor != 1 {
+            return Err("非主控岗位".into());
+        }
+        let site = site.ok_or("本机运行身份不可用")?;
+        return db
+            .transact(|tx| validation::proposal::query(tx, site, bytes))
+            .map_err(err)?;
     }
     if cmd.area == "validation_query" {
         if actor != 1 {
@@ -643,8 +657,10 @@ fn handle(
                 | "design"
                 | "workflow"
                 | "validation"
+                | "proposal"
                 | "sprint"
                 | "defects"
+                | "retrieval"
                 | "command_center"
                 | "resource_center"
         )
@@ -675,10 +691,14 @@ fn handle(
         workflow::check_call(bytes)?;
     } else if cmd.area == "validation" {
         validation::check_call(bytes)?;
+    } else if cmd.area == "proposal" {
+        validation::proposal::check_call(bytes)?;
     } else if cmd.area == "sprint" {
         sprint::check_call(bytes)?;
     } else if cmd.area == "defects" {
         defects::check_call(bytes)?;
+    } else if cmd.area == "retrieval" {
+        retrieval::check_call(bytes)?;
     }
     let key = format!("{actor}-{}", cmd.request);
     let digest = format!(
@@ -721,11 +741,18 @@ fn handle(
                 "planning" => planning::apply(tx, &mut s, &cmd.body, epoch)?,
                 "saved_views" => saved_views::apply(tx, actor, epoch, pilot, &cmd.body)?,
                 "workflow" => workflow::apply(tx, &mut s, epoch, &cmd.body)?,
+                "proposal" => validation::proposal::apply(
+                    tx,
+                    &mut s,
+                    site.ok_or(Error::MissingEvidence)?,
+                    &cmd.body,
+                )?,
                 "validation" => {
                     validation::apply(tx, &mut s, site.ok_or(Error::MissingEvidence)?, &cmd.body)?
                 }
                 "sprint" => sprint::apply(tx, &s, &cmd.body, actor, &cmd.request)?,
                 "defects" => defects::apply(tx, &s, &cmd.body, actor, &cmd.request)?,
+                "retrieval" => retrieval::apply(tx, &s, &cmd.body, actor, epoch, &cmd.request)?,
                 "board" if delivery => delivery::apply(tx, &s, &cmd.body)?,
                 "board" if cmd.body["op"] == "close" => close(tx, &mut s, &cmd.body)?,
                 "board" => board(&mut s, &cmd.body),
@@ -761,8 +788,10 @@ fn handle(
                     | "saved_views"
                     | "workflow"
                     | "validation"
+                    | "proposal"
                     | "sprint"
                     | "defects"
+                    | "retrieval"
                     | "planning"
             ) {
                 // Advance the existing reader floor only with the first durable loss.

@@ -71,7 +71,7 @@ pub(in crate::bootstrap) fn gates(tx: &dyn Tx, s: &Office) -> Result<Value, Erro
     let mut rows = Vec::new();
     for j in &s.items {
         let a = store.latest(j.id);
-        if j.validation.is_none() && a.is_none() {
+        if j.validation.is_none() && a.is_none() && j.proposal.is_none() {
             continue;
         }
         let run = a
@@ -86,6 +86,9 @@ pub(in crate::bootstrap) fn gates(tx: &dyn Tx, s: &Office) -> Result<Value, Erro
             (_, Some(r)) if r.status == "uncertain" => "验证原操作未决，禁止重启或退回",
             (_, Some(r)) if r.status == "running" => "验证在途，请等候原操作结算",
             (_, _) if j.state == "done" => "原单已签收",
+            (Some(a), _) if proposal::check(tx, s, j, None, a.ticket).is_err() => {
+                "动态计划或引用待核对"
+            }
             (Some(a), _) if a.revoked => "验证核准已撤回",
             (Some(a), _) if !a.live(at) => "验证核准已失效",
             (_, _) if s.paused || !s.issue.is_empty() => "停令或宿主异常尚未解除",
@@ -151,6 +154,7 @@ pub(in crate::bootstrap) fn accept(
     if !trust.permits(a)
         || !original_inputs(a, r, &trust.manifest)
         || trust.verify().is_err()
+        || proposal::check(tx, &office, j, Some(&trust), Some(r.id)).is_err()
         || !a.live(now())
     {
         return Err(Error::MissingEvidence);
@@ -204,6 +208,9 @@ fn reserve(tx: &mut dyn Tx, site: Site<'_>) -> Result<Option<Launch>, Error> {
             continue;
         }
         let id = store.runs.len() as u64 + 1;
+        if !proposal::observe(tx, &s, j, &trust, id)? {
+            continue;
+        }
         let ticket = Ticket {
             id,
             job: j.id,
@@ -303,6 +310,7 @@ fn settle(tx: &mut dyn Tx, site: Site<'_>, result: Option<Outcome>) -> Result<()
         && trust.as_ref().is_ok_and(|t| t.permits(&a))
         && s.items.iter().find(|j| j.id == r.job).is_some_and(|j| {
             a.matches(j)
+                && proposal::check(tx, &s, j, trust.as_ref().ok(), Some(r.id)).is_ok()
                 && material(tx, j)
                     .is_ok_and(|(candidate, review)| candidate == r.candidate && review == r.review)
         });

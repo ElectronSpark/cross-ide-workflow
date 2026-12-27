@@ -30,7 +30,7 @@ mod web;
 mod workflow;
 
 const PROJECT: &str = "workflow-35";
-const BUILD: &str = "5.37.0";
+const BUILD: &str = "5.38.0";
 const ORDER_FLOOR: &[u8] = b"1+order";
 // Resource layout 1 with a reader requirement. A 5.25 reader would silently
 // discard a seat withdrawal and could permit an obsolete decision to pass.
@@ -124,6 +124,8 @@ struct Job {
     workflow: Option<workflow::Binding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     validation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proposal: Option<(u64, String)>,
     binding: Option<workflow_application::domain::review::ReviewBinding>,
     prior: Vec<Value>,
 }
@@ -202,6 +204,12 @@ fn reader_features(tx: &dyn Tx, trust: bool, delivery: bool, stages: bool) -> Re
     }
     if tx.get("office", "defects_tip")?.is_some() || tx.get("office", "defects")?.is_some() {
         features.push("defects-v1");
+    }
+    if tx.get("office", "retrieval_tip")?.is_some() || tx.get("office", "retrieval")?.is_some() {
+        features.push("retrieval-v1");
+    }
+    if tx.get("office", "proposal_tip")?.is_some() || tx.get("office", "proposals")?.is_some() {
+        features.push("proposal-v1");
     }
     Ok(if features.is_empty() {
         Value::Null

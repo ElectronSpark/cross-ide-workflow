@@ -4,6 +4,7 @@ use super::*;
 use std::collections::BTreeMap;
 
 mod decisions;
+pub(in crate::bootstrap) mod proposal;
 mod queue;
 mod runner;
 #[cfg(test)]
@@ -156,7 +157,7 @@ fn hex(s: &str, n: usize) -> bool {
             .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
 }
 fn scope(j: &Job) -> R<String> {
-    hash((
+    let original = hash((
         j.id,
         j.group,
         &j.origin,
@@ -165,7 +166,12 @@ fn scope(j: &Job) -> R<String> {
         &j.plan.brief,
         &j.workflow,
         j.split,
-    ))
+    ))?;
+    if let Some(pin) = &j.proposal {
+        hash((original, pin))
+    } else {
+        Ok(original)
+    }
 }
 
 impl Approval {

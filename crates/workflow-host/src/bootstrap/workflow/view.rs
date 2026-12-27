@@ -273,7 +273,8 @@ fn catalog(store: &Store, s: &Office, ops: &[Value]) -> Value {
         })
         .collect::<Vec<_>>();
     json!({"templates":store.templates,"approvals":approvals,"instances":instances,"revision":s.revision,
-        "example":domain::example(),"branch_example":domain::branch_example(),"parallel_example":domain::parallel_example()})
+        "example":domain::example(),"branch_example":domain::branch_example(),"parallel_example":domain::parallel_example(),
+        "dynamic_example":domain::dynamic_example()})
 }
 
 pub(in crate::bootstrap) fn query(

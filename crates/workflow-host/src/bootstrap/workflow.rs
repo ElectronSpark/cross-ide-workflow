@@ -15,6 +15,37 @@ pub(super) use change::{apply, check_call};
 pub(super) use gates::{Gates, admit, annotate};
 pub(super) use view::query;
 
+// Resolve the actual frozen path. Layout position and the current template
+// default do not determine whether an instance has an extra validation gate.
+pub(super) fn dynamic(tx: &dyn Tx, j: &Job) -> R<Option<Value>> {
+    let Some(w) = &j.workflow else {
+        return Ok(None);
+    };
+    let store = Store::load(tx).map_err(err)?;
+    if !gates::linked(&store, j, w) {
+        return Err(MISSING.into());
+    }
+    let i = store.instance(w.instance)?;
+    let v = store.revision(w.id, w.version)?;
+    let Some(node) = v
+        .definition
+        .nodes
+        .iter()
+        .find(|n| n.kind == "dynamic" && i.plan.nodes.contains(&n.id))
+    else {
+        return Ok(None);
+    };
+    let ops = command_center::recovery_operations(tx).map_err(err)?;
+    if let Some(reason) = gates::blocked(&store, j, &ops, now()) {
+        return Err(reason.into());
+    }
+    let a = store.approval(w.approval)?;
+    Ok(Some(
+        json!({"instance":w.instance,"id":w.id,"version":w.version,"workflow":w.digest,
+         "approval":w.approval,"input":i.input,"node":node.id,"review":i.plan.stages["review"],"until":a.until}),
+    ))
+}
+
 const KEY: &str = "workflows";
 const TIP: &str = "workflows_tip";
 const MISSING: &str = "工作流版本或原件不一致，请保留记录并核对";

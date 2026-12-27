@@ -212,6 +212,23 @@ fn a_bounded_attempt_rule_is_separate_from_a_graph_cycle() {
 }
 
 #[test]
+fn extra_checks_are_local_and_never_substitute_for_review() {
+    let mut d = dynamic_example();
+    let p = resolve(&d, &facts()).unwrap();
+    assert_eq!(
+        p.nodes,
+        ["approve", "work", "check", "review", "dynamic", "accept"]
+    );
+    d.edges[3].to = "accept".into();
+    d.edges[0].to = "dynamic".into();
+    d.edges[4].to = "work".into();
+    rejects(&d, "dynamic");
+    let mut d = dynamic_example();
+    d.nodes[4].role = "worker".into();
+    rejects(&d, "contract");
+}
+
+#[test]
 fn reject_contract_changes_unregistered_capabilities_and_executable_inputs() {
     let mut d = example();
     for kind in ["dynamic", "tool", "shell", "approve;run"] {

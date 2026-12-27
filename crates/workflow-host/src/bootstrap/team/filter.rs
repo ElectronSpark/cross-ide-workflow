@@ -310,5 +310,26 @@ pub(in crate::bootstrap) fn all(
     )
 }
 
+// Deliberately narrower than the original knowledge projection.
+pub(super) fn narrow_retrieval(rows: &mut Vec<Value>, value: &Value) -> R<()> {
+    use language::Field;
+    let fields = [
+        Field::new("id", "number", &[]),
+        Field::new("source", "number", &[]),
+        Field::new("revision", "number", &[]),
+        Field::new("job", "number", &[]),
+        Field::new("expires", "time", &[]),
+        Field::new(
+            "kind",
+            "enum",
+            &["standard", "history", "template", "counterexample", "skill"],
+        ),
+        Field::new("purpose", "enum", &["reference", "validation"]),
+    ];
+    let predicate = Predicate::parse(value, &fields, 1, &mut 0)?;
+    rows.retain(|row| predicate.evaluate(row) == Some(true));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests;

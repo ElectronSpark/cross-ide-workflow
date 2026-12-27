@@ -131,6 +131,9 @@ impl Store {
         }
         let j = s.items.iter().find(|j| j.id == job).ok_or("原单不存在")?;
         let mut issues = Vec::new();
+        if proposal::check(tx, s, j, Some(trust), None).is_err() {
+            issues.push("动态计划尚未冻结或引用、模板核准、受信来源已失效");
+        }
         if s.paused || !s.issue.is_empty() || j.plan.cancelled || j.plan.held {
             issues.push("停令、故障、挂起或取消尚未解除");
         }

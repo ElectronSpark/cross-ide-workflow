@@ -1,0 +1,41 @@
+'use strict';
+const assert = require('node:assert/strict');
+
+module.exports=async({page,ui,submit})=>{
+  page.setDefaultTimeout(45000);
+  await ui('[data-page=workflows]').click();
+  await ui('#wfDynamic').click();
+  assert.equal(await ui('.wf-node[data-node=dynamic]').count(),1);
+  await ui('#wfCancel').click();
+  await ui('[data-page=validation]').click();
+  await ui('#valTrust').getByText('已核定',{exact:true}).waitFor();
+  await ui('#extraJob').fill('1');
+  const box=ui('#extraPreview');
+  const preview=async valid=>{
+    await ui('#extraSuggest').click();
+    await box.getByText(valid?'可核准':'需要处理',{exact:true}).waitFor();
+  };
+  await preview(true);
+  assert.match(await box.innerText(),/依据 #1/);
+  assert.match(await box.innerText(),/3 \/ 3/);
+  const choices=ui('#extraChoice input');
+  assert.equal(await choices.count(),3);
+  await choices.last().uncheck();
+  assert.equal(await box.innerText(),'');
+  await ui('#extraChoice').getByRole('button').click();
+  await box.getByText('可核准',{exact:true}).waitFor();
+  assert.match(await box.innerText(),/2 \/ 3/);
+  await box.getByRole('button',{name:'核对并冻结'}).click();
+  await ui('#teamCancel').click();
+  await ui('#teamDialog').waitFor({state:'hidden'});
+  await preview(true);
+  await box.getByRole('button',{name:'核对并冻结'}).click();
+  await ui('#team-reason').fill('Check three original receipts');
+  await submit('proposal','freeze');
+  const record=ui('[data-proposal="1"]');
+  await record.getByText('有效',{exact:true}).waitFor();
+  await ui('#extraLoad').click();
+  await record.getByText('有效',{exact:true}).waitFor();
+  assert.match(await record.innerText(),/追加 3 \/ 3/);
+  assert.equal(await ui('[data-validation]').count(),0);
+};

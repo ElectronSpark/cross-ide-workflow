@@ -133,6 +133,7 @@ pub(super) fn blocked(store: &Store, j: &Job, ops: &[Value], time: u64) -> Optio
 
 #[derive(Default)]
 pub(in crate::bootstrap) struct Gates {
+    proposals: std::collections::BTreeSet<u64>,
     store: Store,
     operations: Vec<Value>,
     damaged: bool,
@@ -155,13 +156,32 @@ impl Gates {
         }
         let damaged = !command_center::order_audit_ok(tx)?;
         let operations = command_center::recovery_operations(tx)?;
+        let mut proposals = std::collections::BTreeSet::new();
+        if store.templates.iter().any(|t| {
+            t.versions
+                .iter()
+                .any(|v| v.definition.nodes.iter().any(|n| n.kind == "dynamic"))
+        }) {
+            let office = Office::get(tx)?;
+            for j in &office.items {
+                if matches!(j.state.as_str(), "queued" | "acceptance")
+                    && !validation::proposal::admission(tx, &office, j)
+                {
+                    proposals.insert(j.id);
+                }
+            }
+        }
         Ok(Self {
+            proposals,
             store,
             operations,
             damaged,
         })
     }
     pub(in crate::bootstrap) fn reason(&self, j: &Job, time: u64) -> Option<&'static str> {
+        if self.proposals.contains(&j.id) {
+            return Some("核对动态计划、有效引用和本次验证批准");
+        }
         if self.damaged && j.workflow.is_some() {
             return Some(MISSING);
         }

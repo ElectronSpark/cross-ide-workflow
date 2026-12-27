@@ -128,6 +128,15 @@ pub fn example() -> WorkflowDefinition {
     }
 }
 
+pub fn dynamic_example() -> WorkflowDefinition {
+    let mut d = example();
+    d.name = "受控验证与追加核对".into();
+    d.nodes.insert(4, node("dynamic", "dynamic"));
+    d.edges[3].to = "dynamic".into();
+    d.edges.push(edge("dynamic", "accept", "always"));
+    d
+}
+
 pub fn branch_example() -> WorkflowDefinition {
     let mut d = example();
     d.name = "条件核对".into();
@@ -199,10 +208,10 @@ fn validate_node(n: &Node, issues: &mut Vec<Issue>) {
         );
     }
     let contract = node(&n.kind, &n.id);
-    if contract.input.is_empty() || n.kind == "dynamic" {
+    if contract.input.is_empty() || (n.kind == "dynamic" && STAGES.contains(&n.id.as_str())) {
         fail(
             "unregistered",
-            "未登记的工具和动态检查不可执行，请先核对真实能力与授权。",
+            "未登记的工具不可执行，追加核对不可替换固有节点。",
         );
         return;
     }
@@ -312,6 +321,9 @@ impl<'a> Graph<'a> {
         }
         if d.nodes.iter().filter(|n| n.kind == "retry").count() > 1 {
             errors.push(issue("retry", None, "只能有一条退修次数规则。"));
+        }
+        if d.nodes.iter().filter(|n| n.kind == "dynamic").count() > 1 {
+            errors.push(issue("dynamic", None, "仅允许一个追加核对节点。"));
         }
         let mut seen = BTreeSet::new();
         let mut graph = Self {
@@ -462,6 +474,13 @@ impl<'a> Graph<'a> {
                     ));
                 }
                 stage += 1;
+            }
+            if n.kind == "dynamic" && (!stack.is_empty() || stage != 4) {
+                return Err(issue(
+                    "dynamic",
+                    Some(n),
+                    "追加核对只能位于独验后、签收前的共同路径。",
+                ));
             }
             if n.kind == "retry" && (!stack.is_empty() || stage != 4) {
                 return Err(issue(
