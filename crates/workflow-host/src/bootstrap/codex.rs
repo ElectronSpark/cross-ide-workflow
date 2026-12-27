@@ -1,0 +1,225 @@
+//! 进程独立于宿主。收件前不发第二次，文件只承载这一轮的最少输入和输出。
+use super::*;
+use std::{
+    io::{BufRead, BufReader},
+    process::Stdio,
+    time::{Duration, Instant},
+};
+#[derive(Serialize, Deserialize, Debug)]
+pub(super) struct Request {
+    pub run: u64,
+    pub prompt: String,
+    pub resume: String,
+}
+#[derive(Serialize, Deserialize, Debug)]
+pub(super) struct ResultFile {
+    pub run: u64,
+    pub thread: String,
+    pub text: String,
+    pub fault: String,
+}
+
+fn fingerprint(cfg: &Config, input: &[u8]) -> R<String> {
+    let mut h = Sha256::new();
+    h.update(serde_json::to_vec(cfg).map_err(err)?);
+    h.update(input);
+    Ok(format!("{:x}", h.finalize()))
+}
+pub(super) fn seal_unstarted(home: &Path, run: u64) -> R<bool> {
+    let base = home.join("runs");
+    regular_root(&base)?;
+    let dir = base.join(run.to_string());
+    if !dir.exists() {
+        fs::create_dir(&dir).map_err(err)?;
+    }
+    regular_root(&dir)?;
+    let path = dir.join("started");
+    match fs::File::create_new(&path) {
+        Ok(mut marker) => {
+            marker.write_all(b"sealed").map_err(err)?;
+            marker.sync_all().map_err(err)?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok(fs::read(&path).map_err(err)? == b"sealed")
+        }
+        Err(e) => Err(err(e)),
+    }
+}
+pub(super) fn launch(home: &Path, cfg: &Config, req: &Request) -> R<()> {
+    let base = home.join("runs");
+    regular_root(&base)?;
+    let dir = base.join(req.run.to_string());
+    fs::create_dir(&dir).map_err(err)?;
+    fs::create_dir(dir.join("empty")).map_err(err)?;
+    let input = serde_json::to_vec(req).map_err(err)?;
+    save(&dir.join("input.json"), &input)?;
+    let mut c = Command::new(std::env::current_exe().map_err(err)?);
+    hidden(&mut c);
+    let mut child = c
+        .arg("agent")
+        .arg(home)
+        .arg(req.run.to_string())
+        .arg(fingerprint(cfg, &input)?)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(err)?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+pub(super) fn agent(home: &Path, run: u64, expected: &str) -> R<()> {
+    let cfg = Config::load(home)?;
+    let dir = home.join("runs").join(run.to_string());
+    regular_root(&dir)?;
+    let input = fs::read(dir.join("input.json")).map_err(err)?;
+    if fingerprint(&cfg, &input)? != expected {
+        return Err("执行器或任务绑定已改变".into());
+    }
+    let req: Request = serde_json::from_slice(&input).map_err(err)?;
+    if req.run != run {
+        return Err("原号不一致".into());
+    }
+    let mut marker = fs::File::create_new(dir.join("started")).map_err(err)?;
+    writeln!(marker, "{}", std::process::id()).map_err(err)?;
+    let mut receipt = ResultFile {
+        run,
+        thread: String::new(),
+        text: String::new(),
+        fault: String::new(),
+    };
+    if let Err(e) = execute(&cfg, &dir, &req, &mut receipt) {
+        receipt.fault = e;
+        receipt.text.clear();
+    }
+    save(
+        &dir.join("result.json"),
+        &serde_json::to_vec(&receipt).map_err(err)?,
+    )
+}
+fn execute(cfg: &Config, dir: &Path, req: &Request, out: &mut ResultFile) -> R<()> {
+    if !cfg.codex_digest.is_empty()
+        && cfg.codex_digest != format!("{:x}", Sha256::digest(fs::read(&cfg.codex).map_err(err)?))
+    {
+        return Err("执行器文件已变，需重新核验版本".into());
+    }
+    let cwd = dir.join("empty");
+    regular_root(&cwd)?;
+    if fs::read_dir(&cwd).map_err(err)?.next().is_some() {
+        return Err("执行目录非空".into());
+    }
+    let mut c = Command::new(&cfg.codex);
+    hidden(&mut c);
+    c.current_dir(&cwd).args([
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        "--sandbox",
+        "read-only",
+        "--web-search",
+        "disabled",
+        "--ignore-user-config",
+        // 排除带旧任务原文的历史预批准命令。工具关闭，保留只读沙箱和原有审批。
+        "--ignore-rules",
+        "--disable",
+        "shell_tool",
+        "--disable",
+        "unified_exec",
+        "--disable",
+        "apps",
+        "--disable",
+        "plugins",
+        "--disable",
+        "memories",
+        "--disable",
+        "multi_agent",
+        "--disable",
+        "multi_agent_v2",
+    ]);
+    if req.resume.is_empty() {
+        c.args(["--no-read-memories", "--no-subagents"]);
+    } else {
+        c.args(["resume", &req.resume]);
+    }
+    let mut child = c
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(err)?;
+    let stdout = child.stdout.take().ok_or("缺少输出管道")?;
+    let reader = std::thread::spawn(move || {
+        let mut content = Vec::new();
+        for line in BufReader::new(stdout).lines() {
+            let line = line.map_err(err)?;
+            if line.len() > 256_000 || content.len() >= 256 {
+                return Err("执行输出超限".into());
+            }
+            content.push(line);
+        }
+        Ok(content) as R<Vec<String>>
+    });
+    let start = Instant::now();
+    let mut pipe = child.stdin.take().ok_or("缺少输入管道")?;
+    let prompt = req.prompt.clone();
+    let writer = std::thread::spawn(move || pipe.write_all(prompt.as_bytes()));
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(err)? {
+            break status;
+        }
+        if start.elapsed() > Duration::from_secs(210) {
+            let _ = child.kill();
+            child.wait().map_err(err)?;
+            return Err("执行超时或输入失败，原进程已结束".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    while !writer.is_finished() || !reader.is_finished() {
+        if start.elapsed() > Duration::from_secs(215) {
+            return Err("原进程退出后管道未关闭，拒收".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if !status.success() {
+        return Err(format!(
+            "Codex 已退出 {status}，未采信输出。请核对连接、版本和账号可用性"
+        ));
+    }
+    writer.join().map_err(|_| "输入线程失败")?.map_err(err)?;
+    let lines = reader.join().map_err(|_| "读取执行进程失败")??;
+    let mut done = false;
+    for line in lines {
+        let v: Value = serde_json::from_str(&line).map_err(|_| "执行协议不匹配")?;
+        match v["type"].as_str() {
+            Some("thread.started") if out.thread.is_empty() => {
+                out.thread = v["thread_id"].as_str().ok_or("无会话号")?.into()
+            }
+            Some("turn.started") => {}
+            Some("item.completed") if v["item"]["type"] == "agent_message" => {
+                if v["item"]["phase"] != "commentary" {
+                    out.text = v["item"]["text"].as_str().unwrap_or("").trim().to_string()
+                }
+            }
+            Some("item.completed" | "item.started") if v["item"]["type"] == "reasoning" => {}
+            Some("turn.completed") => done = true,
+            _ => return Err("执行包含非预期事件，拒收".into()),
+        }
+    }
+    if !done
+        || out.text.is_empty()
+        || out.text.len() > 32000
+        || out.thread.len() != 36
+        || !out
+            .thread
+            .bytes()
+            .all(|b| b == b'-' || b.is_ascii_hexdigit())
+        || (!req.resume.is_empty() && req.resume != out.thread)
+    {
+        return Err("输出缺失、超限或复核会话原号不符".into());
+    }
+    Ok(())
+}

@@ -1,0 +1,1984 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="same-origin">
+<script>
+// The private launcher supplies the access key only in the fragment.
+const accessName = "workflow-access:" + location.port;
+let access = (() => {
+  const incoming = /^#connect=([a-f0-9]{64})$/i.exec(location.hash)?.[1];
+  if (location.hash || location.search) history.replaceState(null, "", "/");
+  let key = incoming;
+  for (const store of ["localStorage", "sessionStorage"]) {
+    try {
+      const saved = window[store].getItem(accessName);
+      if (!key && /^[a-f0-9]{64}$/i.test(saved)) key = saved;
+    } catch { /* Private browsing may disable storage. */ }
+  }
+  if (incoming) {
+    for (const store of ["sessionStorage", "localStorage"]) {
+      try { window[store].setItem(accessName, key); } catch { /* Keep this session in memory. */ }
+    }
+  }
+  return key;
+})();
+</script>
+<title>协作工作台 · 本机单项目</title>
+<style>
+:root{
+  color-scheme:light;--ink:#192e35;--secondary:#53666e;--muted:#667880;--line:#dce4e6;
+  --paper:#fff;--canvas:#f4f7f8;--accent:#006b5a;--tint:#e3f5ee;--amber:#8f4a08;
+  --red:#ac322e;--blue:#30599c;--shadow:0 2px 3px #182e3505,0 1px 1px #182e3504;
+}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+body{margin:0;color:var(--ink);background:var(--canvas);font:14px/1.65 system-ui,"Microsoft YaHei",sans-serif;overflow-wrap:anywhere}
+h1,h2,h3,p,dl,dt,dd,ol,pre{margin:0}
+h1,h2,h3,strong,b{font-weight:660}
+h1{font-size:clamp(22px,2.4vw,28px);letter-spacing:-.4px;line-height:1.4}
+h2{font-size:18px}h3{font-size:15px}
+small,.small{font-size:13px;color:var(--secondary)}
+code,time,.mono{font:13px/1.6 "Cascadia Mono",Consolas,monospace;font-variant-numeric:tabular-nums}
+button,input,textarea,select{font:inherit;color:inherit;background:var(--paper);border:1px solid #cbd6d9;border-radius:8px;max-width:100%}
+input,textarea,select{display:block;width:100%;padding:9px 12px;line-height:1.55}
+textarea{resize:vertical;min-height:100px}
+button{display:inline-flex;align-items:center;justify-content:center;gap:7px;cursor:pointer;font-weight:600;padding:8px 14px;line-height:1.55;min-height:38px}
+button:hover:not(:disabled){background:#f2f8f7;border-color:#83ada5}
+button.primary{background:var(--accent);color:white;border-color:var(--accent)}
+button.primary:hover:not(:disabled){background:#005446;border-color:#005446}
+button.danger{color:var(--red);border-color:#eac7c7}
+button.danger:hover:not(:disabled){background:#fff4f3;border-color:#b2473c}
+button.flat{border-color:transparent;background:transparent;color:var(--secondary);padding:7px}
+button:disabled{opacity:.5;cursor:default}
+button,select{touch-action:manipulation}
+:focus-visible{outline:3px solid #c77713;outline-offset:3px}
+svg{flex-shrink:0}button svg,.icon{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.wrap{width:min(1200px,93%);margin-inline:auto}
+.row,.between{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.between{justify-content:space-between}
+.stack{display:grid;gap:16px;align-content:start}
+.stack.tight{gap:7px}
+header{background:var(--paper);border-bottom:1px solid var(--line)}
+.mast{min-height:72px;padding:14px 0;gap:12px}
+.brand{font-size:19px;font-weight:700;letter-spacing:.3px}
+.brand svg{width:34px;height:34px}
+.project{border-left:1px solid var(--line);padding-left:16px;margin-left:6px;max-width:min(40vw,460px);text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
+.dot{display:inline-block;width:8px;height:8px;background:currentColor;border-radius:50%;flex:0 0 auto}
+.tag{display:inline-flex;align-items:center;gap:7px;font-size:12px;line-height:1.5;padding:4px 9px;border-radius:6px;font-weight:600;background:#edf1f3;color:#465d66}
+.good{color:var(--accent);background:var(--tint)}.info{color:var(--blue);background:#eaf0fb}
+.warn{color:var(--amber);background:#fff2d9}.bad{color:var(--red);background:#fcebe9}
+.tabs{display:flex;gap:27px}
+.tabs button{position:relative;padding:10px 2px 13px;color:var(--secondary);background:transparent;border:none;border-radius:0}
+.tabs button[aria-current="page"]{color:var(--accent)}
+.tabs button[aria-current="page"]:after{content:"";position:absolute;left:0;right:0;bottom:-1px;border-radius:3px 3px 0 0;height:3px;background:var(--accent)}
+.tabs button:hover:not(:disabled){color:var(--accent);background:transparent}
+main{padding:26px 0 18px}
+.notices:has(> :not([hidden])){margin-bottom:18px}
+.notice{border-radius:9px;line-height:1.65;padding:12px 16px;font-size:14px;white-space:pre-wrap}
+.notice+.notice{margin-top:8px}
+.notice button{padding:2px 6px;min-height:28px;background:transparent;color:inherit;border-color:currentColor;font-size:13px}
+#pairing{margin-top:10px}
+#pairCode{font-size:18px;font-weight:650;letter-spacing:1px;color:var(--accent)}
+.heading{margin-bottom:20px}
+.heading p{margin-top:4px;color:var(--secondary)}
+.heading .primary{padding:10px 17px}
+.panel{background:var(--paper);border:1px solid var(--line);border-radius:14px;box-shadow:var(--shadow)}
+.padded{padding:22px 24px}
+.split{display:grid;grid-template-columns:minmax(300px,32fr) minmax(0,68fr);align-items:start;gap:18px}
+.pair{grid-template-columns:repeat(2,minmax(0,1fr))}
+.filters{padding:16px;display:grid;gap:12px}
+.search{position:relative}
+.search svg{position:absolute;top:50%;transform:translateY(-50%);left:12px;color:var(--muted)}
+.search input{padding-left:39px}
+.segmented{display:flex;gap:3px;border-radius:9px;background:#eff3f5;padding:4px}
+.segmented button{flex:1;border:none;border-radius:6px;background:transparent;font-size:13px;color:var(--secondary);padding:6px 0;min-height:32px;gap:5px}
+.segmented button[aria-pressed="true"]{box-shadow:0 1px 4px #213f4521;color:var(--accent);background:var(--paper)}
+.list{max-height:clamp(290px,54vh,750px);overflow:auto;overscroll-behavior:contain;border-radius:0 0 13px 13px}
+.list button{display:grid;text-align:left;justify-content:stretch;width:100%;border:none;border-top:1px solid var(--line);border-radius:0;gap:6px;padding:15px 18px;font-weight:400}
+.list button:focus-visible{outline-offset:-4px}
+.list button[aria-pressed="true"]{background:#edf9f5;box-shadow:inset 3px 0 var(--accent)}
+.list strong{font-size:15px;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
+.list .mono{color:var(--secondary)}
+.empty{padding:32px 18px;text-align:center;color:var(--secondary)}
+.welcome{display:grid;grid-template-columns:minmax(220px,1fr) minmax(300px,1.2fr);gap:clamp(20px,6vw,80px);padding:clamp(24px,4vw,56px);align-items:center}
+.welcome h2{font-size:22px}
+.welcome p{color:var(--secondary);max-width:35em}
+.welcome svg{width:165px;max-width:100%;height:auto}
+.steps{list-style:none;display:grid;gap:21px;padding:0;counter-reset:step}
+.steps li{position:relative;padding-left:48px}
+.steps li:before{counter-increment:step;content:counter(step);display:grid;place-items:center;position:absolute;left:0;top:1px;width:32px;height:32px;color:var(--accent);background:var(--tint);font:600 15px system-ui;border-radius:10px}
+.steps li:not(:last-child):after{content:"";position:absolute;left:15px;top:39px;bottom:-16px;border-left:1px solid #c4d7d2}
+.steps h3,.action h3{margin-bottom:3px}
+.detail{scroll-margin-top:12px}
+.detail h2{font-size:21px;line-height:1.5;white-space:pre-wrap}
+.action{border-radius:10px;background:#f2f7f7;padding:16px 18px;gap:12px}
+.action .copy{flex:1 1 200px}
+.action p{color:var(--secondary);font-size:13px}
+.facts{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:8px 22px}
+dt{color:var(--secondary)}
+dd{white-space:pre-wrap}
+.fragment{border-top:1px solid var(--line);padding-top:16px}
+.prose{white-space:pre-wrap;line-height:1.8}
+.revision{border:1px solid var(--line);border-radius:9px;padding:11px 14px}
+.revision summary{cursor:pointer;font-weight:600;color:var(--accent)}
+.revision .fragment{margin-top:12px;padding-top:12px}
+pre{background:#f4f7f8;border:1px solid #e4ebed;border-radius:9px;max-height:450px;overflow:auto;padding:14px;font:13px/1.7 "Cascadia Mono",Consolas,monospace;white-space:pre-wrap;tab-size:4}
+.field{display:grid;gap:6px}
+.field label,legend{font-weight:600}
+.operation,.record{padding:14px 0;border-top:1px solid var(--line);display:flex;align-items:center;gap:12px;justify-content:space-between}
+.operation p{font-size:13px;color:var(--secondary)}
+.operation button{flex:0 0 auto;min-width:84px}
+.operation:last-child,.record:last-child{padding-bottom:0}
+.record{align-items:baseline;justify-content:flex-start}
+.record time{color:var(--secondary);flex:0 0 auto}
+.record p{white-space:pre-wrap}
+footer{padding:4px 0 24px;font-size:13px;color:var(--secondary)}
+dialog{border:none;color:var(--ink);background:var(--paper);border-radius:16px;box-shadow:0 25px 90px #16252b35;padding:0;width:min(540px,92vw);max-height:90dvh}
+dialog::backdrop{background:#11292f61}
+dialog form{padding:24px;gap:16px}
+dialog h2{font-size:20px}
+dialog .row{justify-content:flex-end}
+dialog .notice{font-size:13px}
+dialog .field small{text-align:right}
+dialog input[type="checkbox"]{margin:4px 0 0;width:17px;height:17px;flex-shrink:0;accent-color:var(--accent)}
+.permission{display:flex;align-items:flex-start;gap:9px}
+body:has(dialog[open]){overflow:hidden}
+.team-head{display:flex;align-items:center;flex-wrap:wrap;gap:12px}
+.team-head h2{flex:1 1 140px}
+.team-head input[type=search]{flex:1 1 230px;max-width:420px}
+.team-head select{flex:0 1 170px}
+.team-record+.team-record{border-top:1px solid var(--line);padding-top:17px}
+.team-record .facts{font-size:13px;gap:5px 14px}
+.team-record .small{line-height:1.7}
+.team-record h3{font-size:16px}
+.team-record progress{height:9px;width:100%;accent-color:var(--accent)}
+.team-tools{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.team-tools button{font-size:13px;padding:5px 10px;min-height:32px}
+.team-columns{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;align-items:stretch}
+.team-lane{display:flex;flex-direction:column;gap:10px;padding:12px;background:#e9eff1;border:1px solid transparent;border-radius:12px}
+.team-lane.over{border-color:var(--accent);background:var(--tint)}
+.team-lane h3{padding:0 3px;font-size:14px}
+.team-lane .empty{font-size:13px;padding:19px 6px;border:1px dashed #c6d2d5;border-radius:9px}
+.team-card{border-radius:10px;padding:13px;gap:9px}
+.team-card[draggable=true]{cursor:grab}
+.team-card .mono{color:var(--secondary);font-size:12px}
+.team-card .team-tools button{font-size:12px;padding:4px 7px}
+.team-link{padding:0;border:none;display:block;min-height:0;text-align:left;font-size:15px}
+.team-link:hover:not(:disabled){background:transparent;color:var(--accent);text-decoration:underline;text-underline-offset:4px}
+.team-card p{font-size:13px;color:var(--secondary)}
+#archive summary{font-weight:600;cursor:pointer}
+#archiveRows{margin-top:14px;grid-template-columns:repeat(auto-fill,minmax(min(100%,220px),1fr));align-items:start}
+.team-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+.team-fields .wide{grid-column:1/-1}
+.team-fields textarea{min-height:76px}
+.team-fields .field{align-content:start}
+#teamDialog{width:min(625px,94vw)}
+#teamDialog .field small{text-align:left}
+#seatValue{user-select:all}
+.gateway-stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.gateway-stats div{padding:12px;background:var(--canvas);border-radius:9px}
+.gateway-stats dt{font-size:13px}.gateway-stats dd{font-size:22px;font-weight:650;font-variant-numeric:tabular-nums}
+#gateway summary{cursor:pointer;font-weight:600}
+#gateway .notice{font-size:13px}
+#gateway .notice button{padding:4px 10px}
+#gateway #simulated{margin-top:14px}
+#surfaces>div+div{border-top:1px solid var(--line);padding-top:10px}
+#gateway .facts{gap:6px 14px}
+#gateway .facts dt{max-width:11em}
+#agPrompt{user-select:all;line-height:1.8}
+#agPromptBox{display:flex;flex-wrap:wrap;align-items:center;gap:12px;background:var(--canvas);padding:12px 14px;border-radius:10px}
+#agPromptBox p{flex:1 1 320px}
+#agCopyStatus:empty{display:none}
+#agCheck{font-size:13px;color:var(--secondary)}
+@media print{#seatDialog{display:none!important}}
+@media(max-width:1050px){
+  .tabs{gap:17px}
+  .team-columns{grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+@media(max-width:930px){
+  .tabs svg{display:none}
+}
+@media(max-width:870px){
+  .split{grid-template-columns:minmax(260px,36fr) minmax(0,64fr);gap:12px}
+  .pair{grid-template-columns:1fr}
+  .padded{padding:18px}.filters{padding:12px}.project{max-width:26vw}
+  .tabs{gap:19px}.welcome{gap:28px}.heading p{font-size:13px}
+  .list button{padding:12px 14px}.segmented button{font-size:12px}
+}
+@media(max-width:680px){
+  .team-columns{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .team-head input[type=search]{max-width:none}
+  .team-fields{grid-template-columns:1fr}
+  .team-lane{padding:9px}
+  .wrap{width:92%}.split,.welcome{grid-template-columns:1fr}.padded{padding:16px}
+  .mast{min-height:62px;gap:6px}.mast .row{gap:7px}
+  .mast .project,.mast time,.tabs svg{display:none}
+  .brand{font-size:17px}.brand svg{height:29px;width:29px}
+  .tabs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px}
+  .tabs button{font-size:13px;padding-inline:0}
+  main{padding-top:18px}.heading{gap:13px;margin-bottom:16px}
+  .heading .primary,.heading button{font-size:13px;padding:8px 11px}
+  .heading p{margin:0}.heading h1{margin-bottom:4px}
+  .list{max-height:235px}.list button{gap:4px}.list strong{font-size:14px}
+  .welcome{padding:22px}.welcome h2,.detail h2{font-size:19px}
+  .welcome svg{width:118px}.facts{gap:6px 12px}.record{display:grid;gap:4px}
+  .action{padding:13px}.action button{font-size:13px}
+  .operation{flex-wrap:wrap}.operation div{flex:1 1 135px}
+  dialog form{padding:18px}.notice{padding:12px}button{padding:8px 12px}
+}
+@media(max-width:480px){
+  .team-columns{grid-template-columns:1fr}
+  .tabs button{font-size:12px}
+  .gateway-stats div{padding:9px}.gateway-stats dt{font-size:12px}
+  .gateway-stats dd{font-size:18px}
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <div class="mast between">
+      <div class="row">
+        <div class="brand row">
+          <svg viewBox="0 0 36 36" fill="none" aria-hidden="true">
+            <rect width="36" height="36" rx="10" fill="#006b5a"/>
+            <path d="M11 12v9a4 4 0 0 0 4 4h9M11 18h9a4 4 0 0 0 4-4v-3" stroke="#fff" stroke-width="2"/>
+            <circle cx="11" cy="10.5" r="3.5" fill="#fff"/><circle cx="24" cy="10.5" r="3.5" fill="#8ce6c8"/><circle cx="24" cy="25" r="3.5" fill="#fff"/>
+          </svg>
+          协作工作台
+        </div>
+        <span class="small project" id="project">本机单项目</span>
+      </div>
+      <div class="row">
+        <span class="tag" id="connection"><span class="dot"></span><span id="connectionText">连接中</span></span>
+        <time id="syncTime" title="最近一次读取状态的本机时间"></time>
+        <button id="refresh" class="flat" title="重新读取本机状态">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 0 1 15-6.7L21 8m0-5v5h-5M21 12a9 9 0 0 1-15 6.7L3 16m0 5v-5h5"/></svg>
+          <span id="refreshText">刷新</span>
+        </button>
+      </div>
+    </div>
+    <nav class="tabs" aria-label="主导航">
+      <button data-page="work" aria-current="page">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 14h5l2 3h4l2-3h5M3 14l3-9h12l3 9v6H3z"/></svg>工单中心
+      </button>
+      <button data-page="board" data-team-nav hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M8 8v7m4-7v4m4-4v9"/></svg>协作看板
+      </button>
+      <button data-page="inbox" data-team-nav hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg>协作收件
+      </button>
+      <button data-page="decisions" data-team-nav hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7C9 5 6 4 2 5v14q6-2 10 1 4-3 10-1V5c-4-1-7 0-10 2v13"/></svg>决定与知识
+      </button>
+      <button data-page="gateway" id="gatewayTab" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v4m8-4v4M5 9h14v2a7 7 0 0 1-14 0V9Zm7 9v3"/></svg>入口与通道
+      </button>
+      <button data-page="plan">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8h18M3 6v13h18V6H11L9 4H3zM8 12h8M8 15h5"/></svg>项目清单
+      </button>
+      <button data-page="ops">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>运行维护
+      </button>
+      <button data-page="feedback">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-9l-6 3v-3a2 2 0 0 1-1-2V6a2 2 0 0 1 2-2zM8 9h8M8 13h5"/></svg>使用反馈
+      </button>
+    </nav>
+  </div>
+</header>
+<main class="wrap">
+  <div class="notices">
+    <p class="notice bad" id="network" role="alert" hidden></p>
+    <section class="panel padded stack" id="pairing" aria-labelledby="pairTitle" hidden>
+      <div class="between">
+        <div><h2 id="pairTitle">本机浏览器配对</h2><p>无法使用启动文件时，可由本机操作人核对编号并批准当前标签页。</p></div>
+        <button class="primary" id="pairStart">配对此浏览器</button>
+        <button id="pairCancel" hidden>取消配对</button>
+      </div>
+      <div class="row" id="pairNumber" hidden>配对编号 <code id="pairCode"></code></div>
+      <p role="status" class="small" id="pairStatus">配对凭据仅在当前标签页保留。服务重启后如凭据失效，请重新配对。</p>
+    </section>
+    <p class="notice bad" id="issue" role="alert" hidden></p>
+    <p class="notice warn" id="pauseNotice" hidden></p>
+    <div class="notice between" id="result" hidden><span role="status" id="resultText"></span><button id="dismiss">知道了</button></div>
+  </div>
+  <section id="work" aria-labelledby="workTitle">
+    <div class="heading between">
+      <div><h1 id="workTitle">正在读取工单</h1><p id="counts">连接本机服务后显示进度</p></div>
+      <div class="row">
+        <button data-op="pause" id="togglePause" disabled>暂停派发</button>
+        <button class="primary" data-op="new" disabled>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>新建工单
+        </button>
+      </div>
+    </div>
+    <div class="notice warn between heading" id="dispatchHint" hidden>
+      <span id="dispatchReason"></span><button data-go="gateway">查看入口与通道</button>
+    </div>
+    <div class="panel welcome" id="welcome" hidden>
+      <div class="stack">
+        <svg viewBox="0 0 180 96" fill="none" aria-hidden="true">
+          <path d="M20 78h139M36 86h82" stroke="#c9dfde" stroke-width="2" stroke-linecap="round"/>
+          <rect x="39" y="19" width="66" height="57" rx="7" transform="rotate(-9 39 19)" fill="#e4f3ee" stroke="#85b4aa" stroke-width="1.5"/>
+          <rect x="61" y="8" width="70" height="69" rx="8" fill="#fff" stroke="#39796e" stroke-width="2"/>
+          <rect x="72" y="19" width="22" height="6" rx="3" fill="#67bfaa"/>
+          <path d="M73 37h46M73 47h31M73 57h21" stroke="#a8c4c2" stroke-width="3" stroke-linecap="round"/>
+          <circle cx="130" cy="58" r="19" fill="#00715f" stroke="#fff" stroke-width="3"/>
+          <path d="M122 58l5 5 10-11" stroke="white" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M145 19h10m-5-5v10M28 47h7" stroke="#e7ab50" stroke-width="2.5" stroke-linecap="round"/>
+        </svg>
+        <div class="stack tight">
+          <h2>从第一张工单开始</h2>
+          <p>写下目标和验收标准，批准后由本机 Codex 处理。你可以随时回到这里查看进度和结果。</p>
+        </div>
+        <div class="row"><button data-go="plan">查看项目清单</button></div>
+      </div>
+      <ol class="steps">
+        <li><h3>建单与批准</h3><p>一次可列出最多五个子项，按顺序排队。</p></li>
+        <li><h3>执行与独验</h3><p>执行方只读工作区，提交文本或补丁候选，交给独立复核方检查。</p></li>
+        <li><h3>由你验收</h3><p>对照原要求和独验意见，接受结果或退回修订。接受后不会自动改动源码或发布。</p></li>
+      </ol>
+    </div>
+    <div class="split" id="queue" hidden>
+      <aside class="panel" aria-label="工单列表">
+        <div class="filters">
+          <div class="search"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M15 15l6 6"/></svg>
+            <input type="search" id="workSearch" aria-label="搜索工单" placeholder="搜编号、标题、要求或证据">
+          </div>
+          <div class="segmented" role="group" aria-label="筛选工单">
+            <button data-filter="all" aria-pressed="true">全部</button>
+            <button data-filter="mine" aria-pressed="false">待处理</button>
+            <button data-filter="live" aria-pressed="false">进行中</button>
+            <button data-filter="done" aria-pressed="false">已接受</button>
+          </div>
+          <small id="workMatches"></small>
+        </div>
+        <div id="workList" class="list"></div>
+      </aside>
+      <article class="panel padded detail stack" id="workDetail" tabindex="-1" aria-label="工单详情"></article>
+    </div>
+  </section>
+  <section id="board" aria-labelledby="boardTitle" hidden>
+    <div class="heading between">
+      <div><h1 id="boardTitle">协作看板</h1><p id="boardSummary"></p></div>
+      <div class="row">
+        <button id="linkCard" data-team>关联工单</button>
+        <button class="primary" data-op="new">新建工单</button>
+      </div>
+    </div>
+    <div class="stack">
+      <div class="team-head">
+        <input type="search" id="boardQuery" aria-label="搜索看板" placeholder="搜编号、工单、工作线或负责人">
+        <select id="iteration" aria-label="筛选迭代"><option value="">全部迭代</option></select>
+        <small>拖动卡片或选择「移动」。验收、退回请进入原工单。</small>
+      </div>
+      <div class="team-columns" id="columns"></div>
+      <details id="archive" class="panel padded">
+        <summary id="archiveSummary">已接受与已取消</summary>
+        <div class="stack" id="archiveRows"></div>
+      </details>
+      <div class="split pair">
+        <section class="panel padded stack"><h2>目标覆盖</h2><div id="coverage" class="stack"></div></section>
+        <section class="panel padded stack"><h2>工单关系</h2><div id="links" class="stack"></div></section>
+      </div>
+    </div>
+  </section>
+  <section id="inbox" aria-labelledby="inboxTitle" hidden>
+    <div class="heading between">
+      <div><h1 id="inboxTitle">协作收件</h1><p>主控岗 1 管理名册与收件要求。各岗位用自己的临时密钥取件。</p></div>
+      <div class="row">
+        <button id="seatManage" data-team>岗位密钥</button>
+        <button id="addRole" data-team>登记岗位</button>
+        <button id="sendMessage" data-team class="primary">新建收件</button>
+      </div>
+    </div>
+    <div class="split">
+      <section class="panel padded stack"><h2>岗位名册</h2><div class="stack" id="roleList"></div></section>
+      <section class="panel padded stack">
+        <div class="team-head"><h2>收件进度</h2><input id="inboxQuery" type="search" placeholder="搜收件编号或摘要" aria-label="搜索收件"></div>
+        <div id="messages" class="stack"></div>
+      </section>
+    </div>
+  </section>
+  <section id="decisions" aria-labelledby="decisionTitle" hidden>
+    <div class="heading between">
+      <div><h1 id="decisionTitle">决定与知识</h1><p>主控岗 1 办理委托和签认。咨询、盲审和操作复核分别由原席完成。</p></div>
+      <div class="row">
+        <button data-team id="addKnowledge">登记知识</button>
+        <button data-team id="openDecision" class="primary">发起决定</button>
+      </div>
+    </div>
+    <div class="split pair">
+      <section class="panel padded stack">
+        <div class="team-head"><h2>决定记录</h2><input id="decisionQuery" type="search" aria-label="搜索决定" placeholder="搜编号、问题或候选"></div>
+        <div id="decisionList" class="stack"></div>
+      </section>
+      <section class="panel padded stack">
+        <div class="team-head"><h2>知识条目</h2><input id="knowledgeQuery" type="search" aria-label="搜索知识" placeholder="搜编号、范围或摘要"></div>
+        <div id="knowledgeList" class="stack"></div>
+      </section>
+    </div>
+  </section>
+  <section id="gateway" aria-labelledby="gatewayTitle" hidden>
+    <div class="heading between">
+      <div><h1 id="gatewayTitle">入口与通道</h1><p>管理 Antigravity 本机接入、岗位协议和已绑定的 Codex 派发。不会自动改用其他供应商。</p></div>
+      <span id="gatewayEpoch" class="tag mono"></span>
+    </div>
+    <div class="stack">
+      <section id="agPanel" class="panel padded stack" aria-labelledby="agTitle" hidden>
+        <div class="between">
+          <div class="row"><h2 id="agTitle">Antigravity 一句话接入</h2><span id="agStatus" class="tag"></span></div>
+          <div class="row">
+            <button id="agEnable" class="primary" data-team>启用 Antigravity</button>
+            <button id="agDisable" class="danger" data-team hidden>撤销接入</button>
+          </div>
+        </div>
+        <div id="agRoleHint" class="notice warn between" hidden>
+          <span>请主控先在「协作收件」登记或启用岗位 40004，所属组留空。</span>
+          <button data-go="inbox">前往协作收件</button>
+        </div>
+        <p id="agFault" class="notice bad" hidden></p>
+        <div class="stack tight">
+          <p>启用后，在 Antigravity 中打开「运行维护」所示的工程根目录。核对 <code>GEMINI.md</code>，只信任已确认的工程目录。无需手动配置密钥。</p>
+          <div id="agPromptBox">
+            <p id="agPrompt">请按根目录 GEMINI.md 接入协作工作台，核验本岗全部接口并报告状态，暂不领取任务。</p>
+            <button id="agCopy">复制提示词</button>
+          </div>
+          <small id="agCopyStatus" role="status"></small>
+        </div>
+        <div class="stack tight fragment">
+          <div class="row" id="agCheck">
+            <span>保留岗位 #40004</span>
+            <span>最近核验成功　<time id="agLastSeen"></time></span>
+            <span>接入方式　<span id="agTransport"></span></span>
+          </div>
+          <small>核验成功仅说明本机接口在当时可用，无法据此确认模型在线。重新启用或宿主冷启动后，原连接须重新调用 <code>workflow_connect</code>。</small>
+        </div>
+      </section>
+      <div class="split pair">
+        <section class="panel padded stack" aria-labelledby="codexTitle">
+          <div class="between"><h2 id="codexTitle">Codex 派发授权</h2><span id="codexState" class="tag"></span></div>
+          <dl class="gateway-stats">
+            <div><dt>本机剩余</dt><dd id="codexLeft"></dd></div>
+            <div><dt>累计预占</dt><dd id="codexUsed"></dd></div>
+            <div><dt>连续失败</dt><dd id="codexFailures"></dd></div>
+          </dl>
+          <small>制作、自检和独验分别预占一次。上限只约束本机派发，供应商的实际订阅余额请另行核对。</small>
+          <dl class="facts">
+            <dt>有效期至</dt><dd id="codexUntil"></dd>
+            <dt>授权版本</dt><dd id="codexVersion"></dd>
+          </dl>
+          <p id="codexReason" hidden class="notice warn"></p>
+          <div id="codexPending" hidden class="notice warn between"></div>
+          <div class="row">
+            <button id="codexBudget" data-team class="primary">设置派发上限</button>
+            <button id="codexStop" data-team class="danger">撤销派发授权</button>
+          </div>
+        </section>
+        <section class="panel padded stack" aria-labelledby="surfacesTitle">
+          <div class="between"><h2 id="surfacesTitle">本机入口</h2><span class="tag">S4b</span></div>
+          <div class="stack" id="surfaces"></div>
+          <div class="stack tight fragment">
+            <h3>岗位只读接入</h3>
+            <p class="small">通用 workflow-mcp 仅可查询本席摘要。Antigravity 专岗使用上方独立入口。通过临时进程环境变量 <code>WORKFLOW_PORT</code> 和 <code>WORKFLOW_SEAT</code> 提供本机端口与只读密钥。禁止打印或保存密钥。</p>
+            <div class="row"><button id="observeSeat" data-team>发放只读密钥</button></div>
+          </div>
+        </section>
+      </div>
+      <details class="panel padded">
+        <summary>模拟通道与验收判据 · 只读</summary>
+        <div class="stack" id="simulated">
+          <p class="small">仅显示模拟计数。真实 Codex 派发、外部调用和实际验收结果均单独核对。</p>
+          <div class="row" id="routeSummary"></div>
+          <dl class="facts">
+            <dt>E4 · 回执丢失</dt><dd>按原操作号核对，未确认前不重发，跨代只入账一次。</dd>
+            <dt>G5 · 授权变化</dt><dd>派发前复查材料级别、目的端和授权。撤权后旧缓存不能用于外发。</dd>
+            <dt>G6 · 通道受限</dt><dd>额度不明、能力缺失或连续失败时停止新派发。恢复前重核条件。</dd>
+            <dt>I2 · 入口失联</dt><dd>先确认唯一写入者与有效代次，再核岗位、停令及在途操作。</dd>
+          </dl>
+        </div>
+      </details>
+    </div>
+  </section>
+  <section id="plan" aria-labelledby="planTitle" hidden>
+    <div class="heading between">
+      <div><h1 id="planTitle">项目清单</h1><p id="planOverview">按阶段核对历史快照中的范围、依赖和验收来源。导入清单不会派发工单。</p></div>
+      <button data-op="import" class="primary" id="import" hidden disabled>导入项目清单</button>
+    </div>
+    <div class="split">
+      <aside class="panel" aria-label="清单条目">
+        <div class="filters">
+          <div class="search"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M15 15l6 6"/></svg>
+            <input type="search" id="planSearch" aria-label="搜索项目清单" placeholder="搜编号、标题、验收项或来源">
+          </div>
+          <select id="phase" aria-label="筛选阶段"><option value="">全部阶段</option></select>
+          <small id="planMatches"></small>
+        </div>
+        <div class="list" id="planList"></div>
+      </aside>
+      <article class="panel padded detail stack" id="planDetail" tabindex="-1" aria-label="条目详情"></article>
+    </div>
+  </section>
+  <section id="ops" aria-labelledby="opsTitle" hidden>
+    <div class="heading between">
+      <div><h1 id="opsTitle">运行维护</h1><p>仅管理当前本机项目。状态每两秒读取一次。</p></div>
+      <button id="reconnect">重新连接</button>
+    </div>
+    <div class="stack">
+      <div class="split pair">
+        <div class="panel padded stack">
+          <h2>本机服务</h2><dl id="hostFacts" class="facts"></dl>
+          <small>从启动文件进入时，浏览器会尝试在本机保留访问凭据。浏览器配对仅在当前标签页有效。凭据失效后可从私有目录重新打开工作台，或重新配对。</small>
+        </div>
+        <div class="panel padded stack">
+          <h2>服务操作</h2>
+          <div>
+            <div class="operation"><div><h3 id="pauseTitle">暂停派发</h3><p id="pauseHelp">保留工单和在途记录。</p></div><button id="opsToggle" data-op="pause" disabled>暂停</button></div>
+            <div class="operation"><div><h3>创建备份</h3><p>备份本机项目的当前记录。</p></div><button data-op="backup" disabled>备份</button></div>
+            <div class="operation"><div><h3>重启服务</h3><p>重启后本页自动重连。</p></div><button data-op="restart" disabled>重启</button></div>
+            <div class="operation"><div><h3>安全停止</h3><p>停止后须从原启动入口重新启动。</p></div><button data-op="stop" class="danger" disabled>安全停止</button></div>
+            <p class="notice warn" id="busyNotice" hidden>有操作在途或待核。请等当前步骤结束并核清结果，再重启或停止。</p>
+          </div>
+        </div>
+      </div>
+      <article class="panel padded stack"><h2>最近记录</h2><div id="history"></div></article>
+    </div>
+  </section>
+  <section id="feedback" aria-labelledby="feedbackTitle" hidden>
+    <div class="heading"><h1 id="feedbackTitle">使用反馈</h1><p>按主题记录意见，只保留在当前页面。刷新或关闭前可导出到本机。</p></div>
+    <div class="panel padded stack">
+      <div class="split pair">
+        <div class="field"><label for="topic">反馈主题</label><select id="topic"></select></div>
+        <div class="field"><label for="vote">评议</label><select id="vote"><option>未评议</option><option>建议采用</option><option>需要调整</option><option>暂缓</option></select></div>
+      </div>
+      <div class="field"><label for="note">意见详情</label><textarea id="note" rows="6" placeholder="你刚才在做什么？哪一步需要调整？请勿填写密钥或敏感材料。"></textarea></div>
+      <div class="between">
+        <small id="feedbackCount"></small>
+        <button class="primary" id="download">导出反馈 JSON</button>
+      </div>
+      <small>文件仅含版本、导出时间及各主题的评议和意见，不含工单内容、项目路径或服务凭据。</small>
+    </div>
+  </section>
+</main>
+<footer class="wrap between">
+  <span id="scope">本机单项目 · S4b</span>
+  <span id="build" class="mono"></span>
+</footer>
+<dialog id="teamDialog" aria-labelledby="teamTitle" aria-describedby="teamIntro">
+  <form class="stack" id="teamForm" autocomplete="off">
+    <h2 id="teamTitle"></h2>
+    <p id="teamIntro" class="prose"></p>
+    <div id="teamFields" class="team-fields"></div>
+    <p class="notice bad" role="alert" id="teamError" hidden></p>
+    <div class="row">
+      <button id="teamCancel" type="button">取消</button>
+      <button id="teamSubmit" class="primary" type="submit">确认</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="seatDialog" aria-labelledby="seatTitle">
+  <div class="padded stack">
+    <h2 id="seatTitle">临时岗位密钥</h2>
+    <p>仅向该岗位持有人提供。切换窗口、标签页或关闭此处后将立即清除显示。禁止打印、截图、写入工单或保存到磁盘。</p>
+    <small id="observeNote" hidden>只读密钥只能查询本岗摘要。仅通过临时进程环境变量 WORKFLOW_PORT 和 WORKFLOW_SEAT 使用。</small>
+    <code class="notice info" id="seatValue"></code>
+    <button id="seatClose">清除并关闭</button>
+  </div>
+</dialog>
+<dialog id="modal" aria-labelledby="dialogTitle" aria-describedby="description">
+  <form class="stack" id="command" autocomplete="off">
+    <h2 id="dialogTitle"></h2>
+    <p id="description" class="prose"></p>
+    <div class="stack" id="newFields" hidden>
+      <div class="field"><label for="title">工单标题</label><input id="title" placeholder="要达成什么目标？"><small id="titleCount"></small></div>
+      <div class="field">
+        <label for="detail">任务要求与验收标准</label>
+        <textarea id="detail" rows="6" placeholder="写明目标、需要的输出和验收标准。&#10;执行方使用空白工作区，请贴入必要材料，勿填写凭据。&#10;- 第一项&#10;- 第二项"></textarea>
+        <small id="detailCount"></small>
+      </div>
+      <label class="notice info permission"><input id="grant" type="checkbox"><span>我批准将本次要求及必要候选交给本机 Codex 执行和独验。模型请求可能联网并使用当前账号额度。任务限于空白只读工作区，仅输出文本或补丁，不改写源码、合入或发布。</span></label>
+    </div>
+    <div class="field" id="reasonField" hidden>
+      <label for="reason" id="reasonLabel">原因</label>
+      <textarea id="reason" rows="4"></textarea>
+      <small id="reasonCount"></small>
+    </div>
+    <p class="notice bad" role="alert" id="commandError" hidden></p>
+    <div class="row">
+      <button type="button" id="cancel">取消</button>
+      <button type="submit" id="confirm" class="primary">确认</button>
+    </div>
+  </form>
+</dialog>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const all = query => document.querySelectorAll(query);
+const text = (id,value) => { $(id).textContent = value; };
+const show = (id,visible) => { $(id).hidden = !visible; };
+const notice = (id,message) => {
+  if ($(id).textContent !== message) text(id,message);
+  show(id,Boolean(message));
+};
+function el(tag,content,cls) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (content != null) node.textContent = content;
+  return node;
+}
+function group(cls,...children) {
+  const div = el("div",null,cls);
+  div.append(...children);
+  return div;
+}
+function fieldList(...fields) {
+  const dl = el("dl",null,"facts");
+  for (const [key,value] of fields) dl.append(el("dt",key),el("dd",value || "—"));
+  return dl;
+}
+function format(seconds) {
+  return seconds ? new Date(seconds*1000).toLocaleString("zh-CN",{hour12:false}) : "—";
+}
+function result(message,level="good") {
+  $("result").className = "notice between " + level;
+  text("resultText",message);
+  show("result",true);
+  $("result").scrollIntoView({block:"nearest"});
+}
+function page(name) {
+  for (const button of all("[data-page]")) {
+    const active = name === button.dataset.page;
+    if (active) button.setAttribute("aria-current","page");
+    else button.removeAttribute("aria-current");
+    show(button.dataset.page,active);
+  }
+}
+for (const button of all("[data-page],[data-go]")) {
+  button.onclick = () => page(button.dataset.page || button.dataset.go);
+}
+$("dismiss").onclick = () => show("result",false);
+const states = {
+  uncertain: ["待核对","bad","先核对上次操作","核实原操作是否仍在进行并查看最近记录，避免重复执行。"],
+  blocked: ["已阻塞","bad","处理阻塞","查看错误，确认原尝试已经停止并排除原因后再重试。"],
+  returned: ["已退回","warn","待你确认修订","查看退回意见，补充修订要求后再批准重试。"],
+  acceptance: ["待验收","warn","待你验收","请对照要求、候选和独验意见，决定接受结果或退回。"],
+  reviewing: ["独验中","info","正在独立复核","等待独验方核对候选，复核结束后将在这里显示意见。"],
+  running: ["执行中","info","正在执行","执行方正准备候选结果。"],
+  queued: ["排队中","","等待执行","轮到此项且满足执行条件后，服务会自动处理。"],
+  done: ["已接受","good","已完成验收","结果保留在本机。接受不会自动合入或发布。"]
+};
+const mine = item => ["acceptance","returned","blocked","uncertain"].includes(item.state);
+const live = item => ["running","reviewing","queued"].includes(item.state) && !item.plan?.cancelled && !item.plan?.held;
+const finished = item => item.state === "done";
+function statusOf(item) {
+  if (item.plan?.cancelled) return ["已取消","bad","保留验收缺口","请在协作看板恢复原单，再移至待办。"];
+  if (item.plan?.held) return ["已挂起","warn","等待恢复","请在协作看板移至待办。"];
+  return Object.hasOwn(states,item.state) ? states[item.state] : ["状态待核","bad","请检查运行记录","无法识别工单状态。"];
+}
+const mode = value => value === "selfhost" ? "自托管" : "试运行";
+let state = null, token = "", online = false, stopped = false, restarting = false, sending = false;
+let filter = "all", selected = null, chosen = null, pending = null;
+
+function matches(item,query) {
+  return !query || Object.values(item).some(value => String(value).toLowerCase().includes(query))
+    || item.prior?.some(previous => matches(previous,query));
+}
+function listButton(id,title,badge,caption,active,choose) {
+  const button = el("button");
+  button.setAttribute("aria-pressed",String(active));
+  button.append(group("between",el("span",id,"mono"),badge),el("strong",title));
+  if (caption) button.append(el("small",caption));
+  button.onclick = choose;
+  return button;
+}
+function replaceList(area,rows,empty) {
+  const list = $(area+"List");
+  const refocus = list.contains(document.activeElement);
+  list.replaceChildren(...(rows.length ? rows : [el("p",empty,"empty")]));
+  if (refocus) list.querySelector('[aria-pressed="true"]')?.focus({preventScroll:true});
+}
+function showDetail(area) {
+  if (matchMedia("(max-width:680px)").matches) {
+    $(area+"Detail").focus({preventScroll:true});
+    $(area+"Detail").scrollIntoView({block:"start"});
+  }
+}
+function action(op,label,primary=false) {
+  const button = el("button",label,primary ? "primary" : "");
+  button.dataset.op = op;
+  button.disabled = !online || sending;
+  return button;
+}
+function evidence(label,content,code=false) {
+  const body = el(code ? "pre" : "p",content,code ? "" : "prose");
+  if (code) body.tabIndex = 0;
+  return group("fragment stack tight",el("h3",label),body);
+}
+function revision(previous) {
+  const details = el("details",null,"revision");
+  details.append(el("summary","第 "+previous.attempt+" 次执行 · 历史候选与意见"));
+  details.append(group("fragment",fieldList(["执行方",previous.author],["独验方",previous.reviewer])));
+  if (previous.candidate) details.append(evidence("原候选",previous.candidate,true));
+  if (previous.review) details.append(evidence("独验意见",previous.review,true));
+  if (previous.reason) details.append(evidence("处理意见",previous.reason));
+  return details;
+}
+let detailKey = null;
+function renderWorkDetail(item) {
+  const detail = $("workDetail");
+  const key = JSON.stringify(item);
+  if (detailKey === key) return;
+  detailKey = key;
+  if (!item) {
+    detail.replaceChildren(el("p","调整筛选条件以查看工单详情。","empty"));
+    return;
+  }
+  const [label,color,title,help] = statusOf(item);
+  const siblings = item.group ? state.items.filter(other => item.group === other.group) : [item];
+  const position = siblings.indexOf(item);
+  const nextHelp = live(item) && item.state === "queued" && position > 0 && !finished(siblings[position-1])
+    ? "等待前一项 #"+siblings[position-1].id+" 通过验收。" : help;
+  const next = group("between action",group("copy",el("h3",title),el("p",nextHelp)));
+  if (item.state === "acceptance") {
+    next.append(group("row",action("return","退回"),action("accept","接受结果",true)));
+  } else if (["returned","blocked"].includes(item.state)) {
+    next.append(action("retry","批准重试",true));
+    if(item.state==="returned" && item.prior?.length===5 && !item.split) next.append(action("split","核对旧版反例归组",false));
+  } else if (item.state === "uncertain") {
+    next.append(action("recover","核对原操作",true));
+  }
+  const meta = group("between",group("row",el("span","#"+item.id,"mono"),el("span",label,"tag "+color)),
+    el("small","更新于 "+format(item.updated)));
+  detail.replaceChildren(meta,el("h2",item.title));
+  if (siblings.length > 1) detail.append(el("small","同一目标的第 "+(position+1)+" / "+siblings.length+" 项　"+
+    siblings.map(row => "#"+row.id).join(" → ")));
+  detail.append(next);
+  if (item.error) detail.append(el("p",item.error,"notice bad"));
+  if (item.reason) detail.append(evidence("处理意见",item.reason));
+  const revising = item.phase === "work" && item.prior?.length;
+  detail.append(fieldList(["来源",item.origin],["当前负责人",item.owner],["执行次数",String(item.attempt)],
+    ["最近操作号",item.run ? String(item.run) : ""],["执行方",revising ? "" : item.author],
+    ["独验方",revising ? "" : item.reviewer]),evidence("任务要求与验收标准",item.detail));
+  if (revising) {
+    detail.append(el("small","尚无新候选。上次退回的候选和意见保存在历史记录中。"));
+  } else {
+    if (item.candidate) detail.append(evidence("候选结果",item.candidate,true));
+    if (item.review) detail.append(evidence("独验意见",item.review,true));
+    if (!item.candidate && !item.review) detail.append(el("small","尚无候选或独验证据。"));
+  }
+  if (item.prior?.length) detail.append(group("fragment stack tight",el("h3","历史记录"),...item.prior.map(revision)));
+}
+function renderQueue() {
+  if (!state) return;
+  const items = state.items;
+  text("workTitle",items.length ? items.filter(mine).length+" 项待处理" : "工单中心");
+  const count = key => items.filter(item => item.state === key).length;
+  const queued = items.filter(item => item.state === "queued" && live(item)).length;
+  text("counts",items.length ? "共 "+items.length+" 项 · 排队 "+queued+" · 执行 "+count("running")+
+    " · 独验 "+count("reviewing")+" · 已接受 "+count("done") : "当前项目还没有工单");
+  show("welcome",!items.length);
+  show("queue",items.length);
+  if (!items.length) return;
+  const query = $("workSearch").value.trim().toLowerCase().replace(/^#(?=\d)/,"");
+  const accept = {all:()=>true,mine,live,done:finished}[filter];
+  const rank = item => mine(item) ? 0 : finished(item) ? 3 : item.state === "queued" ? 2 : 1;
+  const rows = items.filter(item => accept(item) && (matches(item,query) || statusOf(item)[0].includes(query)));
+  rows.sort((a,b) => rank(a)-rank(b));
+  text("workMatches","显示 "+rows.length+" / "+items.length+" 项 · 待处理优先");
+  const item = rows.find(row => row.id === selected) || rows[0];
+  selected = item?.id;
+  replaceList("work",rows.map(row => {
+    const [label,color] = statusOf(row);
+    return listButton("#"+row.id,row.title,el("span",label,"tag "+color),format(row.updated),row.id === selected,
+      () => { selected = row.id; renderQueue(); showDetail("work"); });
+  }),"没有符合条件的工单");
+  renderWorkDetail(item);
+}
+function setFilter(name) {
+  filter = name;
+  for (const button of all("[data-filter]")) button.setAttribute("aria-pressed",String(button.dataset.filter === name));
+  renderQueue();
+}
+for (const button of all("[data-filter]")) button.onclick = () => setFilter(button.dataset.filter);
+$("workSearch").oninput = renderQueue;
+
+function renderPlan(resetPhases=false) {
+  if (!state) return;
+  const data = state.backlog;
+  const phase = $("phase");
+  if (resetPhases) {
+    const old = phase.value;
+    const counts = new Map();
+    for (const row of data) counts.set(row.phase,(counts.get(row.phase) || 0)+1);
+    phase.replaceChildren(new Option("全部阶段 · "+data.length,""));
+    for (const [name,count] of counts) phase.add(new Option(name+" · "+count,name));
+    if (counts.has(old)) phase.value = old;
+    if (data.length) {
+      const total = rows => new Set(rows.flatMap(row => row.checks.split(/\s+/).filter(Boolean))).size;
+      const history = total(data.filter(row => row.phase === "历史"));
+      const future = total(data.filter(row => /^S[456]/.test(row.phase)));
+      text("planOverview","导入时的历史快照 · "+data.length+" 条记录 · 当时归档 "+history+" 个验收编号，后续计划 "+future+" 个。当前进度请查各阶段验收记录。");
+    } else {
+      text("planOverview","按阶段核对历史快照中的范围、依赖和验收来源。导入清单不会派发工单。");
+    }
+  }
+  const query = $("planSearch").value.trim().toLowerCase();
+  const rows = data.filter(row => (!phase.value || phase.value === row.phase) && matches(row,query));
+  const item = rows.find(row => row.id === chosen) || rows[0];
+  chosen = item?.id;
+  show("import",state.mode === "selfhost" && !data.length);
+  text("planMatches","显示 "+rows.length+" / "+data.length+" 项");
+  replaceList("plan",rows.map(row => listButton(row.id,row.title,el("span",row.phase,"tag info"),"",row.id === chosen,
+    () => { chosen = row.id; renderPlan(); showDetail("plan"); })),data.length ? "没有符合条件的条目" : "暂无项目清单");
+  if (!item) {
+    const empty = state.mode === "selfhost" ? "从本机项目目录导入清单后，即可按阶段查看条目。" : "试运行模式不导入项目清单。";
+    $("planDetail").replaceChildren(el("p",data.length ? "请调整阶段或搜索词。" : empty,"empty"));
+    return;
+  }
+  $("planDetail").replaceChildren(
+    group("row",el("span",item.id,"mono"),el("span",item.phase,"tag info"),el("small","历史快照 · 只读")),
+    el("h2",item.title),el("p",item.summary,"prose"),
+    group("fragment",fieldList(["阶段",item.phase],["依赖",item.depends || "无"],["验收编号",item.checks || "未指定"],["来源",item.source])),
+    el("small","验收编号用于追溯判据，实际结果以来源中的记录为准。"));
+}
+$("phase").onchange = () => renderPlan();
+$("planSearch").oninput = () => renderPlan();
+function renderHost() {
+  text("project","本机单项目 · "+state.project);
+  $("project").title = state.project;
+  text("scope","本机单项目 · "+mode(state.mode)+(state.team?.gateway ? " · S4b" : state.team ? " · S4a" : " · S3.5"));
+  text("build",state.version+" · "+state.build);
+  notice("issue",state.issue ? "服务提示　"+state.issue : "");
+  notice("pauseNotice",state.paused ? "项目已暂停派发。恢复后，排队的工单将按执行条件继续。" : "");
+  for (const id of ["togglePause","opsToggle"]) $(id).dataset.op = state.paused ? "resume" : "pause";
+  text("togglePause",state.paused ? "恢复派发" : "暂停派发");
+  text("opsToggle",state.paused ? "恢复" : "暂停");
+  text("pauseTitle",state.paused ? "恢复派发" : "暂停派发");
+  text("pauseHelp",state.paused ? "让已批准的工单继续排队执行。" : "保留工单和在途记录。");
+  const status = (state.paused ? "已暂停派发" : "已开启派发") + (state.busy ? " · 有任务在途" : " · 空闲");
+  const info = fieldList(["项目",state.project],["运行模式",mode(state.mode)],["派发状态",status],
+    ["版本",state.version],["构建",state.build],["进程号",state.pid],["启动时间",format(state.runtime)],
+    ["项目目录",state.root],["基线",state.baseline],
+    ["记录版本",String(state.revision)],["最近备份",state.last_backup || "暂无"]);
+  $("hostFacts").replaceChildren(...info.children);
+  const logs = state.history.map(entry => group("record",el("time",format(entry.time)),el("p",entry.message)));
+  $("history").replaceChildren(...(logs.length ? logs : [el("p","暂无操作记录","small")]));
+}
+function hasPendingWork() {
+  return state?.busy || state?.items.some(row => row.state === "uncertain");
+}
+function connection() {
+  const label = stopped ? "已停止" : restarting ? "重启中" : !online ? "未连接" :
+    state.paused ? "已暂停" : state.busy ? "执行中" : "已连接";
+  $("connection").className = "tag " + (!online || state.paused ? "warn" : "good");
+  text("connectionText",label);
+  text("refreshText",online ? "刷新" : "重连");
+  const busy = hasPendingWork();
+  show("busyNotice",busy);
+  for (const button of all("[data-op]")) {
+    button.disabled = !online || sending || (busy && ["restart","stop"].includes(button.dataset.op));
+  }
+  $("confirm").disabled = !online || sending;
+  $("cancel").disabled = sending;
+  for (const button of all("[data-team]")) button.disabled = !online || !state?.team || sending;
+  const ag = state?.team?.gateway?.antigravity;
+  if (!validAGGuard(ag)) $("agDisable").disabled = true;
+  if (!validAGGuard(ag) || !ag.active) $("agEnable").disabled = true;
+  const codex = state?.team?.gateway?.codex;
+  if (codex && (codex.pending != null || codex.cooldown*1000 > Date.now())) $("codexBudget").disabled = true;
+  $("teamSubmit").disabled = !online || !state?.team || sending;
+  $("teamCancel").disabled = sending;
+  $("refresh").disabled = sending || Boolean(pairing);
+  $("reconnect").disabled = sending || Boolean(pairing);
+  show("pairing",!access || denied);
+}
+function update(snapshot) {
+  const {token:nextToken,...data} = snapshot;
+  if (!nextToken || !Array.isArray(data.items) || !Array.isArray(data.backlog) || !Array.isArray(data.history)) {
+    throw Error("Invalid state");
+  }
+  token = nextToken;
+  const before = state;
+  state = data;
+  online = true;
+  if (restarting) text("resultText","本机服务已重新连接。");
+  restarting = false;
+  for (const id of ["commandError","teamError"]) {
+    if ($(id).textContent && $("network").textContent.startsWith($(id).textContent)) notice(id,"");
+  }
+  notice("network","");
+  text("syncTime",new Date().toLocaleTimeString("zh-CN",{hour12:false}));
+  const changed = JSON.stringify(before?.items) !== JSON.stringify(data.items);
+  if (changed) renderQueue();
+  if (changed || JSON.stringify(before?.team) !== JSON.stringify(data.team)) renderTeam();
+  if (before?.mode !== data.mode || JSON.stringify(before?.backlog) !== JSON.stringify(data.backlog)) renderPlan(true);
+  if (JSON.stringify(before) !== JSON.stringify(data)) renderHost();
+  connection();
+}
+const openLauncher = "请从私有运行目录中的“打开工作台.html”进入，或配对此浏览器。";
+let timer,reading,denied = false;
+let pairing = null;
+const hex = bytes => Array.from(bytes,b => b.toString(16).padStart(2,"0")).join("");
+function finishPairing(message) {
+  const active = pairing;
+  if (!active) return;
+  pairing = null;
+  clearTimeout(active.next);
+  clearTimeout(active.timeout);
+  active.controller.abort();
+  text("pairCode","");
+  show("pairNumber",false);
+  show("pairStart",true);
+  show("pairCancel",false);
+  text("pairStatus",message);
+  connection();
+}
+async function pollPair(active) {
+  if (active !== pairing) return;
+  try {
+    const reply = await fetch("/api/pair",{
+      method:"POST",credentials:"omit",cache:"no-store",redirect:"error",
+      headers:{"Content-Type":"application/json"},body:JSON.stringify({nonce:active.nonce}),
+      signal:active.controller.signal
+    });
+    if (active !== pairing) return;
+    if (reply.status === 202) {
+      active.next = setTimeout(() => pollPair(active),2000);
+      return;
+    }
+    if (reply.status !== 200) throw Error("Pairing unavailable");
+    const data = await reply.json();
+    if (active !== pairing) return;
+    if (typeof data.access !== "string" || !/^[a-f0-9]{64}$/.test(data.access)) throw Error("Invalid credentials");
+    access = data.access;
+    try { window.sessionStorage.setItem(accessName,access); } catch { /* Keep this session in memory. */ }
+    denied = false;
+    finishPairing("如凭据失效，请重新配对。");
+    readStatus();
+  } catch {
+    if (active === pairing) finishPairing("配对未完成。请核对本机服务状态后重新配对。");
+  }
+}
+$("pairStart").onclick = async () => {
+  if (pairing || sending || reading || online) return;
+  const active = {controller:new AbortController()};
+  pairing = active;
+  show("pairStart",false);
+  show("pairCancel",true);
+  text("pairStatus","正在生成配对编号…");
+  connection();
+  active.timeout = setTimeout(() => {
+    if (active === pairing) finishPairing("配对已超时。请重新配对并核对新的编号。");
+  },180000);
+  try {
+    active.nonce = hex(crypto.getRandomValues(new Uint8Array(32)));
+    const digest = await crypto.subtle.digest("SHA-256",new TextEncoder().encode(active.nonce));
+    if (active !== pairing) return;
+    text("pairCode",hex(new Uint8Array(digest)).slice(0,20));
+    show("pairNumber",true);
+    text("pairStatus","请在本机核对上方编号后批准。等待最多三分钟，配对凭据仅在本标签页保留。");
+    pollPair(active);
+  } catch {
+    if (active === pairing) finishPairing("浏览器未能生成配对编号。请使用本机启动文件。");
+  }
+};
+$("pairCancel").onclick = () => finishPairing("配对已取消。重新配对会生成新的编号。");
+function disconnected(reason) {
+  online = false;
+  notice("network",reason+(state ? " 下方是上次读取的状态，仅供核对。" : ""));
+  if (!state) {
+    text("workTitle","无法连接本机服务");
+    text("counts","连接恢复前，工单和维护操作不可用。");
+  }
+  if ($("modal").open && !sending) notice("commandError",reason);
+  if ($("teamDialog").open && !sending) notice("teamError",reason);
+  connection();
+}
+function schedule() {
+  clearTimeout(timer);
+  if (!sending && !stopped && !denied && access) timer = setTimeout(readStatus,2000);
+}
+async function readStatus() {
+  if (sending || reading || pairing) return;
+  clearTimeout(timer);
+  if (!access) {
+    disconnected("缺少本机访问凭据。"+openLauncher);
+    return;
+  }
+  stopped = false;
+  denied = false;
+  const controller = new AbortController();
+  reading = controller;
+  const timeout = setTimeout(() => controller.abort(),8000);
+  try {
+    const reply = await fetch("/api/status",{
+      headers:{"X-Workflow-Access":access},cache:"no-store",redirect:"error",signal:controller.signal
+    });
+    if (reply.status === 403) {
+      denied = true;
+      disconnected("本机访问凭据已失效。"+openLauncher);
+      return;
+    }
+    if (!reply.ok) {
+      const problem = await reply.json();
+      disconnected(problem.error || "本机服务暂时无法读取项目状态。");
+      return;
+    }
+    const data = await reply.json();
+    if (reading === controller) update(data);
+  } catch {
+    if (reading === controller) {
+      disconnected(restarting ? "正在等待服务重启，本页会自动重连。" : "未能读取本机服务。请确认服务已启动，本页会自动重连。");
+    }
+  } finally {
+    clearTimeout(timeout);
+    if (reading === controller) {
+      reading = null;
+      schedule();
+    }
+  }
+}
+$("refresh").onclick = readStatus;
+$("reconnect").onclick = readStatus;
+
+// A confirmation is tied to the visible attempt. Never submit a changed candidate from a stale dialog.
+const operations = {
+  new: ["新建工单","批准后自动排队，首次退回会自动修订一次。多项任务先写共同要求，再用「- 」逐行列出，最多五项。","批准执行"],
+  accept: ["接受结果","确认已核对本次候选及独验意见。此操作记录你的验收决定，不会合入或发布。","确认接受"],
+  return: ["退回修订","指出未满足的验收标准或具体反例，供修订时核对。","确认退回","退回原因"],
+  retry: ["批准重试","请确认原尝试已经结束。重试将按本次修订要求重新调用本机 Codex，可能使用账号额度。","确认重试","核对依据与修订要求"],
+  split: ["核对旧版反例归组","仅用于旧宿主将五种不同的独验反例都标记为 REVIEW 的误归并。请先独立核实各次反例。保留原证据和次数，分列后仍需另行核准重试。","确认分列","独立核对依据与五项差异"],
+  recover: ["核对原操作","检查原操作是否已有落盘回件。结果不明时仍保持待核，不会补发或强行解锁。","确认核对","原操作核对依据"],
+  pause: ["暂停派发","暂停本机项目的后续派发。已开始的操作仍须核对结果。","确认暂停"],
+  resume: ["恢复派发","恢复后，已批准的排队项可继续执行。","确认恢复"],
+  backup: ["创建备份","将当前项目记录备份到本机，完成后可在运行维护页核对。","确认备份"],
+  restart: ["重启服务","本机服务将短暂中断，本页会在同一地址自动重连。","确认重启"],
+  stop: ["安全停止","服务停止后不能从本页面启动。请通过原启动入口重新启动，再回来重连。","确认停止"],
+  import: ["导入项目清单","从固定项目目录导入阶段、依赖、验收编号和来源。仅登记清单，不启动执行。","确认导入"]
+};
+const lengths = {title:120,detail:4000,reason:1000};
+function checkFields() {
+  const tasks = $("detail").value.split(/\r?\n/).filter(line => line.trim().startsWith("- ")).length;
+  for (const [id,limit] of Object.entries(lengths)) {
+    const input = $(id);
+    const count = Array.from(input.value).length;
+    const extra = id === "detail" ? "预计 "+(tasks || 1)+" 项 · " : "";
+    text(id+"Count",extra+count+" / "+limit);
+    const message = !input.value.trim() ? "请填写此项。" :
+      count > limit ? "请将内容缩短到 "+limit+" 字以内。" :
+      id === "detail" && tasks > 5 ? "每次最多五项。" : "";
+    input.setCustomValidity(input.required ? message : "");
+  }
+}
+for (const id of Object.keys(lengths)) $(id).oninput = checkFields;
+function openCommand(op) {
+  if (!online || sending || $("modal").open) return;
+  const item = ["accept","return","retry","recover","split"].includes(op) ? state.items.find(row => row.id === selected) : null;
+  if (item === undefined) return;
+  pending = {op,item,token};
+  const [title,description,label,reason] = operations[op];
+  $("command").reset();
+  text("dialogTitle",title);
+  const ref = item ? "#"+item.id+" · "+item.title+" · 第 "+item.attempt+" 次执行\n" : "";
+  const extra = op === "return" ? (item.checks ? "本次退回后等待你批准重试。" : "首次退回会自动修订并再次独验，可能使用账号额度。") : "";
+  text("description",ref+description+extra);
+  const create = op === "new";
+  show("newFields",create);
+  show("reasonField",Boolean(reason));
+  text("reasonLabel",reason || "");
+  for (const id of ["title","detail","grant","reason"]) {
+    const needed = id === "reason" ? Boolean(reason) : create;
+    $(id).required = needed;
+    $(id).disabled = !needed;
+  }
+  checkFields();
+  notice("commandError","");
+  text("confirm",label);
+  $("confirm").className = op === "stop" ? "danger" : "primary";
+  $("modal").showModal();
+  $(create ? "title" : reason ? "reason" : "cancel").focus();
+}
+document.addEventListener("click",event => {
+  const button = event.target.closest("[data-op]");
+  if (button && !button.disabled) openCommand(button.dataset.op);
+});
+$("cancel").onclick = () => $("modal").close();
+$("modal").oncancel = event => { if (sending) event.preventDefault(); };
+$("modal").onclose = () => { pending = null; };
+function stillCurrent({op,item,token:bound}) {
+  if (bound !== token) return false;
+  if (item) return JSON.stringify(item) === JSON.stringify(state.items.find(row => row.id === item.id));
+  if (op === "pause") return !state.paused;
+  if (op === "resume") return state.paused;
+  if (op === "import") return !state.backlog.length && state.mode === "selfhost";
+  if (op === "stop" || op === "restart") return !hasPendingWork();
+  return true;
+}
+function post(url,body,signal) {
+  return fetch(url,{
+    method:"POST",redirect:"error",cache:"no-store",signal,
+    headers:{"Content-Type":"application/json","X-Workflow-Access":access,"X-Workflow-Token":token},
+    body:JSON.stringify(body)
+  });
+}
+const receipts = {
+  new:"工单已批准，正在读取最新进度。",accept:"已接受本次结果。",return:"已退回，请核对工单状态。",
+  recover:"已提交核对依据，请查看原工单的最新状态。",retry:"已批准重试。",pause:"已暂停新派发。",
+  split:"旧反例已分列。工单仍待核对。",
+  resume:"已恢复派发。",backup:"已创建备份，可在运行维护页核对。",import:"已导入项目清单。",
+  restart:"已提交重启，等待本机服务恢复。",stop:"已提交安全停止。"
+};
+$("command").onsubmit = async event => {
+  event.preventDefault();
+  if (sending || !online || !pending || !$("command").reportValidity()) return;
+  if (!stillCurrent(pending)) {
+    notice("commandError","本机状态已变化。请取消后核对最新状态，再重新确认。");
+    return;
+  }
+  const {op,item} = pending;
+  const body = {
+    op, id:item?.id || 0, attempt:item?.attempt || 0, run:item?.run || 0, request:crypto.randomUUID(),
+    title:$("title").value.trim(), detail:$("detail").value.trim(), reason:$("reason").value.trim()
+  };
+  const priorIds = new Set(state.items.map(row => row.id));
+  sending = true;
+  clearTimeout(timer);
+  reading?.abort();
+  reading = null;
+  connection();
+  text("confirm","提交中…");
+  notice("commandError","");
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(),30000);
+  try {
+    const response = await post("/api/command",body,controller.signal);
+    if (response.status === 403) {
+      denied = true;
+      const reason = "凭据已失效。"+openLauncher;
+      disconnected(reason);
+      notice("commandError",reason);
+      return;
+    }
+    const reply = await response.json();
+    if (!response.ok || reply.ok !== true) {
+      if (typeof reply.error !== "string") throw Error("Unconfirmed command");
+      notice("commandError",rejection(reply.error));
+      return;
+    }
+    $("modal").close();
+    if (op === "new") {
+      $("workSearch").value = "";
+      setFilter("all");
+    }
+    if (op === "stop" || op === "restart") {
+      stopped = op === "stop";
+      restarting = op === "restart";
+      disconnected(stopped ? "服务正在停止。请从原启动入口重新启动，再点击重连。" : "等待本机服务重新启动。");
+    }
+    result(receipts[op]);
+  } catch {
+    $("modal").close();
+    result("未收到明确回执，请先核对工单及运行记录。操作号 "+body.request+"，本页不会自动重发。","warn");
+  } finally {
+    clearTimeout(timeout);
+    sending = false;
+    text("confirm",operations[op][2]);
+    connection();
+    if (stopped || restarting || denied) schedule();
+    else {
+      await readStatus();
+      if (op === "new" && online) {
+        const first = state.items.find(row => !priorIds.has(row.id));
+        if (first) {
+          selected = first.id;
+          renderQueue();
+          $("workList").querySelector('[aria-pressed="true"]')?.scrollIntoView({block:"nearest"});
+        }
+      }
+    }
+  }
+};
+
+// S4a. A single controller can administer roles and observe work, but cannot act as a recipient.
+function teamButton(label,fn,cls="") {
+  const button = el("button",label,cls);
+  button.dataset.team = "";
+  button.onclick = fn;
+  button.disabled = !online || sending;
+  return button;
+}
+const toolsRow = (...nodes) => group("team-tools",...nodes);
+const record = (...nodes) => group("team-record stack tight",...nodes);
+const badge = (label,cls="") => el("span",label,"tag "+cls);
+const ids = values => values?.length ? values.map(value => "#"+value).join("、") : "无";
+function entries(id,nodes,empty) {
+  $(id).replaceChildren(...(nodes.length ? nodes : [el("p",empty,"small")]));
+}
+function query(id) { return $(id).value.trim().toLowerCase().replace(/^#(?=\d)/,""); }
+function field(name,label,type="text",extra={}) { return {name,label,type,...extra}; }
+const explanation = (label="原因") => field("reason",label,"long",{limit:512});
+const proof = (label="核对依据") => field("evidence",label,"long",{limit:512});
+const actors = (name,label,optional=false) => field(name,label,"ids",{optional,hint:"多个岗位号用逗号分隔"});
+const actor = (name,label,value) => field(name,label,"number",{min:2,value});
+const future = (name,label,value) => field(name,label,"date",{value:value || Date.now()/1000+86400});
+function localTime(seconds) {
+  const date = new Date(seconds*1000);
+  return new Date(date.getTime()-date.getTimezoneOffset()*60000).toISOString().slice(0,16);
+}
+function teamField(spec) {
+  const {name,label,type,value,choices,limit,hint,optional} = spec;
+  const input = el(type === "long" ? "textarea" : choices ? "select" : "input");
+  const caption = el("label",label+(optional ? "（可选）" : ""));
+  input.id = "team-"+name;
+  caption.htmlFor = input.id;
+  if (choices) {
+    for (const [key,desc] of choices) input.add(new Option(desc,String(key)));
+  } else if (type === "number") {
+    input.type = "number";
+    input.min = spec.min ?? 1;
+    input.max = spec.max ?? Number.MAX_SAFE_INTEGER;
+  } else if (type === "date") {
+    input.type = "datetime-local";
+    if (spec.horizon) input.max = localTime(Date.now()/1000+spec.horizon);
+  } else if (type === "long") {
+    input.rows = 3;
+  }
+  if (limit) input.maxLength = limit;
+  if (value != null) input.value = type === "date" ? localTime(value) :
+    Array.isArray(value) ? value.join(", ") : String(value);
+  input.required = !optional;
+  const box = group(type === "long" || spec.wide ? "field wide" : "field",caption,input);
+  if (hint) box.append(el("small",hint));
+  spec.input = input;
+  spec.box = box;
+  return box;
+}
+function parseField({type,label,input,optional,min,horizon,limit}) {
+  const raw = input.value.trim();
+  if (!raw && !optional) throw Error("请填写"+label+"。");
+  if (limit && Array.from(raw).length > limit) throw Error(label+"最多 "+limit+" 字。");
+  if (type === "date") {
+    const seconds = Math.floor(new Date(raw).getTime()/1000);
+    if (!(seconds > Date.now()/1000)) throw Error(label+"须晚于当前时间。");
+    if (horizon && seconds > Date.now()/1000+horizon) throw Error(label+"须在未来 24 小时内。");
+    return seconds;
+  }
+  if (type === "number") return Number(raw);
+  if (type === "boolean") return raw === "true";
+  if (type === "ids") {
+    const list = raw.split(/[\s,，]+/).filter(Boolean);
+    if ((!optional && !list.length) || list.some(v => !/^\d+$/.test(v) ||
+        !Number.isSafeInteger(+v) || +v < (min ?? 1))) throw Error("请核对"+label+"中的编号。");
+    return list.map(Number);
+  }
+  if (type === "names") return raw.split(/[,，\n]+/).map(v => v.trim()).filter(Boolean);
+  return raw;
+}
+let edit = null;
+function teamForm(area,title,lead,fixed,fields=[],submit="确认") {
+  if (!online || sending || !state.team || $("teamDialog").open) return;
+  edit = {area,token,expected:state.team.version,fixed,fields};
+  if (area === "seat" && fixed.actor === AG_ACTOR) edit.agEnabled = state.team.gateway.antigravity.enabled;
+  text("teamTitle",title);
+  text("teamIntro",lead);
+  text("teamSubmit",submit);
+  notice("teamError","");
+  $("teamFields").replaceChildren(...fields.map(teamField));
+  function updateVisibility() {
+    for (const spec of fields) {
+      if (!spec.when) continue;
+      const [key,value] = spec.when;
+      spec.input.disabled = spec.box.hidden = $("team-"+key).value !== value;
+    }
+  }
+  $("teamFields").onchange = updateVisibility;
+  updateVisibility();
+  $("teamDialog").showModal();
+  if (!fields.length) $("teamCancel").focus();
+}
+$("teamCancel").onclick = () => $("teamDialog").close();
+$("teamDialog").oncancel = event => { if (sending) event.preventDefault(); };
+$("teamDialog").onclose = () => {
+  edit = null;
+  $("teamFields").replaceChildren();
+  $("teamFields").onchange = null;
+};
+function clearSeat() {
+  text("seatValue","");
+  if ($("seatDialog").open) $("seatDialog").close();
+}
+$("seatClose").onclick = clearSeat;
+$("seatDialog").onclose = clearSeat;
+window.addEventListener("blur",clearSeat);
+window.addEventListener("pagehide",clearSeat);
+document.addEventListener("visibilitychange",() => { if (document.hidden) clearSeat(); });
+function revealSeat(number,seat,observe) {
+  if (!document.hasFocus() || document.hidden || !seat) {
+    result("未显示密钥。请核实原岗位的授权状态，必要时撤销后再发放。","warn");
+    return;
+  }
+  text("seatTitle","岗位 "+number+(observe ? " 的临时只读密钥" : " 的临时密钥"));
+  show("observeNote",observe);
+  text("seatValue",seat);
+  $("seatDialog").showModal();
+}
+function rejection(message) {
+  const help = {
+    InvalidData:"请核对必填项、字数和编号。",
+    Pending:"仍有操作待核，请先检查原记录。",
+    Stopped:"当前已停写，请核对停令和未决记录。",
+    StaleVersion:"版本已变化，请刷新并核对原记录。",
+    MissingEvidence:"缺少必要证据，请核对候选和复核结果。",
+    Unauthorized:"当前岗位没有办理权限。"
+  };
+  return Object.hasOwn(help,message) ? help[message] : message || "操作未获批准，请核对输入和当前状态。";
+}
+$("teamForm").onsubmit = async event => {
+  event.preventDefault();
+  if (!edit || !online || sending || !$("teamForm").reportValidity()) return;
+  const {area,expected,fixed,fields} = edit;
+  const ag = area === "seat" && fixed.actor === AG_ACTOR;
+  const currentAG = state.team?.gateway?.antigravity;
+  if (token !== edit.token || state.team?.version !== expected ||
+      (ag && (!validAGGuard(currentAG) || currentAG.guard !== fixed.guard ||
+        edit.agEnabled !== currentAG.enabled || (fixed.op === "ag_enable" && !currentAG.active))) ||
+      (area === "gateway" && state.team?.gateway?.codex.version !== fixed.version)) {
+    notice("teamError",ag ? "接入状态或岗位资格已变化。请取消后核对最新状态，再重新确认。" :
+      "操作冲突，宿主或协作版本已改变。请取消后核对最新记录。");
+    await readStatus();
+    return;
+  }
+  const body = {...fixed};
+  try {
+    for (const spec of fields) if (!spec.input.disabled) body[spec.name] = parseField(spec);
+  } catch (error) {
+    notice("teamError",error.message);
+    return;
+  }
+  const seat = area === "seat";
+  if (seat && !ag && body.actor === AG_ACTOR) {
+    notice("teamError","岗位 40004 专用于 Antigravity。请在「入口与通道」中启用或撤销接入。");
+    return;
+  }
+  const data = seat ? body : {request:crypto.randomUUID(),area,expected,body};
+  sending = true;
+  clearTimeout(timer);
+  reading?.abort();
+  reading = null;
+  notice("teamError","");
+  connection();
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(),30000);
+  try {
+    const reply = await post(seat ? "/api/seat" : "/api/team",data,controller.signal);
+    if (reply.status === 403) {
+      $("teamDialog").close();
+      result("操作未获准。请检查主控权限和当前连接。","warn");
+      return;
+    }
+    const response = await reply.json();
+    if (!reply.ok || response.ok !== true) {
+      const message = rejection(response.error);
+      if (reply.status === 412 || (reply.status === 409 &&
+          /版本.*(?:冲突|变化|不符|过期)|请求号冲突|修订不匹配|StaleVersion/.test(message))) {
+        $("teamDialog").close();
+        result("操作冲突。"+message+" 请核对刷新后的记录再操作。","warn");
+      } else {
+        notice("teamError",message);
+        $("teamError").scrollIntoView({block:"nearest"});
+      }
+      return;
+    }
+    $("teamDialog").close();
+    if (ag) result(body.op === "ag_enable" ? "Antigravity 接入已启用。请复制提示词，在受信工程中核验本机接口。" : "已撤销 Antigravity 接入。");
+    else if (seat && ["issue","observe"].includes(body.op)) revealSeat(body.actor,response.seat,body.op === "observe");
+    else {
+      const id = response.result?.id;
+      result($("teamTitle").textContent+"已完成"+(id ? " · 编号 #"+id : "")+"。");
+    }
+  } catch {
+    $("teamDialog").close();
+    const next = ag ? "请核对 Antigravity 的接入状态。" : seat ? "如发放结果不明，请先撤销该岗位密钥。" : "操作号 "+data.request;
+    result("未收到明确回执，勿重复提交。"+next,"warn");
+  } finally {
+    clearTimeout(timeout);
+    sending = false;
+    connection();
+    await readStatus();
+  }
+};
+
+// Cards are a projection of real orders. The only route to acceptance is the original order.
+const columns = {todo:"待办",active:"进行中",hold:"挂起",review:"独验中",acceptance:"待验收",done:"已接受",cancelled:"已取消"};
+const mutableColumns = ["todo","hold"];
+const relations = {related:"相关",regression:"回归",duplicate:"重复"};
+let dragging = null;
+function cardCommand(card,op) {
+  return {op,id:card.id,version:card.version};
+}
+function jumpToOrder(item) {
+  $("workSearch").value = "";
+  selected = item.id;
+  setFilter("all");
+  page("work");
+  $("workDetail").focus({preventScroll:true});
+  $("workDetail").scrollIntoView({block:"start"});
+  $("workList").querySelector('[aria-pressed="true"]')?.scrollIntoView({block:"nearest"});
+}
+function move(card,target) {
+  const choices = mutableColumns.filter(key => key !== card.column).map(key => [key,columns[key]]);
+  teamForm("board","移动工单 #"+card.id,
+    "当前在「"+columns[card.column]+"」，卡片版本 "+card.version+"。挂起会暂停后续派发。移动不替代领取或签收。",
+    cardCommand(card,"move"),[field("column","移至","text",{choices,value:target,wide:true})],"确认移动");
+}
+function setDropZone(lane,key) {
+  lane.ondragover = event => {
+    if (!dragging || dragging.card.column === key) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = mutableColumns.includes(key) ? "move" : "none";
+    if (mutableColumns.includes(key)) lane.classList.add("over");
+  };
+  lane.ondragleave = event => {
+    if (!lane.contains(event.relatedTarget)) lane.classList.remove("over");
+  };
+  lane.ondrop = event => {
+    event.preventDefault();
+    lane.classList.remove("over");
+    if (!dragging) return;
+    const {card,expected} = dragging;
+    dragging = null;
+    if (expected !== state.team.version || !online) {
+      result("看板版本已变化，请核对刷新后的卡片。","warn");
+      readStatus();
+    } else if (!mutableColumns.includes(key)) result("请到原工单办理复核和验收。","warn");
+    else if (key !== card.column) move(card,key);
+  };
+}
+function boardCard(card,item) {
+  const title = el("button",item.title,"team-link");
+  title.onclick = () => jumpToOrder(item);
+  const head = group("between",el("span","#"+item.id+" · v"+card.version,"mono"),
+    badge("迭代 "+card.iteration,card.carried ? "info" : ""));
+  const tools = toolsRow();
+  const node = group("team-card panel stack",head,title,
+    el("p",(card.lane || "默认工作线")+" · "+(item.owner || "待分配")),
+    el("small","目标 "+card.group+" · 条款 "+card.clause),tools);
+  const free = item.state === "queued" && !item.task && !item.attempt && !item.run;
+  if (free && mutableColumns.includes(card.column)) {
+    node.draggable = true;
+    node.ondragstart = event => {
+      if (!online || sending) return event.preventDefault();
+      dragging = {card,expected:state.team.version};
+      event.dataTransfer.setData("text/plain","#"+card.id);
+      event.dataTransfer.effectAllowed = "move";
+    };
+    node.ondragend = () => {
+      dragging = null;
+      for (const zone of all(".team-lane.over")) zone.classList.remove("over");
+    };
+    tools.append(teamButton("移动",() => move(card)));
+  }
+  if (free && card.column !== "cancelled") {
+    tools.append(teamButton("跨迭代",() => teamForm("board","跨迭代带出 #"+card.id,
+      "保留原工单、条款和验收缺口。当前为迭代 "+card.iteration+"。",cardCommand(card,"carry"),
+      [field("iteration","新迭代编号","number",{min:card.iteration+1,value:card.iteration+1})],"确认带出")));
+    tools.append(teamButton("工作线",() => teamForm("board","调整工作线 #"+card.id,
+      "保留原工单及前置关系。",cardCommand(card,"lane"),
+      [field("lane","工作线名称","text",{value:card.lane,limit:500,wide:true})],"保存工作线")));
+  }
+  if (free) {
+    const restore = card.column === "cancelled";
+    const label = restore ? "恢复工单" : "取消工单";
+    tools.append(teamButton(label,() => teamForm("board",label+" #"+card.id,
+      restore ? "恢复后工单保持挂起。移至待办后再按条件执行。" :
+        "只有尚未领取的排队项可以取消。取消后仍保留条款缺口，恢复前目标无法完成。",
+      cardCommand(card,restore ? "restore" : "cancel"),[],label),restore ? "" : "danger"));
+  }
+  const enter = el("button",card.column === "acceptance" ? "进入验收" : "查看原单",card.column === "acceptance" ? "primary" : "flat");
+  enter.onclick = title.onclick;
+  tools.append(enter);
+  if (card.moves?.length) {
+    const labels = {move:"移动",lane:"调整工作线",carry:"跨迭代",cancel:"取消",restore:"恢复"};
+    node.append(expand("变动记录 · "+card.moves.length,...card.moves.map(event =>
+      el("small","v"+event.version+" · "+labels[event.op]+" · "+columns[event.column]+" · 迭代 "+event.iteration+" · "+format(event.time)))));
+  }
+  return node;
+}
+function goalRow(goal) {
+  const count = goal.covered.length, total = goal.expected.length;
+  const line = group("between",el("h3","目标 "+goal.group),badge(goal.closed ? "已关闭" :
+    goal.missing.length ? "有缺口" : goal.integrated ? "已集成" : "待集成",goal.missing.length ? "warn" : "good"));
+  const meter = el("progress");
+  meter.max = total || 1;
+  meter.value = count;
+  meter.setAttribute("aria-label","目标 "+goal.group+" 覆盖 "+count+" / "+total);
+  const row = record(line,meter,el("p","已覆盖 "+count+" / "+total+" 项 · 缺口 "+ids(goal.missing),"small"));
+  if (goal.integrated && !goal.closed && !goal.missing.length) {
+    row.append(toolsRow(teamButton("关闭目标",() => teamForm("board","关闭目标 "+goal.group,
+      "确认全部条款已覆盖且集成已完成。此操作不发布成果。",{op:"close",group:goal.group},[],"确认关闭"))));
+  }
+  return row;
+}
+function linkRow(link) {
+  const line = group("between",el("h3","#"+link.from+" → #"+link.to),badge(relations[link.kind]));
+  const row = record(line,el("p",link.reason,"prose"));
+  if (link.correction) row.append(el("p","已更正 · "+link.correction,"small"));
+  else row.append(toolsRow(teamButton("更正关系",() => teamForm("board","更正关系 #"+link.id,
+    "原关系与更正依据都将保留。",{op:"correct",link:link.id},[explanation("更正依据")],"确认更正"))));
+  return row;
+}
+$("linkCard").onclick = () => {
+  const choices = state.items.map(item => [item.id,"#"+item.id+" "+item.title]);
+  if (choices.length < 2) return result("至少需要两张工单才可关联。","warn");
+  teamForm("board","关联工单","登记本机工单间的关系，保留核对依据。",{op:"link"},[
+    field("from","来源工单","number",{choices}),field("to","目标工单","number",{choices,value:choices[1][0]}),
+    field("kind","关系","text",{choices:Object.entries(relations),wide:true}),explanation("关联依据")
+  ],"确认关联");
+};
+function renderBoard() {
+  const {cards,links,goals} = state.team.board;
+  const iteration = $("iteration"), selectedIteration = iteration.value;
+  const versions = [...new Set(cards.map(card => String(card.iteration)))].sort((a,b) => a-b);
+  iteration.replaceChildren(new Option("全部迭代",""),...versions.map(value => new Option("迭代 "+value,value)));
+  if (versions.includes(selectedIteration)) iteration.value = selectedIteration;
+  const term = query("boardQuery");
+  const orders = new Map(state.items.map(item => [item.id,item]));
+  const visible = cards.filter(card => (!iteration.value || iteration.value === String(card.iteration))
+    && orders.has(card.id) && (matches(card,term) || matches(orders.get(card.id),term)));
+  const lanes = [];
+  for (const key of ["todo","active","hold","review","acceptance"]) {
+    const list = visible.filter(card => card.column === key);
+    const heading = el("h3",null,"between");
+    heading.append(el("span",columns[key]),badge(list.length,key === "acceptance" ? "warn" : "info"));
+    const lane = group("team-lane",heading,...list.map(card => boardCard(card,orders.get(card.id))));
+    lane.dataset.column = key;
+    if (!list.length) lane.append(el("p","暂无工单","empty"));
+    setDropZone(lane,key);
+    lanes.push(lane);
+  }
+  $("columns").replaceChildren(...lanes);
+  const archive = visible.filter(card => ["done","cancelled"].includes(card.column));
+  text("archiveSummary","已接受与已取消 · "+archive.length);
+  $("archiveRows").replaceChildren(...archive.map(card => {
+    const item = orders.get(card.id);
+    const row = boardCard(card,item);
+    row.prepend(toolsRow(badge(columns[card.column],card.column === "done" ? "good" : "warn")));
+    return row;
+  }));
+  show("archive",archive.length);
+  if (archive.length && (archive.length === visible.length || archive.some(card => card.cancelled))) $("archive").open = true;
+  entries("coverage",goals.map(goalRow),"暂无目标。建单后在此核对条款覆盖。");
+  entries("links",links.map(linkRow),"暂无工单关系。关联与更正都会保留记录。");
+  text("boardSummary","显示 "+visible.length+" / "+cards.length+" 张工单 · "+goals.length+" 个目标 · 协作版本 "+state.team.version);
+}
+$("iteration").onchange = renderBoard;
+$("boardQuery").oninput = renderBoard;
+
+// Roster, frozen recipient list and simulated reservation accounting.
+const modeNames = {each:"逐岗收件",notice:"仅通知",race:"竞争领取"};
+const phases = {open:"开放",reserved:"已预留",compensating:"待补偿",released:"已释放",ready:"待开工",started:"已开工"};
+const expand = (title,...nodes) => {
+  const details = el("details",null,"revision");
+  details.append(el("summary",title),group("stack tight fragment",...nodes));
+  return details;
+};
+function configureSeat(number,observe=false) {
+  const choices = [["issue","发放临时密钥"],["revoke","撤销临时密钥"]];
+  if (state?.team?.gateway) choices.splice(1,0,["observe","发放只读密钥"]);
+  const note = state?.team?.gateway ? "只读密钥限通过本机协议查询本席摘要，不能读取正文、看板或写入。仅在临时进程中设置 WORKFLOW_PORT 和 WORKFLOW_SEAT，禁止打印密钥。" : "";
+  teamForm("seat","岗位密钥","重新发放会使同岗旧密钥失效。新密钥只显示一次，失焦即清除。"+note,{},[
+    field("actor","岗位编号","number",{min:2,max:1000000,value:number,hint:"40004 为 Antigravity 保留岗位"}),
+    field("op","办理方式","text",{choices,value:observe ? "observe" : "issue"})
+  ],"确认办理");
+}
+function configureRole(role) {
+  const base = {op:"inbox_role"};
+  if (role) base.role = role.role;
+  const groupField = field("groups","所属组","names",{wide:true,optional:true,value:role?.groups,hint:"多个组名用逗号分隔，每组最多 48 字"});
+  const active = field("active","岗位状态","boolean",{choices:[["true","启用"],["false","停用"]],value:role?.active});
+  teamForm("inbox",role ? "调整岗位 #"+role.role : "登记岗位",
+    "离组或停用会撤销相应的历史收件资格。重新加入只影响以后的投递。",base,
+    role ? [active,groupField] : [actor("role","岗位编号"),active,groupField],"保存岗位");
+}
+$("seatManage").onclick = () => configureSeat();
+$("addRole").onclick = () => configureRole();
+$("sendMessage").onclick = () => teamForm("inbox","新建收件",
+  "岗位或组至少填一项。登记时按原岗位去重并固定名单。竞争领取只在本机模拟预留，不派发真实工单。",
+  {op:"inbox_send"},[
+    field("summary","收件摘要","text",{wide:true,limit:160}),
+    actors("roles","指定岗位",true),
+    field("groups","指定组","names",{optional:true,hint:"多个组名用逗号分隔"}),
+    field("mode","收件方式","text",{choices:Object.entries(modeNames)}),future("until","截止时间"),
+    field("task","模拟工单号","number",{wide:true,when:["mode","race"],hint:"仅用于竞争演练，不能与既有模拟单号重复。"}),
+    field("material","必要材料","long",{optional:true,limit:4096})
+  ],"登记收件");
+function reservationTools(row) {
+  const {id,round,winner,phase,recipients} = row;
+  const label = "收件 #"+id+" · 第 "+round+" 轮";
+  const actions = toolsRow();
+  const winnerValid = recipients.some(r => r.role === winner && r.eligible);
+  if (phase === "reserved") {
+    actions.append(teamButton("登记分配结果",() => teamForm("inbox","登记分配结果",label+"。核对两项模拟资源的申请结果。",
+      {op:"inbox_allocate",id,round},[
+        field("success","分配结果","boolean",{choices:[["true","两项均获批"],["false","仅第一项获批"]],wide:true}),proof()
+      ])));
+  } else if (phase === "compensating" || (phase === "ready" && !winnerValid)) {
+    actions.append(teamButton("确认释放",() => teamForm("inbox","确认释放",label+"。确认已释放本轮占用后再登记。",
+      {op:"inbox_release",id,round},[proof("释放依据")])));
+  } else if (phase === "released" && recipients.some(r => r.eligible)) {
+    actions.append(teamButton("重开竞争",() => teamForm("inbox","重开竞争",label+" 已完成释放。重开将启用新一轮竞争。",
+      {op:"inbox_reopen",id,round},[explanation("重开依据")])));
+  }
+  return actions;
+}
+function messageRow(row) {
+  const {id,summary,required,mode,recipients} = row;
+  const received = recipients.filter(r => r.eligible && r.taken).length;
+  const race = mode === "race";
+  const phase = row.expired ? "已过期" : race ? phases[row.phase] :
+    mode === "notice" ? "无需签收" : received === required ? "已齐" : "待收件";
+  const title = group("between",el("span","收件 #"+id+" · v"+row.version,"mono"),
+    toolsRow(badge(modeNames[mode],"info"),badge(phase,row.expired ? "warn" : "good")));
+  const card = record(title,el("h3",summary),
+    el("small","有效收件 "+received+" · 必需 "+required+" · 截止 "+format(row.until)));
+  if (race) {
+    card.append(fieldList(["模拟工单","#"+row.task],["轮次",String(row.round)],
+      ["胜出岗位",row.winner ? "#"+row.winner : "尚未确定"],["资源占用",row.held == null ? "待核" : row.held+" / 2"]));
+  }
+  const list = toolsRow();
+  for (const r of recipients) {
+    const label = !r.eligible ? "失效" : r.taken ? "已收" : "待收";
+    list.append(badge("#"+r.role+" "+label,!r.eligible ? "bad" : r.taken ? "good" : ""));
+  }
+  card.append(list);
+  if (race) card.append(reservationTools(row));
+  const lost = recipients.filter(r => !r.eligible);
+  if (lost.length && !row.expired && ["open","released"].includes(row.phase)) {
+    card.append(toolsRow(teamButton("指定补位",() => teamForm("inbox","指定补位","仅可替换已失权的原岗。补位岗须具备原资格，必需人数不变。",
+      {op:"inbox_replace",id},[field("old","原岗位","number",{choices:lost.map(r => [r.role,"#"+r.role])}),
+        actor("new","补位岗位"),explanation("补位原因")]))));
+  }
+  const details = [fieldList(["原岗位",ids(row.roles)],["原组",row.groups?.join("、") || "无"],["材料",row.material || "无"])];
+  for (const change of row.changes || []) {
+    details.push(el("p","#"+change.previous.role+" → #"+change.new+" · "+change.reason));
+  }
+  for (const r of row.reservations || []) {
+    details.push(el("strong","第 "+r.round+" 轮 · 岗位 #"+r.winner),
+      fieldList(["预留",format(r.at)],["分配",r.allocation?.proof?.evidence],["释放",r.release?.evidence],
+        ["重开",r.reopen?.evidence],["开工",format(r.started_at)]));
+  }
+  card.append(expand("名单依据、材料与记录",...details));
+  return card;
+}
+function renderInbox() {
+  const {roles,messages} = state.team.inbox;
+  const term = query("inboxQuery");
+  entries("roleList",roles.map(role => record(
+    group("between",el("h3","岗位 #"+role.role),badge(role.active ? "启用" : "停用",role.active ? "good" : "")),
+    el("small",role.groups.join("、") || "无所属组"),
+    toolsRow(teamButton("调整岗位",() => configureRole(role)),teamButton("岗位密钥",() => configureSeat(role.role)))
+  )),"尚无岗位。请先登记岗位和所属组。");
+  entries("messages",messages.filter(row => !term || String(row.id).includes(term) ||
+    row.summary.toLowerCase().includes(term)).reverse().map(messageRow),
+    term ? "没有符合条件的收件。" : "暂无收件。登记后可查看每个岗位的进度。");
+}
+$("inboxQuery").oninput = renderInbox;
+
+// Consultation is separate from both mandatory reviews. Only a passed revision can be accepted.
+const gates = {pending:"待核",returned:"已退回",passed:"待签认",accepted:"已签认",revoked:"已撤销",expired:"已到期",invalid:"依据失效"};
+const layers = {project:"工程知识",decision:"决定记录",line:"工作线",task:"任务上下文",temporary:"临时上下文"};
+const findings = {pass:"通过",return:"退回",missing:"缺证"};
+const reviewerFields = () => [actor("blind","盲审岗位"),actor("operator","操作复核岗位")];
+const references = value => field("refs","引用知识编号","ids",{optional:true,value,hint:"多个编号用逗号分隔"});
+$("openDecision").onclick = () => teamForm("decisions","发起决定",
+  "主控不占席。两名复核者须彼此独立，且不兼任咨询岗位。签认须满足咨询门槛、双席复核及委托回件要求。",
+  {op:"decision_open"},[
+    field("question","问题","text",{wide:true}),field("candidate","本版候选","long"),
+    field("options","可选方案","names",{wide:true,hint:"方案用逗号分隔，例如「立即实施，暂缓」"}),
+    actors("voters","咨询岗位"),actors("required","必需咨询岗位",true),
+    field("threshold","建议所需支持数","number",{value:1}),
+    future("deadline","决定截止时间"),...reviewerFields(),
+    field("budget","委托总额度","number",{value:1}),field("depth","最多转授层数","number",{min:0,max:8,value:0,hint:"填 0 禁止委托"}),
+    references()
+  ],"提交决定");
+function noteEditor(old) {
+  const base = old ? {op:"knowledge_replace",id:old.id,layer:old.layer,scope:old.scope} : {op:"knowledge_add"};
+  const fields = old ? [] : [
+    field("layer","知识层","text",{choices:Object.entries(layers)}),
+    field("scope","适用范围","text",{hint:"填写工作线或任务范围，* 表示所有范围"})
+  ];
+  fields.push(field("summary","摘要","long",{value:old?.summary}),actors("readers","可见岗位",true),
+    references(old?.refs),future("expires","到期时间"));
+  if (old) {
+    fields.find(spec => spec.name === "readers").value = old.readers;
+    fields.push(proof("重验依据"));
+  }
+  teamForm("decisions",old ? "替换知识 #"+old.id : "登记知识",
+    old ? "沿用原层级和范围，不能增加读者。请逐项重建来源引用，替换后旧引用须另行重验。" :
+      "派生内容须在原来源的范围和读者权限内。引用失效时，依赖它的内容也将停用。",base,fields,old ? "确认替换" : "保存知识");
+}
+$("addKnowledge").onclick = () => noteEditor();
+function knowledgeRow(note,notes) {
+  const replacement = notes.find(n => n.replaces === note.id);
+  const why = note.valid ? "有效" : replacement ? "已替换" : note.revoked ? "已撤销" :
+    note.expires*1000 <= Date.now() ? "已到期" : "来源失效";
+  const card = record(group("between",el("h3","#"+note.id+" · "+layers[note.layer]),badge(why,note.valid ? "good" : "warn")),
+    el("p",note.summary,"prose"),
+    fieldList(["适用范围",note.scope],["可见岗位",ids(note.readers)],["引用",ids(note.refs)],["到期",format(note.expires)]));
+  if (note.replaces) card.append(el("small","替换 #"+note.replaces+" · "+note.evidence));
+  if (replacement) card.append(el("small","后续版本 #"+replacement.id));
+  else {
+    const buttons = toolsRow(teamButton("替换并重验",() => noteEditor(note)));
+    if (note.valid) buttons.append(teamButton("撤销知识",() => teamForm("decisions","撤销知识 #"+note.id,
+      "依赖本条的知识和决定将停用，历史记录仍可查。",{op:"knowledge_revoke",id:note.id},[],"确认撤销"),"danger"));
+    card.append(buttons);
+  }
+  return card;
+}
+function decisionAction(d,op,title,help,fields=[],extra={}) {
+  return () => teamForm("decisions",title,"决定 #"+d.id+" · 第 "+d.revision+" 版\n"+help,
+    {op:"decision_"+op,id:d.id,revision:d.revision,...extra},fields,title);
+}
+function decisionEvidence(d) {
+  const nodes = [el("p",d.candidate,"prose")];
+  for (const [role,vote] of Object.entries(d.votes)) nodes.push(el("p","咨询 #"+role+" · "+vote.choice+" · "+vote.evidence));
+  for (const [role,review] of Object.entries(d.reviews)) nodes.push(el("p","复核 #"+role+" · "+findings[review.result]+" · "+review.evidence));
+  for (const [role,history] of Object.entries(d.supplements || {})) {
+    for (const record of [history].flat()) nodes.push(el("p","补件 #"+role+" · "+record.missing+" → "+record.evidence));
+  }
+  return nodes;
+}
+function reviewLine(d,role,name) {
+  const review = d.reviews[role];
+  const check = d.checks?.[role];
+  const label = review ? findings[review.result] : check === true ? "待复核" : check === false ? "自检未过" : "待自检";
+  const line = toolsRow(el("span",name+" #"+role),badge(label,review?.result === "pass" ? "good" : "warn"));
+  if (review?.result === "missing" && d.gate === "pending") {
+    line.append(teamButton("补交材料",decisionAction(d,"supplement","补交材料",
+      "岗位 #"+role+" 请求补证，补交后由原席复验。\n"+review.evidence,[proof("补交依据")],{reviewer:role})));
+  }
+  return line;
+}
+function decisionRow(d) {
+  const current = ["pending","passed"].includes(d.gate);
+  const advice = d.advice === "pending" ? "等待咨询" : d.advice === "disputed" ? "意见有分歧" :
+    d.advice === "invalid" ? "依据失效" : "建议「"+d.advice+"」";
+  const card = record(
+    group("between",el("span","决定 #"+d.id+" · v"+d.revision,"mono"),badge(gates[d.gate],["passed","accepted"].includes(d.gate) ? "good" : "warn")),
+    el("h3",d.question),el("p",advice+" · 已收到 "+Object.keys(d.votes).length+" / "+d.voters.length+" 份咨询意见","small"),
+    reviewLine(d,d.blind,"盲审"),reviewLine(d,d.operator,"操作复核"),
+    expand("候选与核验依据",fieldList(["方案",d.options.join("、")],["咨询岗位",ids(d.voters)],["必需岗位",ids(d.required)],
+      ["支持门槛",String(d.threshold)],["委托额度",d.budget+" · 最多 "+d.depth+" 层"],["引用",ids(d.refs)],
+      ["截止时间",format(d.deadline)]),...decisionEvidence(d)));
+  if (d.history?.length) {
+    card.append(expand("历史版本 · "+d.history.length,...d.history.map(previous =>
+      group("stack tight",el("strong","第 "+previous.revision+" 版"),...decisionEvidence(previous)))));
+  }
+  for (const issue of d.issues) {
+    const row = group("stack tight fragment",el("strong","上报问题 #"+issue.id));
+    for (const [branch,reason] of Object.entries(issue.reports)) row.append(el("p","分支 #"+branch+" · "+reason));
+    const eligible = d.branches.some(b => !b.parent && !b.revoked && b.deadline*1000 > Date.now() && Object.hasOwn(issue.reports,b.id));
+    if (issue.answer) row.append(el("small","裁决 · "+issue.answer.choice+" · "+issue.answer.evidence));
+    else if (current && eligible) row.append(toolsRow(teamButton("答复问题",decisionAction(d,"answer","答复问题","请在本问题获准的选项内裁决。",
+      [field("choice","选择方案","text",{choices:issue.options.map(v => [v,v]),wide:true}),proof("裁决依据")],{issue:issue.id}))));
+    else row.append(el("small","当前不可答复"));
+    card.append(row);
+  }
+  if (d.branches.length) {
+    const branches = d.branches.map(branch => {
+      const row = group("stack tight",el("strong","分支 #"+branch.id+" → 岗位 #"+branch.to),
+        el("small",branch.options.join("、")+" · 额度 "+branch.budget+" · 到期 "+format(branch.deadline)));
+      if (branch.reply) row.append(el("p","回复 · "+branch.reply.choice+" · "+branch.reply.evidence));
+      if (branch.late?.length) row.append(el("small","迟到回件 "+branch.late.length+" 份，仅保留历史"));
+      if (branch.revoked) row.append(el("small","已撤销"));
+      else if (current) row.append(toolsRow(teamButton("撤销委托",decisionAction(d,"revoke","撤销委托",
+        "将撤销分支 #"+branch.id+" 及其下游。已分配的额度不回收。",[],{branch:branch.id}))));
+      return row;
+    });
+    card.append(expand("委托分支 · "+branches.length,...branches));
+  }
+  const controls = toolsRow();
+  const remaining = d.branches.filter(b => !b.parent).reduce((left,b) => left-b.budget,d.budget);
+  if (current && d.depth > 0 && remaining > 0) {
+    controls.append(teamButton("下放委托",decisionAction(d,"delegate","下放委托",
+      "只能委托给原咨询岗位，限原方案与原期限，剩余额度 "+remaining+"。",
+      [field("to","受托岗位","number",{choices:d.voters.map(v => [v,"岗位 #"+v])}),
+        field("budget","分配额度","number",{value:1,max:remaining}),future("deadline","截止时间",d.deadline),
+        field("options","允许方案","names",{value:d.options,hint:"逗号分隔，可缩小范围"})],{parent:0})));
+  }
+  if (d.gate === "passed") controls.append(teamButton("签认决定",decisionAction(d,"accept","签认决定",
+    "本次签认只记录当前版决定，不会代签工单或发布。\n"+advice),"primary"));
+  if (d.gate === "returned") controls.append(teamButton("修订候选",decisionAction(d,"revise","修订候选",
+    "请更换候选及两名复核者，不得沿用历史复核席位。",[field("candidate","新候选","long"),...reviewerFields()]),"primary"));
+  if (current || d.gate === "returned") controls.append(teamButton("撤销决定",decisionAction(d,"revoke","撤销决定",
+    "撤销本次申请及其全部委托分支，保留历史。",[],{branch:0}),"danger"));
+  card.append(controls);
+  return card;
+}
+function renderDecisions() {
+  const {decisions,knowledge} = state.team.decisions;
+  const d = query("decisionQuery"), k = query("knowledgeQuery");
+  entries("decisionList",decisions.filter(row => matches(row,d)).reverse().map(decisionRow),
+    d ? "没有符合条件的决定。" : "暂无决定。发起后可核对咨询意见和两席复核进度。");
+  entries("knowledgeList",knowledge.filter(row => matches(row,k)).reverse().map(row => knowledgeRow(row,knowledge)),
+    k ? "没有符合条件的知识。" : "暂无知识。可按工程、决定、工作线、任务或临时范围登记。");
+}
+$("decisionQuery").oninput = renderDecisions;
+$("knowledgeQuery").oninput = renderDecisions;
+
+// Antigravity is a dedicated local seat. Its credentials never pass through this page.
+const AG_ACTOR = 40004;
+function validAGGuard(ag) {
+  return ag?.actor === AG_ACTOR && Number.isSafeInteger(ag.guard) && ag.guard >= 0;
+}
+function renderAntigravity(ag) {
+  const valid = ag?.actor === AG_ACTOR && typeof ag.enabled === "boolean";
+  show("agPanel",valid);
+  if (!valid) return;
+  const checked = ag.active && !ag.fault && ag.enabled && ag.connected && ag.last_seen > 0;
+  text("agStatus",ag.fault ? "绑定异常" : !ag.active ? "岗位未就绪" : !ag.enabled ? "未启用" :
+    checked ? "最近核验通过" : "已启用 · 待核验");
+  $("agStatus").className = "tag "+(ag.fault ? "bad" : checked ? "good" : ag.enabled || !ag.active ? "warn" : "");
+  show("agRoleHint",!ag.active);
+  notice("agFault",!validAGGuard(ag) ? "无法核对接入版本，请刷新本机状态。" :
+    ag.fault ? "绑定记录异常。可撤销现有接入，或在岗位就绪后重新启用并核验。" : "");
+  text("agEnable",ag.enabled || ag.fault ? "重新启用" : "启用 Antigravity");
+  show("agDisable",ag.enabled || ag.fault || !ag.active);
+  text("agLastSeen",ag.last_seen > 0 ? format(ag.last_seen) : "暂无记录");
+  text("agTransport",ag.transport === "stdio" ? "MCP stdio" : ag.transport === "local" ? "本机 local" : "—");
+}
+function confirmAntigravity(enable) {
+  const ag = state?.team?.gateway?.antigravity;
+  if (!validAGGuard(ag) || typeof ag.enabled !== "boolean" || (enable && !ag.active)) return;
+  const action = !enable ? "撤销" : ag.enabled || ag.fault ? "重新启用" : "启用";
+  const help = !enable ? "撤销岗位 40004 的本机接入。宿主重启后仍保持撤销，可由主控重新启用。" :
+    ag.enabled || ag.fault ? "这将轮换岗位 40004 的凭据和接入代次，保留收件历史。原连接须重新调用 workflow_connect。" :
+    "为保留岗位 40004 启用本机接入，无需配置密钥。请先确认工程根目录可信。启用不会领取工单。";
+  teamForm("seat",action+" Antigravity 接入",help,
+    {actor:AG_ACTOR,op:enable ? "ag_enable" : "ag_disable",guard:ag.guard},[],"确认"+action);
+}
+$("agEnable").onclick = () => confirmAntigravity(true);
+$("agDisable").onclick = () => confirmAntigravity(false);
+$("agCopy").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($("agPrompt").textContent);
+    text("agCopyStatus","已复制，请粘贴到 Antigravity 对话中。");
+  } catch {
+    window.getSelection()?.selectAllChildren($("agPrompt"));
+    text("agCopyStatus","浏览器未能复制。请手动复制上方提示词。");
+  }
+};
+
+// Real dispatch limits belong to the bound Codex channel. Simulations are read-only.
+function renderGateway({epoch,codex,surfaces,routes,antigravity}) {
+  renderAntigravity(antigravity);
+  text("gatewayEpoch","入口代次 "+epoch);
+  const expired = codex.until > 0 && codex.until*1000 <= Date.now();
+  const cooling = codex.cooldown*1000 > Date.now();
+  const pendingRun = codex.pending;
+  const label = pendingRun != null ? "在途或待核" : state.paused ? "派发暂停" : cooling ? "冷却中" :
+    codex.remaining == null ? "待核准" : !codex.remaining ? "无可用次数" :
+    expired ? "已到期" : codex.enabled ? "已授权" : "未启用";
+  text("codexState",label);
+  $("codexState").className = "tag "+(label === "已授权" ? "good" : "warn");
+  text("codexLeft",codex.remaining ?? "未知");
+  text("codexUsed",codex.used);
+  text("codexFailures",codex.failures);
+  text("codexUntil",codex.until ? format(codex.until) : "未设定");
+  text("codexVersion","v"+codex.version);
+  notice("codexReason",(codex.reason || "")+(cooling ? " · 冷却至 "+format(codex.cooldown) : ""));
+  const queued = state.items.some(row => row.state === "queued" && live(row));
+  show("dispatchHint",queued && !codex.enabled && !state.paused && pendingRun == null);
+  text("dispatchReason","Codex 派发受限。"+(codex.reason || "请核对本机通道。"));
+  const note = $("codexPending");
+  note.replaceChildren();
+  show("codexPending",pendingRun != null);
+  if (pendingRun != null) {
+    const item = state.items.find(order => order.run === pendingRun);
+    note.append(el("span","操作 "+pendingRun+" 尚未核清。仅在原工单核对回件，勿另建、补发或改投。"));
+    const open = el("button",item ? "查看工单 #"+item.id : "核对原工单");
+    open.onclick = () => item ? jumpToOrder(item) : page("work");
+    note.append(open);
+  }
+  entries("surfaces",surfaces.map(surface => group("stack tight",
+    group("between",el("h3",surface.name),badge(surface.status)),el("p",surface.detail,"small"))),
+    "暂无可核对的本机入口。");
+  const count = key => Number.isSafeInteger(routes?.[key]) ? routes[key] : "—";
+  $("routeSummary").replaceChildren(
+    badge("模拟发送 "+count("sent")),badge("模拟生效 "+count("effects")),badge("模拟探测 "+count("probes")),
+    badge(routes?.ready === true ? "模拟已就绪" : routes?.ready === false ? "模拟未就绪" : "模拟状态未知"));
+}
+$("codexStop").onclick = () => {
+  const {version} = state.team.gateway.codex;
+  teamForm("gateway","撤销派发授权","停止向已绑定的 Codex 发起新派发。已发出的操作仍需沿原工单核对回件。",
+    {op:"codex_stop",version},[],"确认撤销");
+};
+$("codexBudget").onclick = () => {
+  const {version,pending} = state.team.gateway.codex;
+  if (pending != null) return result("请先沿原工单核对操作 "+pending+"。","warn");
+  teamForm("gateway","设置派发上限",
+    "请先核对当前账号订阅和执行能力。授权后符合条件的排队项可继续派发，制作、自检和独验分别预占一次。模型请求可能联网并使用账号额度。",
+    {op:"codex_budget",version},[
+      field("limit","本机派发次数上限","number",{min:1,max:30,hint:"1 至 30 次"}),
+      field("until","授权截止时间","date",{value:Date.now()/1000+3600,horizon:86400,hint:"本机时间，最长 24 小时"}),
+      field("evidence","订阅可用核对依据","long",{limit:200,hint:"最多 200 字，勿填写凭据或账号信息。"})
+    ],"确认订阅可用并授权");
+};
+$("observeSeat").onclick = () => configureSeat(undefined,true);
+function renderTeam() {
+  const model = state.team;
+  for (const button of all("[data-team-nav]")) button.hidden = !model;
+  show("gatewayTab",Boolean(model?.gateway));
+  if (model?.gateway) renderGateway(model.gateway);
+  else {
+    show("dispatchHint",false);
+    if (!$("gateway").hidden) page("work");
+  }
+  if (!model) {
+    if (["board","inbox","decisions"].some(id => !$(id).hidden)) page("work");
+    return;
+  }
+  renderBoard();
+  renderInbox();
+  renderDecisions();
+}
+
+// Feedback stays in this page. Explicitly list the export fields, never serialize service state.
+const feedback = ["建单与批准","进度与独验","验收与退回","协作看板","协作收件","决定与知识","入口与通道","项目清单","运行维护","其他"].map(topic => ({
+  topic,vote:"未评议",note:""
+}));
+for (const [index,entry] of feedback.entries()) $("topic").add(new Option(entry.topic,String(index)));
+function editFeedback() {
+  const entry = feedback[$("topic").selectedIndex];
+  entry.vote = $("vote").value;
+  entry.note = $("note").value;
+  const count = feedback.filter(row => row.vote !== "未评议" || row.note.trim()).length;
+  text("feedbackCount","已填写 "+count+" / "+feedback.length+" 个主题");
+}
+$("topic").onchange = () => {
+  const entry = feedback[$("topic").selectedIndex];
+  $("vote").value = entry.vote;
+  $("note").value = entry.note;
+};
+$("vote").onchange = editFeedback;
+$("note").oninput = editFeedback;
+$("download").onclick = () => {
+  editFeedback();
+  const exported = {version:state?.version || "",build:state?.build || "",time:new Date().toISOString(),feedback};
+  const blob = new Blob([JSON.stringify(exported,null,2)],{type:"application/json;charset=utf-8"});
+  const anchor = el("a");
+  anchor.href = URL.createObjectURL(blob);
+  anchor.download = "workflow-feedback-"+exported.time.slice(0,10)+".json";
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(anchor.href),30000);
+  result("已请求下载反馈文件。请在浏览器的下载记录中核对。");
+};
+editFeedback();
+readStatus();
+</script>
+</body>
+</html>

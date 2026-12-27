@@ -1,0 +1,508 @@
+//! 工单视图来自真单；协作人只能读取按席裁剪的收件和决定。
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+use workflow_application::team::{Clause, coverage, decisions::Decisions, inbox::Inbox};
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub(super) struct Plan {
+    pub version: u64,
+    pub held: bool,
+    pub cancelled: bool,
+    iteration: u64,
+    lane: String,
+    moves: Vec<Value>,
+}
+impl Default for Plan {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            held: false,
+            cancelled: false,
+            iteration: 1,
+            lane: "工程".into(),
+            moves: vec![],
+        }
+    }
+}
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub(super) struct Board {
+    links: Vec<Value>,
+    closed: BTreeSet<u64>,
+}
+fn column(j: &Job) -> &str {
+    match j.state.as_str() {
+        "queued" if j.plan.cancelled => "cancelled",
+        "queued" if j.plan.held => "hold",
+        "queued" if j.phase == "work" => "todo",
+        "queued" | "reviewing" => "review",
+        "running" => "active",
+        "acceptance" => "acceptance",
+        "done" => "done",
+        _ => "hold",
+    }
+}
+fn goal(s: &Office, group: u64) -> Value {
+    let jobs: Vec<_> = s.items.iter().filter(|j| j.group == group).collect();
+    let expected: BTreeSet<_> = jobs.iter().map(|p| p.id).collect();
+    let clauses: Vec<_> = jobs
+        .iter()
+        .map(|j| Clause {
+            id: j.id,
+            cancelled: j.plan.cancelled,
+            valid_signed: j.state == "done" && j.binding.is_some() && !j.candidate.is_empty(),
+        })
+        .collect();
+    // 原宿主最后一次签收必在同一事务内完成集成，否则整笔回滚。
+    let integrated = !jobs.is_empty() && jobs.iter().all(|j| j.state == "done");
+    let (missing, closable) = coverage(&expected, &clauses, integrated);
+    let covered: Vec<_> = expected.difference(&missing).collect();
+    json!({"group":group,"expected":expected,"covered":covered,"missing":missing,
+        "integrated":integrated,"closable":closable,"closed":s.board.closed.contains(&group)})
+}
+fn project(s: &Office) -> Value {
+    let cards: Vec<_> = s
+        .items
+        .iter()
+        .map(|j| {
+            json!({"id":j.id,"version":j.plan.version,
+        "column":column(j),"group":j.group,"clause":j.id,"iteration":j.plan.iteration,
+        "lane":j.plan.lane,"carried":j.plan.iteration>1,"cancelled":j.plan.cancelled,
+        "depends":if j.id==j.group{vec![]}else{vec![j.id-1]},"moves":j.plan.moves})
+        })
+        .collect();
+    let goals: Vec<_> = s
+        .items
+        .iter()
+        .filter(|p| p.id == p.group)
+        .map(|j| goal(s, j.group))
+        .collect();
+    json!({"cards":cards,"goals":goals,"links":s.board.links})
+}
+fn positive(v: &Value, k: &str) -> R<u64> {
+    v[k].as_u64()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| format!("缺少正整数 {k}"))
+}
+fn short(v: &Value, k: &str) -> R<String> {
+    v[k].as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 500)
+        .map(str::to_string)
+        .ok_or_else(|| format!("请填写 {k}，不超过 500 字"))
+}
+fn board(s: &mut Office, b: &Value) -> R<Value> {
+    let op = short(b, "op")?;
+    match op.as_str() {
+        "close" => {
+            let g = positive(b, "group")?;
+            if goal(s, g)["closable"] != true || !s.board.closed.insert(g) {
+                return Err("目标仍有缺口、未集成或已关闭".into());
+            }
+            Ok(goal(s, g))
+        }
+        "link" => {
+            let from = positive(b, "from")?;
+            let to = positive(b, "to")?;
+            let reason = short(b, "reason")?;
+            let kind = short(b, "kind")?;
+            if from == to
+                || ![from, to]
+                    .iter()
+                    .all(|id| s.items.iter().any(|p| p.id == *id))
+                || !matches!(kind.as_str(), "related" | "regression" | "duplicate")
+            {
+                return Err("工单关系无效".into());
+            }
+            if s.board.links.iter().any(|v| {
+                v["correction"] == ""
+                    && v["kind"] == kind
+                    && ((v["from"] == from && v["to"] == to)
+                        || (v["from"] == to && v["to"] == from))
+            }) {
+                return Err("关联已存在".into());
+            }
+            let id = s.board.links.len() + 1;
+            s.board.links.push(
+                json!({"id":id,"from":from,"to":to,"kind":kind,"reason":reason,"correction":""}),
+            );
+            Ok(json!({"id":id}))
+        }
+        "correct" => {
+            let id = positive(b, "link")?;
+            let l = s
+                .board
+                .links
+                .iter_mut()
+                .find(|v| v["id"] == id && v["correction"] == "")
+                .ok_or("无可纠正的关联")?;
+            l["correction"] = json!(short(b, "reason")?);
+            Ok(l.clone())
+        }
+        _ => {
+            let id = positive(b, "id")?;
+            let j = s
+                .items
+                .iter_mut()
+                .find(|p| p.id == id)
+                .ok_or("找不到原单")?;
+            if positive(b, "version")? != j.plan.version {
+                return Err(format!("行版本冲突，当前版本 {}", j.plan.version));
+            }
+            if j.task != 0 || j.state != "queued" {
+                return Err("已领取的原单须沿复核和签收路径办理".into());
+            }
+            let prev = column(j).to_owned();
+            match op.as_str() {
+                "cancel" if !j.plan.cancelled => {
+                    j.plan.cancelled = true;
+                    j.plan.held = false;
+                }
+                "restore" if j.plan.cancelled => {
+                    j.plan.cancelled = false;
+                    j.plan.held = true;
+                }
+                "move" if !j.plan.cancelled => match b["column"].as_str() {
+                    Some("hold") if !j.plan.held => j.plan.held = true,
+                    Some("todo") if j.plan.held => j.plan.held = false,
+                    _ => return Err("只能暂挂或恢复未领取项。执行与验收由原单办理".into()),
+                },
+                "carry" if !j.plan.cancelled => {
+                    let it = positive(b, "iteration")?;
+                    if it <= j.plan.iteration {
+                        return Err("仅可带到后续迭代".into());
+                    }
+                    j.plan.iteration = it;
+                }
+                "lane" if !j.plan.cancelled => j.plan.lane = short(b, "lane")?,
+                _ => return Err("操作与当前阶段不符".into()),
+            }
+            j.plan.version += 1;
+            j.updated = now();
+            let col = column(j).to_string();
+            j.owner = if j.plan.cancelled {
+                "已取消 · 目标仍有缺口"
+            } else if j.plan.held {
+                "暂停领取"
+            } else {
+                "等待条件满足"
+            }
+            .into();
+            let record = json!({"op":op,"from":prev,"column":col,"iteration":j.plan.iteration,"version":j.plan.version,"time":j.updated});
+            j.plan.moves.push(record.clone());
+            Ok(record)
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct Team {
+    #[serde(default)]
+    routes: workflow_application::routes::Routes,
+    inbox: Inbox,
+    decisions: Decisions,
+}
+impl Team {
+    fn load(tx: &dyn Tx) -> Result<Self, Error> {
+        match tx.get("team", "v1")? {
+            None => Ok(Self::default()),
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| Error::InvalidData),
+        }
+    }
+    fn view(&self, s: &Office, actor: u64) -> Value {
+        let time = now();
+        let mut data = json!({"version":s.revision,"actor":actor,"inbox":self.inbox.view(actor,time),
+            "decisions":self.decisions.view(actor,time)});
+        if actor == 1 {
+            data["board"] = project(s);
+        }
+        data
+    }
+}
+pub(super) fn view(db: &SqliteLedger, s: &Office, epoch: &str, cfg: &Config) -> R<Value> {
+    db.transact(|tx| {
+        let team=Team::load(tx)?;
+        let mut v=team.view(s,1);
+        v["gateway"]=json!({"epoch":epoch,"codex":s.native.view(epoch,s.paused),
+            "routes":team.routes.view_at(now(),epoch,s.paused),
+            "surfaces":[
+                {"name":"Codex CLI","status":if cfg.mode=="selfhost"{"固定入口"}else{"试验环境"},"detail":format!("受限新进程 · 独验按原号接续 · 绑定摘要 {}",cfg.codex_digest.chars().take(12).collect::<String>())},
+                {"name":"MCP stdio","status":"仅按岗摘要","detail":"2025-06-18 · workflow_summary · 不派发"},
+                {"name":"Claude Code","status":"未启用","detail":"本轮无外发，未验证真实入口"},
+                {"name":"Antigravity","status":"未启用","detail":"仅本机绑定岗位"}
+            ]});
+        Ok(v)
+    })
+        .map_err(err)
+}
+#[derive(Default)]
+pub(super) struct Seats(BTreeMap<u64, String>, BTreeSet<u64>);
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeatChange {
+    actor: u64,
+    op: String,
+    guard: Option<u64>,
+}
+impl Seats {
+    pub fn change(
+        &mut self,
+        bytes: &[u8],
+        link: &mut antigravity::Link,
+        db: &SqliteLedger,
+        home: &Path,
+        cfg: &Config,
+    ) -> R<Value> {
+        let cmd: SeatChange = serde_json::from_slice(bytes).map_err(err)?;
+        if cmd.actor == antigravity::ACTOR {
+            let enable = match cmd.op.as_str() {
+                "ag_enable" => true,
+                "ag_disable" => false,
+                _ => return Err("保留席位，请使用 Antigravity 接入管理".into()),
+            };
+            if enable
+                && !db
+                    .transact(|tx| Ok(Team::load(tx)?.inbox.active(cmd.actor)))
+                    .map_err(err)?
+            {
+                return Err("请先登记并启用收件岗位 40004".into());
+            }
+            return link.change(home, cfg, enable, cmd.guard);
+        }
+        self.issue(bytes)
+    }
+    pub fn issue(&mut self, bytes: &[u8]) -> R<Value> {
+        let cmd: SeatChange = serde_json::from_slice(bytes).map_err(err)?;
+        if cmd.actor == antigravity::ACTOR
+            || cmd.guard.is_some()
+            || !(2..=1_000_000).contains(&cmd.actor)
+        {
+            return Err("仅可发放独立岗位".into());
+        }
+        match cmd.op.as_str() {
+            "issue" | "observe" => {
+                let key = secret()?;
+                if cmd.op == "observe" {
+                    self.1.insert(cmd.actor);
+                } else {
+                    self.1.remove(&cmd.actor);
+                }
+                self.0
+                    .insert(cmd.actor, format!("{:x}", Sha256::digest(key.as_bytes())));
+                Ok(json!({"ok":true,"seat":key}))
+            }
+            "revoke" => {
+                self.0.remove(&cmd.actor);
+                self.1.remove(&cmd.actor);
+                Ok(json!({"ok":true}))
+            }
+            _ => Err("未知岗位操作".into()),
+        }
+    }
+    pub fn read_only(&self, actor: u64) -> bool {
+        self.1.contains(&actor)
+    }
+    pub fn identity(&self, hash: &Option<String>) -> Option<u64> {
+        hash.as_ref().map_or(Some(1), |h| {
+            self.0
+                .iter()
+                .find_map(|(actor, v)| (v == h).then_some(*actor))
+        })
+    }
+}
+#[derive(Deserialize, Serialize, Default)]
+#[serde(deny_unknown_fields, default)]
+struct Call {
+    area: String,
+    request: String,
+    expected: u64,
+    body: Value,
+}
+#[cfg(test)]
+fn command(db: &SqliteLedger, actor: u64, bytes: &[u8]) -> R<Value> {
+    handle(db, actor, bytes, "test", true, false)
+}
+pub(super) fn execute(
+    db: &SqliteLedger,
+    actor: u64,
+    bytes: &[u8],
+    epoch: &str,
+    cfg: &Config,
+    read_only: bool,
+) -> R<Value> {
+    handle(db, actor, bytes, epoch, cfg.mode == "pilot", read_only)
+}
+fn handle(
+    db: &SqliteLedger,
+    actor: u64,
+    bytes: &[u8],
+    epoch: &str,
+    pilot: bool,
+    read_only: bool,
+) -> R<Value> {
+    let cmd: Call = serde_json::from_slice(bytes).map_err(err)?;
+    if cmd.area == "summary" {
+        if actor == 1 || !cmd.request.is_empty() || cmd.expected != 0 {
+            return Err("请用岗位身份查询".into());
+        }
+        return db
+            .transact(|tx| {
+                let s = Office::get(tx)?;
+                let t = Team::load(tx)?;
+                let time = now();
+                let inbox = t.inbox.view(actor, time);
+                let pending = inbox["messages"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|m| {
+                        m["expired"] == false
+                            && m["recipients"].as_array().is_some_and(|r| {
+                                r.iter()
+                                    .any(|v| v["eligible"] == true && v["taken"] == false)
+                            })
+                    })
+                    .count();
+                let mut summary = gateway::summary(actor, &cmd.body, s.revision, s.paused, pending);
+                if actor == antigravity::ACTOR
+                    && let Ok(safe) = &mut summary
+                {
+                    let scoped = t.decisions.view(actor, time);
+                    if !t.inbox.active(actor)
+                        || !inbox["messages"].is_array()
+                        || !scoped["decisions"].is_array()
+                        || !scoped["knowledge"].is_array()
+                    {
+                        return Ok(Err("请核对本岗启用状态和接口".into()));
+                    }
+                    safe["interfaces"] =
+                        json!(["inbox", "decisions", "knowledge", "receipt", "action"]);
+                }
+                Ok(summary)
+            })
+            .map_err(err)?;
+    }
+    if read_only {
+        return Err("该凭据仅限收件计数".into());
+    }
+    if cmd.area == "receipt" {
+        if actor == 1
+            || cmd.expected != 0
+            || !cmd.body.is_null()
+            || cmd.request.len() != 36
+            || !cmd
+                .request
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b'-')
+        {
+            return Err("仅可按本岗原请求号核对回执".into());
+        }
+        return db.transact(|tx| {
+            if actor == antigravity::ACTOR && !Team::load(tx)?.inbox.active(actor) {
+                return Ok(Err("请核对本岗启用状态".into()));
+            }
+            let rec = tx.get("team_receipts", &format!("{actor}-{}", cmd.request))?;
+            let accepted = if let Some(raw) = rec {
+                let (_, answer): (String, R<Value>) = serde_json::from_slice(&raw).map_err(|_| Error::InvalidData)?;
+                Some(answer.is_ok())
+            } else { None };
+            Ok(Ok(json!({"actor":actor,"request":cmd.request,"found":accepted.is_some(),"accepted":accepted})))
+        }).map_err(err)?;
+    }
+    if cmd.area == "view" {
+        return db
+            .transact(|tx| {
+                let t = Team::load(tx)?;
+                if actor == antigravity::ACTOR && !t.inbox.active(actor) {
+                    return Ok(Err("请核对本岗启用状态".into()));
+                }
+                Ok(Ok(t.view(&Office::get(tx)?, actor)))
+            })
+            .map_err(err)?;
+    }
+    if cmd.request.len() != 36
+        || !cmd
+            .request
+            .bytes()
+            .all(|b| b == b'-' || b.is_ascii_hexdigit())
+        || !cmd.body.is_object()
+        || cmd.body["op"]
+            .as_str()
+            .is_none_or(|op| op.trim() != op || op.is_empty())
+    {
+        return Err("协作请求格式无效".into());
+    }
+    if actor != 1 && matches!(cmd.area.as_str(), "board" | "gateway" | "routes") {
+        return Err("非主控岗位".into());
+    }
+    let key = format!("{actor}-{}", cmd.request);
+    let digest = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&cmd).map_err(err)?)
+    );
+    db.transact(|tx| {
+        let mut t = Team::load(tx)?;
+        if actor == antigravity::ACTOR && !t.inbox.active(actor) {
+            return Ok(Err("请核对本岗启用状态".into()));
+        }
+        if let Some(data) = tx.get("team_receipts", &key)? {
+            let (prior, reply): (String, R<Value>) =
+                serde_json::from_slice(&data).map_err(|_| Error::InvalidData)?;
+            if prior != digest {
+                return Ok(Err("请求号冲突".into()));
+            }
+            // 成功重放仅确认原操作，不重发可能已撤权的正文。
+            return Ok(reply.map(|_| json!({"replay":true})));
+        }
+        let mut s = Office::get(tx)?;
+        let reply = if cmd.expected != s.revision {
+            Err(format!("版本冲突，当前版本 {}，请核对最新状态", s.revision))
+        } else if s.paused
+            && matches!(
+                cmd.body["op"].as_str(),
+                Some(
+                    "inbox_send"
+                        | "inbox_take"
+                        | "inbox_claim"
+                        | "inbox_start"
+                        | "inbox_reopen"
+                        | "decision_delegate"
+                )
+            )
+        {
+            Err("派发已暂停，请先核对停令".into())
+        } else {
+            match cmd.area.as_str() {
+                "board" => board(&mut s, &cmd.body),
+                "gateway" => s.native.apply(&cmd.body, epoch, now()),
+                "routes" if pilot => t.routes.apply(actor, &cmd.body, now(), epoch, s.paused),
+                "inbox" => t.inbox.apply(actor, &cmd.body, now()),
+                "decisions" => t.decisions.apply(actor, &cmd.body, now()),
+                _ => Err("未知协作区域".into()),
+            }
+        };
+        if reply.is_ok() {
+            if cmd.area != "board" {
+                tx.put(
+                    "team",
+                    "v1",
+                    serde_json::to_vec(&t).map_err(|_| Error::InvalidData)?,
+                )?;
+            }
+            s.log(format!(
+                "协作 · 岗位 {actor} · {} · {}",
+                cmd.area,
+                cmd.body["op"].as_str().unwrap_or("")
+            ));
+            s.put(tx)?;
+        }
+        let receipt = reply.as_ref().map(|_| Value::Null).map_err(Clone::clone);
+        tx.put(
+            "team_receipts",
+            &key,
+            serde_json::to_vec(&(digest, receipt)).map_err(|_| Error::InvalidData)?,
+        )?;
+        Ok(reply)
+    })
+    .map_err(err)?
+}
+#[cfg(test)]
+mod tests;

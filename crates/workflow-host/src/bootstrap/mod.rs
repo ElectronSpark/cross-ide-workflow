@@ -1,0 +1,343 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use workflow_application::{Error, Ledger, Tx};
+use workflow_store::{Head, SqliteLedger};
+mod antigravity;
+mod codex;
+mod engine;
+mod gateway;
+mod team;
+mod web;
+
+const PROJECT: &str = "workflow-35";
+const BUILD: &str = "4.0.1-ag";
+const FORMAT: u32 = 1;
+type R<T> = Result<T, String>;
+fn err(e: impl std::fmt::Debug) -> String {
+    format!("{e:?}")
+}
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+fn secret() -> R<String> {
+    let mut data = [0; 32];
+    getrandom::fill(&mut data).map_err(err)?;
+    Ok(format!("{:x}", Sha256::digest(data)))
+}
+fn save(path: &Path, bytes: &[u8]) -> R<()> {
+    let tmp = path.with_extension(format!("pending-{}", &secret()?[..10]));
+    let mut f = fs::File::create_new(&tmp).map_err(err)?;
+    f.write_all(bytes).map_err(err)?;
+    f.sync_all().map_err(err)?;
+    drop(f);
+    fs::rename(tmp, path).map_err(err)
+}
+#[derive(Serialize, Deserialize, Clone)]
+struct Config {
+    format: u32,
+    mode: String,
+    root: String,
+    baseline: String,
+    port: u16,
+    codex: PathBuf,
+    #[serde(default)]
+    codex_digest: String,
+    access: String,
+}
+impl Config {
+    fn load(home: &Path) -> R<Self> {
+        let c: Self = serde_json::from_slice(&fs::read(home.join("config.json")).map_err(err)?)
+            .map_err(err)?;
+        if c.format != FORMAT
+            || !matches!(c.mode.as_str(), "pilot" | "selfhost")
+            || c.access.len() != 64
+            || !c.codex.is_absolute()
+            || (c.mode == "selfhost" && c.codex_digest.len() != 64)
+        {
+            return Err("配置无效，停止启动".into());
+        }
+        Ok(c)
+    }
+    fn origin(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+}
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Log {
+    time: u64,
+    message: String,
+}
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+struct Job {
+    #[serde(default)]
+    split: bool,
+    #[serde(default)]
+    plan: team::Plan,
+    id: u64,
+    group: u64,
+    title: String,
+    detail: String,
+    origin: String,
+    state: String,
+    attempt: u64,
+    owner: String,
+    author: String,
+    reviewer: String,
+    candidate: String,
+    review: String,
+    reason: String,
+    error: String,
+    updated: u64,
+    task: u64,
+    run: u64,
+    phase: String,
+    checks: u64,
+    binding: Option<workflow_application::domain::review::ReviewBinding>,
+    prior: Vec<Value>,
+}
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+struct Office {
+    #[serde(default)]
+    native: gateway::Budget,
+    #[serde(default)]
+    board: team::Board,
+    revision: u64,
+    paused: bool,
+    items: Vec<Job>,
+    history: Vec<Log>,
+    backlog: Vec<Value>,
+    serial: u64,
+    issue: String,
+}
+impl Office {
+    fn log(&mut self, m: impl Into<String>) {
+        self.history.insert(
+            0,
+            Log {
+                time: now(),
+                message: m.into(),
+            },
+        );
+        self.history.truncate(150);
+    }
+    fn get(tx: &dyn Tx) -> Result<Self, Error> {
+        let data = tx.get("office", "v1")?.ok_or(Error::InvalidData)?;
+        serde_json::from_slice(&data).map_err(|_| Error::InvalidData)
+    }
+    fn put(&mut self, tx: &mut dyn Tx) -> Result<(), Error> {
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .ok_or(Error::SequenceExhausted)?;
+        tx.put(
+            "office",
+            "v1",
+            serde_json::to_vec(self).map_err(|_| Error::InvalidData)?,
+        )
+    }
+    fn snapshot(db: &SqliteLedger) -> R<Self> {
+        db.transact(|tx| Self::get(tx)).map_err(err)
+    }
+}
+
+fn regular_root(home: &Path) -> R<()> {
+    let md = fs::symlink_metadata(home).map_err(err)?;
+    if !md.is_dir() || md.is_symlink() {
+        return Err("运行根无效".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if md.file_attributes() & 0x400 != 0 {
+            return Err("拒绝重解析点".into());
+        }
+    }
+    Ok(())
+}
+fn init(home: &Path, mode: &str, root: &str, baseline: &str, port: u16, codex: &str) -> R<()> {
+    if !matches!(mode, "pilot" | "selfhost")
+        || !Path::new(root).is_absolute()
+        || !Path::new(root).is_dir()
+        || !Path::new(codex).is_absolute()
+        || !Path::new(codex).is_file()
+        || port < 1024
+        || baseline.len() != 40
+        || !baseline.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("init 参数无效".into());
+    }
+    let parent = home
+        .parent()
+        .ok_or("缺少本机运行区")?
+        .canonicalize()
+        .map_err(err)?;
+    let root_path = Path::new(root).canonicalize().map_err(err)?;
+    if parent.starts_with(root_path)
+        || ["OneDrive", "OneDriveCommercial", "OneDriveConsumer"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .filter_map(|s| PathBuf::from(s).canonicalize().ok())
+            .any(|p| parent.starts_with(p))
+    {
+        return Err("运行目录须置于开发目录和同步区之外".into());
+    }
+    fs::create_dir(home).map_err(err)?;
+    regular_root(home)?;
+    let db = SqliteLedger::init(&home.join("ledger"), PROJECT).map_err(err)?;
+    let cfg = Config {
+        format: FORMAT,
+        mode: mode.into(),
+        root: root.into(),
+        baseline: baseline.into(),
+        port,
+        codex: codex.into(),
+        codex_digest: format!("{:x}", Sha256::digest(fs::read(codex).map_err(err)?)),
+        access: secret()?,
+    };
+    for name in ["runs", "backups"] {
+        fs::create_dir(home.join(name)).map_err(err)?;
+    }
+    let data = serde_json::to_vec_pretty(&cfg).map_err(err)?;
+    save(&home.join("config.json"), &data)?;
+    db.transact(|tx| {
+        let mut state = Office::default();
+        state.log(format!("建立 {mode} 运行区，基线 {}", &baseline[..10]));
+        tx.put("office", "binding", Sha256::digest(&data).to_vec())?;
+        state.put(tx)
+    })
+    .map_err(err)?;
+    let entry = format!(
+        r#"<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer"><title>工作流 · 本机入口</title><script>location.replace("{}/#connect={}")</script>"#,
+        cfg.origin(),
+        cfg.access
+    );
+    save(&home.join("打开工作台.html"), entry.as_bytes())?;
+    println!("初始化完成 {} · {}", cfg.mode, cfg.origin());
+    Ok(())
+}
+fn open(home: &Path) -> R<SqliteLedger> {
+    regular_root(home)?;
+    let db = SqliteLedger::open(&home.join("ledger"), PROJECT).map_err(err)?;
+    let expected = Sha256::digest(fs::read(home.join("config.json")).map_err(err)?).to_vec();
+    if db.transact(|tx| tx.get("office", "binding")).map_err(err)? != Some(expected) {
+        return Err("运行环境绑定已改变，禁止启动".into());
+    }
+    Office::snapshot(&db)?;
+    Ok(db)
+}
+fn backup(db: &SqliteLedger, home: &Path) -> R<String> {
+    let head = db.head().map_err(err)?;
+    let bytes = db.backup(None).map_err(err)?;
+    let dir = home.join("backups");
+    regular_root(&dir)?;
+    let name = format!("snapshot-{}", head.revision);
+    let dest = dir.join(&name);
+    if !dest.exists() {
+        fs::create_dir(&dest).map_err(err)?
+    }
+    regular_root(&dest)?;
+    let meta = serde_json::to_vec(&head).map_err(err)?;
+    for (name, data) in [("records", bytes), ("head", meta)] {
+        let file = dest.join(name);
+        if !file.exists() {
+            save(&file, &data)?;
+        }
+        if fs::read(&file).map_err(err)? != data {
+            return Err("备份与原件不符".into());
+        }
+    }
+    Ok(name)
+}
+fn restore(home: &Path, seq: u64) -> R<()> {
+    let dir = home.join("backups").join(format!("snapshot-{seq}"));
+    regular_root(&dir)?;
+    let head: Head =
+        serde_json::from_slice(&fs::read(dir.join("head")).map_err(err)?).map_err(err)?;
+    if head.revision != seq {
+        return Err("备份版本不符".into());
+    }
+    let db = SqliteLedger::restore(
+        &home.join("ledger"),
+        PROJECT,
+        head,
+        &[&fs::read(dir.join("records")).map_err(err)?],
+    )
+    .map_err(err)?;
+    Office::snapshot(&db)?;
+    println!("已在新代次核验恢复，水位 {seq}");
+    Ok(())
+}
+fn hidden(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    #[cfg(not(windows))]
+    let _ = command;
+}
+pub fn run(a: Vec<String>) -> R<()> {
+    if a.len() < 2 {
+        return Err("init DIR pilot|selfhost ROOT BASELINE PORT CODEX | start/status/backup DIR | restore DIR REV".into());
+    }
+    let home = Path::new(&a[1]);
+    if !home.is_absolute() {
+        return Err("使用绝对运行路径".into());
+    }
+    match a[0].as_str() {
+        "agent" if a.len() == 4 => codex::agent(home, a[2].parse().map_err(err)?, &a[3]),
+        "init" if a.len() == 7 => {
+            init(home, &a[2], &a[3], &a[4], a[5].parse().map_err(err)?, &a[6])
+        }
+        "restore" if a.len() == 3 => restore(home, a[2].parse().map_err(err)?),
+        "backup" => {
+            println!("{}", backup(&open(home)?, home)?);
+            Ok(())
+        }
+        "status" => {
+            let db = open(home)?;
+            let s = Office::snapshot(&db)?;
+            println!(
+                "{}",
+                json!({"head":db.head().map_err(err)?.revision,"paused":s.paused,"tasks":s.items.len(),"backlog":s.backlog.len(),"build":BUILD})
+            );
+            Ok(())
+        }
+        "start" => {
+            let exe = std::env::current_exe().map_err(err)?;
+            loop {
+                let mut child = Command::new(&exe);
+                hidden(&mut child);
+                let status = child.arg("serve").arg(home).status().map_err(err)?;
+                if status.code() == Some(75) {
+                    continue;
+                }
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("宿主退出 {status}，保持停写并检查现场"))
+                };
+            }
+        }
+        "serve" => {
+            let cfg = Config::load(home)?;
+            let again = web::serve(home, cfg, open(home)?)?;
+            if again {
+                std::process::exit(75)
+            }
+            Ok(())
+        }
+        _ => Err("未知命令或缺少参数".into()),
+    }
+}

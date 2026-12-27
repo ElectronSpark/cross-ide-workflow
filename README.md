@@ -1,0 +1,137 @@
+# Cross-IDE Workflow
+
+用一个本机 Web 工作台管理多个 AI 代理的工单、独立复核和断线恢复。Rust 宿主把请求和回执写入 SQLite，遇到结果不明的操作时保留原单，供操作者核对后接续。
+
+A local Rust and SQLite workbench for AI agent handoffs, independent review and recovery across IDEs. The interface and most documentation are in Chinese. [MIT License](LICENSE).
+
+## 快速试用
+
+**查看界面**　下载并解压仓库，用浏览器打开 [docs/design/index.html](docs/design/index.html)。离线原型使用示例数据，无需账号或服务。原型包含规划中的功能，实际接入范围见下表。
+
+| 入口 | 当前可用范围 |
+| --- | --- |
+| Rust 本机工作台 | 单工程、串行派发、工单看板、收件、决定、备份与冷恢复 |
+| Codex CLI | 经单独绑定并批准额度后，生成候选并在独立会话中复核 |
+| Antigravity | 通过项目 MCP 或本机备用命令接入专岗。真实图形会话已验证工具发现和握手 |
+| Claude Code 及其他 IDE | 提供适配器示例与[接入向导](docs/extension-kit/workflow-ide-onboard/SKILL.md)。尚未完成真实端验收 |
+
+**运行本机验证**　在 Windows 的 PowerShell 中使用 Rust 2024 工具链、MSVC C++ 生成工具与 Python 3.12。以下命令从仓库根目录运行。首次构建会下载锁定的依赖。最后一条命令用临时数据库启动本机工作台，跑完合成工单后退出，不调用模型。
+
+~~~powershell
+$env:CARGO_TARGET_DIR = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+cargo test --workspace --locked
+cargo build --locked -p workflow-host --bins
+python -I -B -X utf8 checks/s4_web.py "$env:CARGO_TARGET_DIR/debug/workflow.exe"
+~~~
+
+**部署与数据边界**　参阅[初始化与运行说明](docs/design/bootstrap.md)。将私有运行目录放在源码与同步目录之外，勿上传工作台入口文件、运行库、密钥和会话记录。仓库不附带任何账号或已绑定的运行环境。第三方依赖沿用各自许可。
+
+本仓库从经检查的源码快照开始。验收文档中较早的工单号、版本标签及构建摘要仅用于说明开发过程，不对应 GitHub 上的发布包。
+
+## 多 AI 代理与跨 IDE 协作框架
+
+**S4 · 本机协作与入口**　[S4a 协作与看板](docs/design/s4a-acceptance.md) · [S4b 本机入口与通道](docs/design/s4b-acceptance.md) · [工作台入口与配对](docs/design/bootstrap.md) · [工作台源码](crates/workflow-host/src/office.html)。本轮范围止于 S4b，不推进 S5。复制仓库不会启动服务，导入清单没有派发权。运行数据、访问凭据、模型会话均保存在仓外。机器相关的本地入口路径仅写入忽略目录。
+
+**[Antigravity 一句话接入](docs/design/antigravity.md)**　在已绑定的本工程根目录创建项目，输入「请按根目录 GEMINI.md 接入协作工作台，核验本岗全部接口并报告状态，暂不领取任务。」正式工作台的“入口与通道”可复制这句话、查看最近核验或撤销本岗接入。
+
+**前序阶段**　[S3.5 首次自托管](docs/design/s35-acceptance.md) · [S3 单目标自治与验收](docs/design/s3-acceptance.md) · [S2.1 缺陷历史](docs/design/s21-acceptance.md) · [S2 持久化与冷恢复](docs/design/s2-acceptance.md) · [S1 内存验收](docs/design/s1-acceptance.md) · [架构复审与七项复现](docs/design/architecture-review.md) · [分阶段开发与验收计划](docs/design/roadmap.md)
+
+**日常指挥**　进入本机私有运行目录，打开“打开工作台.html”。首次访问会将接入凭据交给当前浏览器，该浏览器可以按站点保留它。请使用个人浏览器配置，勿分享入口文件或复制连接片段。工单中心负责批准、处置和签收。运行维护负责暂停、备份、冷重启与停止。服务健康时经此入口指挥。执行器不会自动改写源码，签收的补丁需在开发副本上应用、测试，再单独切换程序。切勿把凭据或无关历史粘进工单。
+
+**协作与授权**　先核对活动宿主版本。S4a 的“协作看板”按原工单显示进度和目标缺口，“协作收件”管理岗位与名单，“决定与知识”分别核对咨询、必需复核与引用效力。模拟竞争不占用真实设备，决定签认不会代签工单。
+
+**真实派发**　S4b 自动派发只使用已绑定的 Codex CLI。核对订阅与执行能力后，在“入口与通道”设置本机派发次数上限、期限和依据。制作、自检、独验分别预占一次，上限不代表供应商余额。重启后先在待核工单中“核对原操作”，确认原回件后再核准当前代次的上限。结果不明时保留原件，不换号重发。
+
+**验证边界**　G5、G6、E4、I2 仅按本机模拟核验。真实 Codex 另列证据。Antigravity 本机专岗已通过[真实图形会话握手](docs/design/antigravity.md)，仅核对接口与工具，未派发业务材料。未启用 ACP、rmcp、Inspector、Conformance。
+
+**查看演练**　打开[离线 HTML](docs/design/index.html)进入“首次自托管”，再到“三端接入”按入口查看能力和工具计划。页面含示例数据，不读写 Rust 账本。三端接入、插件和开源工具的采纳条件见[接入计划](docs/design/integration-plan.md)。
+
+**回溯一个 Bug**　查看[历史规则和接口](docs/design/defect-history.md)，或打开[HTML 原型](docs/design/index.html)，进入“缺陷历史”，搜索 S2-01。可演练新需求关联、旧版本上报和复发重开。
+
+**新 IDE 接入设计**　[插件与 Skill 如何协作](docs/design/plugins.md) · [给未支持 IDE 的接入向导](docs/extension-kit/workflow-ide-onboard/SKILL.md)。向导和示例位于文档目录，未安装。[本机 MCP stdio 代理](crates/workflow-host/src/bin/workflow-mcp.rs)只提供按岗读取摘要的 `workflow_summary`。代理没有派单权，不能接管现有会话。
+
+**第四版设计**　[可选并行维护](docs/design/maintenance.md) · [总体流程](docs/design/README.md) · [自治与代理](docs/design/autonomy.md) · [外部操作与容灾](docs/design/operations.md)
+
+**从这里开始**　[Rust 模块划分与迁移边界](docs/design/rust-modules.md) · [离线维护中心与交互演示](docs/design/index.html) · [78 项验收方案](docs/design/acceptance.md)
+
+第四版在设计中保留五个包，扩展到 20 个逻辑模块。新维护线按对象选择开启，默认关闭。缺陷历史使用前期发现的五个问题作为离线示例。维护中心以合成样例展示 GUI 探索、修复前后对比、独立复验与恢复。该演示不操作真实桌面、不派单、不写仓、不自动合入。
+
+## Rust 主线
+
+工程根目录的 [Cargo.toml](Cargo.toml) 管理五个库包。框架采用 Rust 2024。内存与私有 SQLite 共用工单、复核、证据和收发件事务。[单目标驱动器](crates/workflow-host/src/driver.rs)保留 S3 的验证边界。[本机宿主](crates/workflow-host/src/bootstrap/)复用同一应用服务，按 Web 批准串行调用 Codex CLI，生成候选后先自检，再按复核原号续接。空队列不调用模型。未注册系统计划任务。
+
+| 模块 | 核心职责 |
+| --- | --- |
+| [workflow-domain](crates/workflow-domain/src/) | 工单、缺陷历史、关系、调度、协作、健康、迁移与重启的纯规则 |
+| [workflow-application](crates/workflow-application/src/lib.rs) | 命令终局、逐版复核、证据、权限裁剪、收发件、未决对账、停令接管、缺陷回溯与独立确认。[协作规则](crates/workflow-application/src/team/)与[模拟通道](crates/workflow-application/src/routes.rs)分开处理 |
+| [workflow-store](crates/workflow-store/src/lib.rs) | 内存与 SQLite、提交链、备份与冷恢复、合成旧库只读比对 |
+| [workflow-adapters](crates/workflow-adapters/src/lib.rs) | 三种 IDE 的进程内模拟入口及可扩展的只读接口 |
+| [workflow-host](crates/workflow-host/src/lib.rs) | [本机入口](crates/workflow-host/src/bin/workflow.rs)、Web 指挥、[协作事务](crates/workflow-host/src/bootstrap/team.rs)、[派发上限与只读摘要](crates/workflow-host/src/bootstrap/gateway.rs)、进程管理与[跨包验证](crates/workflow-host/tests/) |
+
+**只复跑 S3 贯穿验证**　在临时副本执行 `cargo test --offline --locked -p workflow-host --test flow --test flow_properties`。进程中断测试只终止本次测试创建的子进程。合成材料、身份和时钟不授予真实权限。新增的 `proptest` 只用于测试。
+
+### 离线验证
+
+本轮使用 Rust 1.96、对应平台的链接器和 C 编译器。SQLite 随 rusqlite 编译。依赖版本见 [Cargo.lock](Cargo.lock)。初次构建如无缓存，先在获准联网时用 `cargo fetch --locked --target x86_64-pc-windows-msvc` 备齐本轮 Windows 目标的依赖。Rust 测试不需要 Python。
+
+Windows 下优先使用 [checks/verify-local.ps1](checks/verify-local.ps1) 执行发行版检查。它会打印源码位置、Git 版本和新建的独立目标目录，运行格式检查、工作区测试及严格 Clippy。每个源码副本都要单独运行，避免同名同版本的正反例复用旧二进制。下面的手工命令还包括调试版检查。
+
+~~~powershell
+$env:CARGO_TARGET_DIR = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --offline --locked -- -D warnings
+cargo test --workspace --offline --locked
+cargo test --workspace --release --offline --locked
+~~~
+
+S4 隔离检查另见 [S4a 本机 HTTP](checks/s4_web.py)、[S4b 模拟通道](checks/s4b_web.py)和 [MCP 只读代理](checks/s4_mcp.py)。[真实 Codex 检查](checks/s4_codex.py)会使用账号额度，须单独获准并核对程序摘要，不在上述离线命令内。
+
+若服务失联，请先看[失联处置与写入接管](docs/design/operator-note.md)。本机运行版一次只推进一个子项，以下为整体设计目标。
+
+## 目标工作流
+
+1. 总协调核对本次目标、授权范围和验收条件，确定唯一的任务来源。明确执行岗、可写范围与依赖。
+2. 执行岗领取任务，将可独立验证的部分分配给干净子代理。同一范围只保留一个写入负责人。
+3. 执行岗自测并固定候选版本。独立复核者先无材料自检，通过后再接收最小材料。需要操作证据时，在独立副本上另做操作复核。
+4. 退回时保留原单和反例，修订后重新复核。双线队列在交付或阻塞后可连续领取下一项，里程碑本身不终止工作线。
+5. 健康维护岗根据可核实的事件、在途状态和回执判断是否需要恢复。未决写入、已收未回和身份不明时先核对原件。健康维护不代领、代审或代签。
+6. 可选维护线接收去重后的缺陷与检查请求，按模式限定自动化范围。修复只在隔离副本形成候选，独立复验和有权合入分开办理。
+
+## Python 参考实现
+
+以下入口保留作迁移对照，Rust 主线不加载这些模块。原实现与新的内存账本没有共享运行数据。
+
+| 位置 | 能力与边界 |
+| --- | --- |
+| [三端适配器](ops/adapters/) · [协作核心](ops/kmhub/) | Codex、Claude Code、Antigravity 的本地接入代码。按连接区分运行身份，支持认领、交接、暂停、独立复核与退回。 |
+| [持续队列](ops/progress.py) · [去重登记](ops/route.py) | 两条独立的本地队列，支持依赖、排他领取、检查点、成果校验和连续领取。工作线名称是可复用的分类，不含人员和任务。 |
+| [健康策略](health/POLICIES.md) | 上下文检查、重复派发保护、断线判断、空转识别、容量和恢复建议。需要调用方提供可信状态，未接入定时器或消息发送。 |
+| [迁移与交接策略](transfer/README.md) | 核对依赖、版本、有效凭据与签收。前置凭据失效时下游转为待核，保留原记录。没有配置任何实际工作树。 |
+| [操作副本](health/op_copy.py) · [独立复核](health/clean_context.py) · [操作复核通道](health/op_wire.py) | 十阶段副本检查与两回合隔离机制。模型通道需要另行提供明确核定的客户端路径、摘要和授权。副本检查依赖可信的本地验证函数。 |
+| [离线看板](ops/board.html) | 手动载入本项目生成的协作快照。没有在线管理服务、自动刷新或旧快照。 |
+
+### 两种队列各自记账
+
+跨 IDE 交接使用协作库。持续工作线使用双线队列。每项工作只选一个权威来源，窗口、模型或负责人变化时仍以原单追踪。工具名的 `km_` 前缀保留接口兼容性，服务名为 `workflow_hub`。项目身份在未来显式初始化时随机生成。读取队列会核验本地项目标记，不能把其他项目的库当成本项目使用。
+
+## 七份角色提示词
+
+- [总协调](prompts/coordinator.md) · [执行岗](prompts/worker.md) · [健康维护](prompts/health.md)
+- [干净子代理](prompts/subagent.md) · [独立盲审](prompts/blind-review.md) · [操作复核](prompts/operation-review.md)
+- [交接与断线恢复](prompts/handoff.md)
+
+各模板的双花括号字段由新工程提供。空字段不代表授权。两回合模板只先发送第一段，自检有疑问时停止。开新进程不能证明上下文干净。模板没有注册为 IDE 自动加载的规则。
+
+## Python 参考实现的离线验证
+
+在 Python 3.12 下共通过 71 项测试。健康策略 49 项，迁移交接 12 项，离线集成 10 项。集成检查使用一次性目录、随机合成数据和进程内接口。覆盖三端配置渲染、新旧协议发现、非本项目库拒绝、复核退回、上下文污染拦截、双线交付后续领及副本回退。四处固化摘要均对应本仓源码。
+
+以下命令仅复跑离线测试。测试不会安装 IDE 配置，不启动服务器、模型或调度器。
+
+~~~powershell
+python -I -B -X utf8 -m unittest discover -s health
+python -I -B -X utf8 -m unittest discover -s transfer
+python -I -B -X utf8 -m unittest discover -s checks
+~~~
+
+**仍未启用的部分**包括多端实接、独立账号、定时触发、跨 IDE 投递和热切换。Python 参考实现不与 Rust 本机工作台共同调度。勿在源码仓库或云同步目录初始化活动账本。Git 忽略规则不会阻止云端同步。

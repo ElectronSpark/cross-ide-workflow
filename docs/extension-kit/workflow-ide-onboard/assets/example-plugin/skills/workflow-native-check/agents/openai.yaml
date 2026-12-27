@@ -1,0 +1,4 @@
+interface:
+  display_name: "IDE 原生检查示例"
+  short_description: "在指定副本中使用原生测试面板，归还绑定版本的结构化检查结果"
+  default_prompt: "使用 $workflow-native-check 将已指派的检查交给原生测试面板并核实结果。"

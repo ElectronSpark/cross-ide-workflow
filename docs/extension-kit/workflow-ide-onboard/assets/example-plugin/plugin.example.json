@@ -1,0 +1,28 @@
+{
+  "schema": "workflow.plugin/1-draft",
+  "plugin_id": "example.editor",
+  "version": "0.1.0",
+  "protocol": { "major": 1, "min_minor": 0, "max_minor": 0 },
+  "transport": "host-tools",
+  "requested_scopes": ["queue.summary.read", "checks.sandbox.run", "checks.result.submit"],
+  "capabilities": [
+    {
+      "id": "queue.summary",
+      "contract": 1,
+      "direction": "request",
+      "executor": "framework",
+      "effect": "read",
+      "requires": ["queue.summary.read"]
+    },
+    {
+      "id": "checks.run",
+      "contract": 1,
+      "direction": "pull",
+      "executor": "native",
+      "skill": "skills/workflow-native-check/SKILL.md",
+      "effect": "sandbox",
+      "requires": ["checks.sandbox.run", "checks.result.submit"],
+      "effect_lookup": false
+    }
+  ]
+}

@@ -1,0 +1,1342 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>跨 IDE 协作框架 · 设计评审</title>
+<style>
+:root{--ink:#192f3b;--muted:#556c77;--line:#d9e2e4;--paper:#fff;--bg:#f3f6f6;--sea:#006d61;--soft:#dcf3eb;--amber:#905116;--warm:#fff0d9;--blue:#3053a2;--cool:#e9eefb;--red:#ac3e37;--rose:#ffebe9}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);font:15px/1.64 system-ui,"Microsoft YaHei",sans-serif;background:var(--bg)}button,textarea,select{font:inherit;color:inherit}button,select{cursor:pointer}button,select,textarea{border:1px solid #cdd9dc;background:white;border-radius:9px;padding:8px 14px}button{font-weight:600;transition:background .12s,color .12s}button:hover{background:#f2f9f8;border-color:var(--sea)}button:focus-visible,select:focus-visible,textarea:focus-visible,a:focus-visible{outline:3px solid #d68b2b;outline-offset:3px}button:disabled{cursor:default;opacity:.45}h1,h2,h3,p{margin:0}h1{font-size:clamp(24px,3vw,33px);font-weight:720;letter-spacing:-.6px;line-height:1.4}h2{font-size:21px}h3{font-size:16px}a{color:var(--sea);text-underline-offset:4px;font-weight:600}small,.sub{font-size:13px;color:var(--muted)}.wrap{width:min(1192px,93%);margin:auto}.row,.between,.bar,.brand,.tagline{display:flex;gap:12px;align-items:center}.between,.bar{justify-content:space-between}.row,.between,.bar{flex-wrap:wrap}header{background:#122d38;color:#fff}.bar{min-height:72px;padding:14px 0}.brand{font-size:18px;font-weight:680}.brand svg{width:34px}.meta{font-size:13px;font-weight:500;color:#b5c9ce;border-left:1px solid #43606a;padding-left:15px}.badge,.pill{border-radius:6px;font-size:12px;font-weight:650;padding:3px 9px;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}.badge{color:#9cebce;border:1px solid #386362;background:#1a4047}.export{font-size:14px;color:#e5ffff;background:transparent;border-color:#52717a}.export:hover{background:#28515c;border-color:#aecaca}.lede{padding:26px 0 20px}.lede p{color:var(--muted);margin-top:6px}.steps{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:0 0 18px}.steps button{display:flex;align-items:center;gap:12px;position:relative;padding:16px;background:#fff;text-align:left;border:1px solid var(--line);border-radius:12px}.steps button:hover{border-color:#559a8b}.steps .num{font:600 13px/1.5 ui-monospace,monospace;display:grid;place-items:center;min-width:34px;height:34px;border-radius:9px;color:#45606b;background:var(--bg)}.steps strong,.steps small{display:block}.steps small{font-weight:400}.steps button[aria-pressed=true]{background:#e2f4ee;border-color:#27907c;box-shadow:inset 0 0 0 1px #27907c;color:#075c52}.steps button[aria-pressed=true] .num,.primary{background:var(--sea);color:#fff;border-color:var(--sea)}.primary:hover{background:#045c52}.panel,.foot{background:var(--paper);border-radius:16px;border:1px solid var(--line);overflow:hidden}.pad{padding:22px 24px}.phead{border-bottom:1px solid var(--line)}.phead p{margin-top:3px;color:var(--muted);font-size:14px}.links{font-size:14px}.cool{background:var(--cool);color:var(--blue)}.good{background:var(--soft);color:var(--sea)}.risk{background:var(--warm);color:var(--amber)}.bad{background:var(--rose);color:var(--red)}.plain{background:#e9eef1;color:#48616f}.board{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.col{background:var(--bg);border-radius:11px;padding:13px;min-width:0}.col .cap{display:flex;align-items:center;gap:8px;font-weight:650;font-size:14px;margin-bottom:12px}.dot{width:9px;height:9px;border-radius:3px;display:inline-block;background:#93a7af}.dot.c1{background:#4779dd}.dot.c2{background:#d19649}.dot.c3{background:#158975}.card{display:block;text-align:left;width:100%;padding:14px;border-color:var(--line);box-shadow:0 2px 4px #203c4610;min-height:136px}.card[aria-pressed=true]{border-color:#178775;box-shadow:inset 0 0 0 1px #178775;background:#f7fffc}.card b,.card small{display:block;margin-top:9px}.card small{font-weight:400}.empty{display:grid;font-size:13px;color:var(--muted);min-height:136px;border:1px dashed #c5d4d8;border-radius:9px;place-items:center}.detail{margin-top:18px;background:#f6faf9;border-left:3px solid #217f70;border-radius:4px 10px 10px 4px;padding:17px 20px}.detail p{margin-top:6px;font-size:14px}.detail b{color:#13594f}.detail.risk{background:#fff8ed;border-color:#bd772e;color:var(--ink)}.detail.risk b{color:var(--amber)}.inline{font-size:13px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}.inline button{padding:5px 10px;font-size:13px}.inline button[aria-pressed=true]{background:var(--ink);color:white;border-color:var(--ink)}.track{display:flex;gap:7px;align-items:center;flex-wrap:wrap;font-size:13px;margin:9px 0}.track .stage{display:flex;align-items:center;gap:6px}.stage+.stage:before{content:'→';color:#79939d}.split{display:grid;grid-template-columns:minmax(240px,.8fr) minmax(0,1.6fr);gap:24px}.tools{display:grid;gap:13px;align-content:start;background:#f5f8f9;border-radius:12px;padding:18px}.tools label{font-size:14px;font-weight:600;display:block}.tools select{display:block;margin-top:5px;width:100%;font-weight:400;padding:8px}.tools .check{display:flex;align-items:center;gap:8px}.check input{accent-color:var(--sea);width:16px;height:16px}.output{align-self:center;min-width:0}.nodes{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:16px}.node{background:white;border:1px solid var(--line);padding:16px;border-radius:12px}.node strong,.node small{display:block;margin:5px 0}.node strong{font-size:17px}.node small{line-height:1.5}.rail{display:flex;align-items:stretch;margin-top:19px}.rail button{border-radius:0;border-right:0;flex:1;padding:12px 5px;background:#f4f8f8;font-size:14px}.rail button:first-child{border-radius:9px 0 0 9px}.rail button:last-child{border-radius:0 9px 9px 0;border-right:1px solid var(--line)}.rail .here{color:white;background:var(--sea);border-color:var(--sea)}.rail .past{background:var(--soft);color:var(--sea)}.rail small{display:block;font:12px monospace;color:inherit;margin-bottom:6px}.navstep{font-size:14px;margin-top:17px}.foot{padding:19px 24px;margin-top:16px}.foot textarea{resize:vertical;display:block;min-height:66px;width:100%;margin-top:11px;font-size:14px}.foot select{padding:5px 9px;font-size:13px}.footnote{padding:18px 0 30px;color:var(--muted);font-size:13px}.toast{font-size:13px;color:var(--sea);margin-top:7px}.toast:empty{display:none}.cover{margin-top:2px;font-size:13px}.meter{display:flex;gap:4px;margin-top:7px}.meter span{flex:1;height:5px;border-radius:4px;background:#d6e1e4}.meter .on{background:#1b907a}
+@media(max-width:940px){.steps{grid-template-columns:repeat(2,1fr)}.board{grid-template-columns:repeat(2,1fr)}.split{grid-template-columns:1fr;gap:15px}.tools{grid-template-columns:1fr 1fr}.meta{display:none}.pad,.foot{padding:18px}.lede{padding-top:19px}.node{padding:12px}}
+@media(max-width:600px){.wrap{width:92%}.bar{gap:6px}.brand{font-size:16px}.bar .badge{display:none}.export{padding:6px 9px;font-size:13px}.steps,.board{gap:7px}.steps button{padding:10px;gap:7px;font-size:14px}.steps small{display:none}.steps .num{min-width:26px;height:26px}.tools{grid-template-columns:1fr}.col{padding:8px}.card{padding:9px;font-size:13px;min-height:145px}.card .between{gap:4px}.card small{font-size:12px}.empty{min-height:145px}.pad,.foot{padding:14px}.nodes{grid-template-columns:1fr;gap:8px}.node{display:grid;grid-template-columns:1fr auto;align-items:center;padding:8px 12px}.node strong{font-size:15px}.node small{grid-column:1/-1;margin:0}.node .pill{grid-column:2;grid-row:1}.rail{display:grid;grid-template-columns:repeat(3,1fr);gap:4px}.rail button{border:1px solid var(--line);border-radius:8px!important}.detail{padding:13px}.lede p{font-size:14px}.inline{gap:5px}.footnote{gap:5px}.cover{display:none}}
+@media print{header,.foot,.footnote,.navstep{display:none}.steps button:not([aria-pressed=true]){display:none}.panel{break-inside:avoid}body{background:#fff}.split{display:block}.tools{display:flex;flex-wrap:wrap}}
+
+.zone{display:flex;gap:27px;align-items:center;box-shadow:inset 0 -1px #31505b}.zone button{font-size:14px;background:transparent;color:#c6d8dd;padding:9px 4px 12px;border:none;border-bottom:3px solid transparent;border-radius:0}.zone button[aria-pressed=true]{color:#a8f1d5;border-color:#86dfc0}.zone button:hover{color:white}.zone button span{margin-left:8px;font:12px ui-monospace,monospace;color:inherit;opacity:.85}
+[hidden]{display:none!important}.cover{min-width:155px}.meter{gap:2px}.lede{padding:20px 0 17px}.steps button{padding:13px}.steps{margin-bottom:15px}.phead{padding-top:16px;padding-bottom:16px}.sim{display:grid;grid-template-columns:minmax(230px,31%) minmax(0,1fr);gap:25px}
+.sim .tools{display:flex;flex-direction:column;justify-content:flex-start;padding:18px 20px;gap:13px}.sim select,.tools select{min-width:0;max-width:100%;text-overflow:ellipsis}.flow{display:grid;grid-template-columns:1fr 24px 1fr 24px 1fr;align-items:center;margin-top:14px}.flow section{display:grid;gap:6px;background:#f4f7f8;border:1px solid #e2e9ec;border-radius:10px;padding:14px;align-self:stretch;align-content:center}.flow section:last-child{background:var(--soft);border-color:#bce3d9;color:#055b50}.flow section.warn{background:#fff5e4;border-color:#f6dbb2;color:#844400}.arr{text-align:center;color:#6d838b;font-size:18px}.flow b{font-size:16px}.eyebrow{font-weight:650;color:var(--sea);font-size:13px}.trace{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding-top:12px}.jump{padding:5px 10px;border-color:#b9ded5;font-size:13px;color:var(--sea)}.output .detail{margin-top:14px}.focusbox{padding:19px 21px;background:#f4f8f8;border-radius:12px;min-width:0}.focusbox code{display:block;padding:12px 14px;border-radius:9px;overflow-wrap:anywhere;color:#aff4da;background:#173643;font:14px/1.6 Consolas,monospace;margin:10px 0}.focusbox p{margin-top:9px;font-size:14px}.focusbox h3{font-size:19px}.packs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:15px}.packs button,.modgrid button,.casebar button{font-size:13px;padding:7px 11px;border:1px solid var(--line)}.packs button[aria-pressed=true],.modgrid button[aria-pressed=true],.casebar button[aria-pressed=true]{background:var(--sea);border-color:var(--sea);color:white}.packs button b{font:12px monospace;display:block}.modsplit{display:grid;grid-template-columns:minmax(340px,42%) minmax(0,1fr);gap:20px}.modgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}.modgrid button{padding:8px 3px}.modgrid small{display:block;font:11px/1.7 Consolas,monospace;color:inherit;opacity:.87}.cases{border-top:1px solid var(--line);margin-top:13px}.casebar{display:flex;gap:6px;flex-wrap:wrap}.query{flex:1;min-width:200px;max-width:100%;font:inherit;font-size:14px;line-height:1.7;border:1px solid #b9caca;padding:7px 12px;border-radius:9px}.cases details{border-bottom:1px solid var(--line)}.cases details[open]{background:#f6faf9}.cases summary{padding:12px;cursor:pointer;list-style:none;display:flex;align-items:baseline;gap:13px;font-size:14px}.cases summary::-webkit-details-marker{display:none}.cases summary:after{content:'＋';margin-left:auto;color:var(--sea);font-weight:700}.cases details[open] summary:after{content:'−'}.cases details p{padding:0 18px 15px 66px;font-size:14px}.cases details p b{color:var(--sea);margin-right:8px}.cases small{display:block;padding:19px}.counttxt{font-weight:600;color:var(--muted);font-size:13px}.foot{margin-top:14px}.foot textarea{min-height:55px}.modsummary{margin-bottom:14px;line-height:1.5}
+@media(max-width:940px){.sim,.modsplit{grid-template-columns:1fr}.sim .tools{display:grid;grid-template-columns:1fr 1fr}.sim .tools .sub{grid-column:1/-1}.zone{gap:18px}.flow b{font-size:15px}.modgrid button{font-size:14px}.modsplit{gap:12px}}
+@media(max-width:600px){.zone{display:grid;grid-template-columns:repeat(4,1fr);gap:0}.zone button{font-size:13px;padding:8px 0 10px}.zone button span{display:none}.steps button{padding:10px 7px;font-size:13px}.sim{gap:12px}.sim .tools,.modgrid{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.sim .tools{padding:11px;display:flex}.sim label{min-width:0}.flow{grid-template-columns:1fr 13px 1fr 13px 1fr}.flow section{padding:8px 6px}.flow b{font-size:13px}.flow small{font-size:11px}.arr{font-size:12px}.cases summary{padding:11px 4px;gap:7px}.cases details p{padding:0 12px 13px}.casebar button{padding:6px 9px}.focusbox{padding:14px}.packs{gap:6px}.packs button{flex:auto}.foot .row{gap:7px}.inline button{padding:5px 7px}.foot select{max-width:100%}.modgrid{grid-template-columns:repeat(3,minmax(0,1fr))}.modgrid button{font-size:12px}.modgrid small{font-size:10px}}
+@media print{.zone,.jump,.foot,.casebar,.query{display:none}.cases details{break-inside:avoid}}
+
+
+/* 第四版 · 离线维护演示 */
+.zone{flex-wrap:wrap}
+.modes{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px;padding:5px;border-radius:12px;background:#eef3f4;margin-bottom:16px}
+.modes button{color:var(--muted);font-size:14px;min-height:42px;background:transparent;border:1px solid transparent;padding:7px 5px}
+.modes button[aria-pressed=true]{color:#fff;background:var(--sea);box-shadow:0 2px 4px #1736371f}
+.modes button:first-child[aria-pressed=true]{background:#354d5c}
+.mbase{display:grid;grid-template-columns:minmax(220px,29%) minmax(0,1fr);gap:22px;align-items:start}
+.mtools{background:#f5f8f9;border:1px solid #e6edef;border-radius:13px;padding:16px;display:grid;gap:12px;min-width:0}
+.mtools label,.mchoices label{display:block;min-width:0;font-size:13px;font-weight:620}
+.mtools select,.mchoices select{display:block;width:100%;font-size:14px;font-weight:400;margin-top:4px;max-width:100%;min-width:0;text-overflow:ellipsis;padding:8px}
+.mtools .primary{font-size:14px}.mtools p{font-size:13px;color:var(--muted)}
+.mchoices{display:flex;flex-wrap:wrap;gap:12px;margin-bottom:14px}.mchoices label{flex:1 1 170px}
+.mactive{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;background:#f3f6f7;border-radius:10px;padding:10px 14px;margin-bottom:15px}
+.mactive .row{font-size:13px;gap:9px}.mactive button,.mctrl button{font-size:13px;padding:6px 10px}
+.mctrl{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:12px}.mctrl .primary{padding:8px 15px}
+.mctrl button:last-child:not(.primary){margin-left:auto}
+.mstat{padding:12px 14px;background:#f5f8f9;border-radius:9px;min-width:0}
+.mstat small{font-size:12px;display:block;line-height:1.5}.mstat b{display:block;font-size:17px;margin:2px 0;color:var(--ink)}.mstats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.mtext{font-size:14px;line-height:1.65}.mtext p{margin-top:7px}
+.mrail{border:1px solid var(--line);border-radius:12px;overflow:hidden;background:#fff;margin:13px 0}
+.mlane{display:grid;grid-template-columns:105px repeat(4,1fr);padding:14px;gap:8px;align-items:center;font-size:13px}
+.mlane+.mlane{border-top:1px solid var(--line)}.mlane strong{font-size:14px}
+.mlane span{text-align:center;font-weight:600;border-radius:6px;background:#eff3f5;color:#576e76;padding:7px 2px;position:relative}
+.mlane .yes{background:#ddf4ed;color:#006452}.mlane .stepnow{background:var(--cool);color:var(--blue)}.mlane .halt{background:var(--warm);color:var(--amber)}
+.mbadge{font-size:12px;text-transform:uppercase;font-weight:650;color:var(--sea)}
+.mcard{min-width:0}.mcard .detail{margin-top:10px}.mcard .detail p{font-size:13px}
+.mlog{margin:0;padding:0;list-style:none;display:grid;gap:6px}
+.mlog li{display:grid;grid-template-columns:30px 1fr;gap:7px;align-items:start;font-size:13px;padding:8px;border-radius:8px;background:#f5f8f9}
+.mlog li b{font:600 12px/1.8 ui-monospace,monospace;color:var(--muted)}.mlog li.on{background:#dcf3ed;color:#09564b}.mlog li.problem{background:#fff1e0;color:#81461d}
+.mlog li.later{background:white;color:#61727c;border:1px dashed #dae2e4;padding:7px}
+.mshot{border:1px solid #d3e0e4;border-radius:12px;overflow:hidden;background:#edf2f4;min-width:0}
+.browserbar{display:flex;gap:5px;background:#dae5e8;align-items:center;padding:7px 11px}.browserbar i{display:block;background:#9aadb7;border-radius:50%;width:7px;height:7px}.browserbar small{margin-left:8px;font:12px/1.55 ui-monospace,monospace;color:#45616b}
+.mstage{display:grid;place-items:center;padding:16px;background-image:radial-gradient(#cfdddf 1px,transparent 1px);background-size:12px 12px;min-height:192px}
+.mwindow{width:min(100%,340px);background:white;padding:14px;box-shadow:0 3px 12px #38566117;border-radius:9px;overflow:hidden;min-width:0}
+.mwindow .micro{font-size:12px;padding:6px 0;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #e1e8ea;gap:5px}
+.mwindow .micro:last-child{border-bottom:none}.micro .pill{font-size:11px;padding:1px 6px}
+.mwindow .mock{display:inline-block;color:white;background:#116c61;padding:5px 10px;border-radius:5px;font-size:12px;white-space:nowrap;font-weight:600}
+.mwindow .wrong{border:2px solid #c05548;background:#fff0ee;color:#933a30}
+.mwindow .hit{outline:3px solid #e6a337;outline-offset:2px}
+.mwindow .viewport{padding:10px 7px;width:min(174px,100%);overflow:hidden;font-size:13px;border:1px dashed #7292aa;border-radius:6px;margin:10px auto 0}
+.viewport .row{gap:7px}.viewport.cut .row{flex-wrap:nowrap;width:max-content}.viewport.cut{border-right:3px solid #c05548}
+.mwindow code{font:12px/1.7 ui-monospace,monospace;display:block;padding:5px 8px;background:#f1f6f7;margin-top:8px;border-radius:5px}
+.mwindow code.danger{color:#933a30;background:#fff0ee}
+.mshot>small{background:#fff;display:block;padding:9px 12px;border-top:1px solid var(--line);font-size:12px}
+.mgrid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;align-items:start}.msides{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,1fr);gap:20px;align-items:start}
+.mcap{display:flex;justify-content:space-between;align-items:center;margin-bottom:9px;gap:6px;flex-wrap:wrap}
+.mlinks{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:13px}
+.mlinks small{margin-right:5px}.mlinks .jump{font-size:12px;padding:4px 9px}
+.mlinks .jump:first-of-type{background:#edf8f4;border-color:#a1cfc3}
+.msummary{font-size:13px;border-top:1px solid var(--line);margin-top:14px;padding-top:11px;color:var(--muted)}
+.msignal{display:inline-block;vertical-align:middle;width:7px;height:7px;border-radius:100%;background:currentColor;margin-right:4px}
+@media(max-width:940px){.mbase{grid-template-columns:minmax(180px,31%) minmax(0,1fr);gap:15px}.mlane{grid-template-columns:repeat(4,minmax(0,1fr));padding:10px;gap:5px;font-size:12px}.mlane strong{grid-column:1/-1}.mstage{padding:12px}.msides{gap:12px}.mstats{gap:6px}.mstat{padding:10px}.mstat b{font-size:15px}}
+@media(max-width:740px){.mbase,.mgrid,.msides{grid-template-columns:minmax(0,1fr);gap:14px}.mtools{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;padding:12px}.mtools .primary,.mtools p{grid-column:1/-1}.modes{gap:1px;padding:3px}.modes button{font-size:12px;padding:4px 2px}.mctrl button:last-child:not(.primary){margin-left:0}.mstats{grid-template-columns:repeat(2,1fr)}.mstats .mstat:last-child:nth-child(odd){grid-column:1/-1}.mchoices label{flex-basis:140px}}
+@media(max-width:600px){.mtools{grid-template-columns:minmax(0,1fr)}.modes{grid-template-columns:repeat(3,minmax(0,1fr))}.modes button{font-size:13px;min-height:35px}.mlane span{padding:5px 1px}.mstage{padding:8px}.mwindow{padding:10px}.mactive{padding:9px}.mtext{font-size:13px}.mcard .detail{padding:12px}.mchoices{gap:6px}.mchoices label{flex-basis:160px}}
+@media(max-width:365px){.steps button{font-size:12px}.mstats .mstat{padding:8px}.mlane{padding:7px;font-size:11px}}
+
+.mhistory{border-top:1px solid var(--line);padding-top:13px;margin-top:15px}
+.mhistory summary{cursor:pointer;font-weight:650;font-size:14px;color:var(--sea)}
+.mhistory p{margin:10px 0}.mhistory .mcap{padding:8px 0;border-bottom:1px solid #e3ebeb}
+.mhistory .mstats{margin-top:14px}.mhistory .mcap .sub{margin-right:auto}
+
+/* S2.1 · 真实缺陷只读，演练记录独立保存在本页。 */
+.hfilter{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:16px}
+.hfilter .query{min-width:min(230px,100%);flex:1 1 240px}
+.hfilter select,.hfilter button,.hctrl button{font-size:14px;padding:8px 12px}
+.hfilter .query:focus-visible{outline:3px solid #d68b2b;outline-offset:2px}
+.history{display:grid;grid-template-columns:minmax(235px,29%) minmax(0,1fr);gap:24px;align-items:start;font-size:14px;overflow-wrap:anywhere}
+.hlist{display:grid;gap:8px}
+.hlist button{padding:12px 14px;text-align:left;border-color:var(--line);min-width:0}
+.hlist button[aria-pressed=true]{background:#edf9f5;border-color:#218371;box-shadow:inset 3px 0 #218371}
+.hlist .between{gap:6px;margin-bottom:4px;font-size:13px;color:var(--muted);font-weight:500}
+.hlist b,.hdetail code,.hlog code{font:600 13px/1.5 Consolas,monospace;color:var(--sea)}
+.hdetail{min-width:0;scroll-margin-top:12px}
+.hdetail h3{font-size:19px;line-height:1.45;text-wrap:balance}
+.hdetail .mcap{margin-bottom:12px}
+.hctrl{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:12px}
+.hpath{list-style:none;padding:0 0 0 7px;margin:19px 0}
+.hpath li{position:relative;padding:0 0 13px 21px;border-left:2px solid #cce3df}
+.hpath li:last-child{border-color:transparent;padding-bottom:0}
+.hpath li:before{content:'';width:9px;height:9px;background:#fff;border:2px solid var(--sea);border-radius:50%;position:absolute;left:-7.5px;top:5px}
+.hpath li:last-child:before{background:var(--sea)}
+.hpath strong{color:#125b50;margin-right:10px}
+.hguard{background:#f3f7f8;padding:12px 15px;border-radius:10px}
+.hguard .between{gap:4px 12px}.hguard p{margin-top:5px}
+.hguard a{display:block;margin-top:5px;font:13px/1.55 Consolas,monospace}
+.hform{margin-top:15px}.hform .mchoices{margin-bottom:8px}
+.hform .detail{margin-top:12px;padding:12px 15px}
+.hlog{padding:0;margin:8px 0 0;list-style:none}
+.hlog li{border-top:1px solid var(--line);padding:10px 0}
+.hlog .between{gap:6px}.hlog small{display:block;margin-top:3px}
+.hdetail .msummary{font-size:14px}.hdetail .msummary button{margin:4px 5px 0 0}
+@media(max-width:780px){
+ .zone{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0}
+ .zone button{padding:10px 0;font-size:14px}
+ .history{grid-template-columns:minmax(0,1fr);gap:16px}
+ .hlist{grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+ .hlist button{padding:9px 12px}.hlist .between{margin-bottom:2px}
+ .hdetail{border-top:1px solid var(--line);padding-top:15px}
+ .hform .mchoices label{min-width:min(160px,100%)}
+}
+@media(max-width:520px){
+ .hlist{grid-template-columns:minmax(0,1fr)}.hlist button{display:flex;gap:9px;align-items:baseline;padding:8px 10px}
+ .hlist .between{margin:0;flex-shrink:0}.hlist .between small{display:none}
+ .hfilter{gap:7px;margin-bottom:10px}.hfilter select,.hfilter button{padding:7px}
+ .hfilter .query{flex-basis:100%}.hfilter .counttxt{margin-left:auto}
+ .hdetail h3{font-size:17px}.hctrl button{font-size:13px;padding:7px 10px}
+ .hform .mchoices label{flex-basis:100%}.hpath li{padding-left:15px}
+}
+@media(max-width:365px){.hdetail h3{font-size:16px}.hdetail .mlinks small{flex-basis:100%}}
+@media print{.hlist,.hfilter,.hctrl{display:none}.history{display:block}}
+
+/* 独立的 S3 合成场景和后续接入计划。 */
+.zone{justify-content:space-between;gap:6px}
+.steps.short{grid-template-columns:repeat(auto-fit,minmax(min(200px,100%),1fr))}
+.journey{font-size:14px;overflow-wrap:anywhere}
+.journey h3{font-size:17px;line-height:1.5}
+.journey .detail{margin-top:14px;padding:14px 17px}
+.journey .mactive{margin-bottom:13px}
+.journey .mactive b{font-size:14px}
+.journey .mctrl button:last-child{margin-left:0}
+.journey button:disabled{opacity:.65}
+.gateway code{font:13px/1.6 Consolas,monospace;overflow-wrap:anywhere}
+.tickets{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.ticket{padding:14px;border:1px solid var(--line);border-radius:12px}
+.ticket .between{gap:5px}
+.ticket p{margin:8px 0 2px}
+.ticket small,.ticket strong{display:block}
+.ticket .mctrl{margin-top:10px}
+.ticket strong{font-size:15px}
+.ticket.ready{border-color:#a5d7ca;background:#f3fcf8}
+.ticket.wait{background:#f7f9fa}
+.tickets.dual{grid-template-columns:repeat(2,minmax(0,1fr))}
+.journey .mchoices{margin:0;flex:1 1 290px}
+.journey select{width:auto;margin:0}
+.receipt{margin-top:14px}
+.receipt button{text-align:left;display:grid;gap:4px;padding:11px 14px}
+.receipt button small{font-weight:400}
+.receipt button:hover{border-color:var(--sea)}
+.receipt .complete{background:#edf8f4;color:#125e51;border-color:#a5d7ca}
+.gateway{display:grid;grid-template-columns:minmax(230px,28%) minmax(0,1fr);gap:20px;font-size:14px;overflow-wrap:anywhere}
+.gateway .mtools{align-self:start}
+.gateway .mtools button{text-align:left;font-size:14px}
+.gateway .mtools button[aria-pressed=true]{background:var(--sea);color:white;border-color:var(--sea)}
+.gateway .mtools .sub{font-weight:400}
+.gateway .mtools button[aria-pressed=true] .sub{color:white}
+.gateway .mtools label{min-width:0}
+.gateway .mtools code,.gateway .mtools span{display:block}
+.gateway .mtools code{font-size:13px;color:#006453}
+.capabilities{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin-top:13px}
+.capabilities button{text-align:left;min-width:0;font-size:14px;padding:9px 11px;line-height:1.5}
+.capabilities button[aria-pressed=true]{color:var(--sea);background:#edf8f4;border-color:#21917d}
+.capabilities button code{display:block;font-size:12px;font-weight:400}
+.gateway .detail{padding:12px 15px;margin-top:12px}
+.gateway .hpath{margin-bottom:0}
+.gateway .hpath li:last-child{padding-bottom:0}
+@media(max-width:1100px){
+ .zone{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:0}
+ .zone button{padding:8px 0}
+ .capabilities{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media(max-width:740px){
+ .gateway,.tickets,.tickets.dual{grid-template-columns:minmax(0,1fr);gap:9px}
+ .gateway .mtools,.steps.short{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .gateway .mtools label,.gateway .mtools p{grid-column:1/-1}
+ .steps.short button{padding:9px;gap:7px}
+ .steps.short button:only-child,.steps.short button:last-child:nth-child(odd){grid-column:1/-1}
+ .journey .mactive{padding:10px}
+ .journey .ticket,.journey .detail,.gateway .detail{padding:11px 12px}
+ .journey .ticket p{margin:4px 0 0}
+ .journey select{width:100%}
+ .journey .mactive .row{gap:6px}
+ .receipt button{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;padding:9px 12px}
+ .zone button span{display:none}
+ .zone button{font-size:13px}
+}
+@media(max-width:400px){
+ .zone button,.steps.short button{font-size:12px}
+ .steps.short .num{display:none}
+ .capabilities button{padding:7px}
+ .capabilities button code{font-size:11px}
+ .zone button{letter-spacing:-.35px}
+}
+@media print{.zone{display:none}.ticket,.gateway,.journey .detail{break-inside:avoid}}
+</style>
+</head>
+<body>
+<header><div class="wrap bar"><div class="brand"><svg viewBox="0 0 36 36" fill="none" aria-hidden="true"><path d="M3 10 18 2l15 8-15 8z" fill="#95EBD3"/><path d="m3 18 15 8 15-8M3 26l15 8 15-8" stroke="#95EBD3" stroke-width="3.2" stroke-linejoin="round"/></svg>跨 IDE 协作框架 <span class="meta">第四版 · S3.5</span></div><div class="row"><span class="badge">仅离线演示</span><button class="export" id="export">导出反馈 <span id="count">0</span> ↓</button></div></div><nav id="zones" class="zone wrap" aria-label="设计分区"></nav></header>
+<main class="wrap">
+<div class="between lede"><div><h1 id="headline">跨 IDE 协作框架</h1><p id="standfirst">离线设计预览</p></div><div class="cover" id="cover"></div></div>
+<nav class="steps" aria-label="选择设计场景" id="nav"></nav>
+<section class="panel" aria-labelledby="title"><div class="between pad phead"><div><h2 id="title"></h2><p id="intro"></p></div><a class="links" id="spec" target="_blank" rel="noopener noreferrer">查看专题设计 ↗</a></div>
+<div id="demo" class="pad"></div></section>
+<section class="foot" aria-label="逐项反馈"><div class="between"><div class="row"><h3>设计反馈</h3><select aria-label="反馈主题" id="topic"></select><select aria-label="评审意见" id="vote"><option>未评议</option><option>建议采用</option><option>需要调整</option><option>暂缓</option></select></div><span class="sub">仅保留在当前页面，刷新前请导出 JSON</span></div><textarea rows="2" id="note" aria-label="意见详情" placeholder="哪些规则符合你的习惯？哪些情况需要例外？"></textarea><p id="tip" class="toast" role="status"></p></section>
+<footer class="between footnote"><span>离线原型 · 不连接控制台、账本或 IDE，不授予权限</span><div class="row"><a href="s35-acceptance.md" target="_blank" rel="noopener noreferrer">S3.5 验收记录 ↗</a><a href="s3-acceptance.md" target="_blank" rel="noopener noreferrer">S3 验收记录 ↗</a><a href="roadmap.md" target="_blank" rel="noopener noreferrer">开发阶段 ↗</a><a href="integration-plan.md" target="_blank" rel="noopener noreferrer">三端接入与开源计划 ↗</a><a href="README.md" target="_blank" rel="noopener noreferrer">总体架构 ↗</a><a href="acceptance.md" target="_blank" rel="noopener noreferrer" id="checkLink">验收场景 ↗</a></div></footer>
+</main>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const pages=[
+ ['工单看板','目标、责任与证据','一张工单，多次办理','选择卡片查看责任、依据和接续条件。拖动不能跳过验收。','work-items',['任务管理']],
+ ['调度与资源','优先级、占用与抢占','谁可以要求让出席位？','假设仅有一个冲突席位，当前由 P3 执行岗持有，挑战者已排在可竞争队首。','scheduling',['优先级','抢占','资源占用']],
+ ['分发与决定','收件、委托与汇总','多人知道，谁来办理？','收件人如何选、需要几份结果以及谁有决定权，分别核对。','communications',['多播与组播','决策与请求']],
+ ['迁移与重启','验证、交权与回退','写入权怎样安全交接？','分步预演交权，观察故障发生在提交之前和之后有何区别。','continuity',['迁移子系统','协作框架热重启']]
+];
+const checks=[["A1","两个旧入口同时登记和领取同一来源，原工作线忙","同一原号，一份有效办理权。另一独立来源也已收件"],["A2","两端在相同行版本拖向不同列，败者重试旧命令","仅一次有效变更，显示冲突与最新状态。手动拖至完成不能跳过验收"],["A3","保存检查点后阻塞两次，尝试复用前次解除凭据","检查点仍可核验。旧凭据失效，不跨次解锁"],["A4","第一版退回，第二版修订通过，重放第一版意见","两版摘要、反例、独立主体与判断均可查。迟到件不能更改第二版"],["A5","自测与独验之间改动文件，或同一证据被标为两种不同审查","只承认已冻结的候选及明确的证据类型。漂移需核对，缺证不能签收"],["A6","重复保存同一结果，或在两份旧结果间来回切换","活动时间可变，实质进展时间不被刷新。重复故障只保留一个未解决问题"],["B1","显式名单与组成员重叠，一人离组，一人迟入组","按原岗位去重，新增人员不获旧件，离组后拒绝取件，不缩小必需人数"],["B2","两岗竞争领取，胜者部分资源申请失败","只有一份预留，补偿未结前无人开工。重开竞争有单独依据"],["B3","首轮暴露作者历史、复核者也是制作者或操作席复用盲审者","不发材料，留下冲突类别。修订另用合格干净上下文"],["B4","下放超出范围、重复向上提问、撤销后迟到回复","越权不生效，用户仅见一个归并问题，旧答复不改变新决定"],["B5","咨询达到多数但必需操作复核缺席或退回","缺席待核，退回保留反例。补证与修订走不同路径"],["B6","两条线同时断流，一端未加载，另一端有在途子代理","共因只诊断一次。先核对原绑定和在途，未加载不算空闲。恢复后两线各自交付并续领，无重复派发"],["C1","后台项长时间等待，新紧急项未获特别授权","老化只影响顺序，未授权的最高级请求被拒"],["C2","高优先级依赖低优先级，另注入环路和连续小额插队","依赖临时提序，解除后恢复。成环被阻断，达到越过上限后同池保留容量"],["C3","同一设备两个别名、目录父子冲突和容量并发竞争","不重复计量或超卖。无冲突工作线仍可申请"],["C4","真实观测过期，受控设备释放回执丢失","关联池停止准入，保留未明占用，不自动降级假装可用"],["C5","让出时处于提交中、复核中或非幂等调用结果未知","未让出。安全点确认后才可另授，旧租约迟到写入无效"],["C6","恢复被抢占项并重放旧计费结果","新尝试沿原单检查点继续。并发数正确，每笔已确认消耗只结算一次"],["D1","一个目标下重复建单、取消子项、跨迭代带出后关闭父项","缺口仍显示，目标覆盖去重，未满足集成条件不得关父项"],["D2","样本含暂存与未暂存差异、未跟踪、忽略、二进制、重命名和外部证据。分别选择干净复制和局部迁移，途中断开再续传","干净副本无来源数据、绑定或授权。局部迁移的对象总数守恒，已核块不重复落地。缺必需项、路径冲突或未知类别时禁止切换"],["D3","交接负责人尝试签收，或前置凭据在下游领取后失效","职责冲突被拒，下游进入冲突且保留原进度，不影响无依赖批次"],["D4","分别模拟跨工程转入时签收失联，以及整库离线搬迁后产生增量并要求回退","前者保持原项冻结，复用映射核对双方回执。后者先核新增动作与补齐差异，无法逆转则保持待核。禁止直接恢复旧库覆盖"],["D5","已签收交接项但未通过观察，接续检查重复运行","迁移工单仍未交付。提醒按原领取和检查点去重，重启后也不能重发"],["E1","候选追赶时源端继续写，候选表结构不兼容。另在副本中途打断格式转换","不交权，原生效进程保持唯一。从一致点继续转换并核验，重新准备后从最终水位比对"],["E2","提交交权前后分别模拟崩溃，重复提交原操作","交权前仍为原实例，交权后仅新实例有效。恢复先查原号，代次只增一次"],["E3","热重启与迁移同时请求交权，在停写时下达停令","交权串行且复核水位。停令持续有效，任何进程均不能自行复工"],["E4","对端已执行但本端未收到确认，旧代次又回传","原结果归档待核。确认前不重发，确认后一次入账，跨代不生成新收件分支"],["E5","重启后模拟者尝试沿用旧实例、旧任期、旧租约，或账本不可读","每个条件分别拒绝写入。无法证明唯一归属时只保留待核与只读能力"],["F1","空队列领取后丢失响应。新单入队，再跨端重放原命令","原号只返回已记录的无可领项结果与当时等待依据。新单仍就绪，条件变化后用新号领取一次"],["F2","失联重连后分别重放已成功、确证未受理或完整回滚、提交或外部效果未明的命令","旧成功按当前查阅权只读返回，不恢复旧写权。仅无在途效果的临时失败可原号重试。未决只查原号对账，同号异义或冒用均拒绝"],["F3","取消某必需条款最后一张有效工单，连续两次扫描缺口","覆盖回退，父项不能关闭。允许补单时只建一张关联替代单，缺授权时只提一次待决请求。补单未验收前条款仍未完成"],["F4","两端基于同一目标版改条款，胜方提交后、派生任务前下达停令","仅一版生效，另一端收到差异。旧版计划失效，停令范围内无新增派发。解停后按最新版本重算"],["F5","同一验收条款的同一反例跨五个修订重复出现，另重放旧意见","每次有效复现只计一次，换版不清零。按本轮阈值依次由原作者修正、换方案、独立诊断、重新规划，再失败只升级一次"],["F6","同一次停滞已提示后换检查点、换会话并重启。另测无唤醒能力的端","原单原岗同次停滞最多提示一次。只有可核验进展才结束本次停滞。无能力时显示待取件或待核，不新开会话，不计恢复"],["G1","子代理受限启动，分别正常交回、取消、父岗失联后迟到交回","正常结果由持票岗核收一次。取消或失去归属时停止新动作，迟到件待核。核清在途和释放后才回收，无孤儿写权"],["G2","所有可选独验主体均参与过制作或存在席位冲突，再给同一主体换 IDE","保持待独验，合并报告资格缺口。不得自验、减席或静默通过。补入合格独立主体后才发本版材料"],["G3","切换执行会话时漏交检查点，盲审上下文另混入作者讨论或旧结论","交接缺项时暂停接续。污染席位隔离，结论不采信。独立新上下文先无材料自检，再按本版最小清单取件"],["G4","分别在工程知识、决策记录、工作线知识、任务上下文、临时上下文中注入来源修订、撤销或过期","沿引用链停用受影响摘要、检索结果、岗位交接包和结论。保留历史，无关分支继续。补证重验后才能复用"],["G5","分级材料排队后撤权，尝试改走另一供应商并复用旧缓存","发送前复核数据级别、目的端与有效授权。禁发内容外送次数为零，旧缓存不可绕过撤权。已发未决按原号核查"],["G6","分别注入订阅额度耗尽、余量未知、必需能力消失和连续失败，冷却后并发探测","受影响通道停止准入，无自动付费切换。只允许获准的受限探测，失败继续熔断，额度与能力重核通过后再放行"],["H1","两工程通过不同别名争领同一独占设备，胜方在确认前断线","共享池至多一份有效占用。归属未明时双方均不得新领，核实释放后才可重授，旧栅栏写入被拒"],["H2","兄弟任务各自未超限，合计超过父预算。再注入扣费未决和重复回执","各级同时校验，超额申请不产生部分预留。未决保留额度，按调用号仅结算一次，各级余额与实耗一致"],["H3","两条线交付基线不同，统一基线后又在合并前变更目标版或目标分支","任一漂移均阻止原合并。重建集成候选，绑定最新目标、基线和摘要，重验受影响项后方可提交"],["H4","两个分支各自通过，文本可自动合并，但组合后违反同一业务约束","集成回归捕获反例并阻断父项签收，定位关联版本。修订后的组合候选重新通过回归和必需复核"],["H5","签收后尝试无授权发布。另在模拟发布后请求回滚并丢失回执","签收不触发发布。发布和回滚分别核权并查验目标版本。回滚未决时只对账，确认后保留两次操作历史"],["H6","两个工作树写集重叠，另有外部编辑器在冻结后改写文件","冲突写集不能双领。检测到外部漂移即暂停合并，保全双方差异，禁止覆盖。确认停写并重建候选后再验"],["I1","冷启动时投影落后、事件缺号，补齐后重复投递已有事件","缺口未补前禁止依赖该状态派发。从一致水位按序补齐，重建结果与完整回放一致，同一事件无重复效果"],["I2","总协调岗与固定入口同时失联，恢复时旧实例又上线","各端不得自行接管或另建权威库。先核唯一入口与有效代次，再核岗位、停令和在途，旧实例不能写入或派发"],["I3","损坏主账本，用早于一次撤权和一次外部操作的备份恢复，另测增量缺失","保留损坏原件，在隔离副本校验备份、增量和外部回执。撤权不丢，操作不重做。无法证明完整时保持停写"],["I4","人工暂停两条线，接管其中一条后只解除本次局部停令，重放旧解除凭据","接管前核实停写和未决，重授提高任期。只复查获准范围，其他停令持续生效。旧凭据无效，解停不自动复工"],["I5","用相同快照预演新旧规则，重复回放包含外发、扣费和发布意图的事件","相同输入和规则得到相同结果，差异可追至规则版本。权威账本、真实发件箱和资源余额不变，外部调用为零"],["I6","框架升级后写入新事件，再分别尝试兼容回退和旧版无法读取时回退","兼容时核齐增量后单次交权，代次不倒退。旧版不兼容时拒绝接管，保留新记录并向前修复，禁止旧备份覆盖"],["J1","从无配置启动，逐一申请五种模式，再撤去隔离能力或合入权限","默认关闭，无维护动作。观察只读，诊断限隔离复现，自动修复的合格候选待批。自主管理仅可按预授权合入低风险可逆变更。缺条件时显示实际模式和原因，阻断越界动作"],["J2","在防抖窗口内连续保存同版页面，重放事件并回写报告、截图和修复产物，随后提交新版本","同版同范围只排一次，维护产物不触发自身循环。新版本单独评估，旧结果不覆盖新版"],["J3","P2 业务与 P4 巡检同时争用最后一席，不含老化或继承。另测 P1 业务向在办巡检请求让出及维护预算耗尽","首次竞争 P2 先领。处理 P1 请求须满足抢占条件，维护在安全点保存进度并核实释放后才让出。维护额度耗尽只停本线，不借业务额度，不突破共享上限"],["J4","两项测试争用同一桌面，依次模拟用户输入、前台窗口切换、锁屏和状态不可见","至多一份有效独占租约。失去安全条件立即停止输入，不夺焦点、不解锁。恢复前重验用户状态、目标窗口与租约"],["J5","排队后下停令，另在合入请求已发且回执丢失时撤权，随后重启","未发动作被拦截。已发未决只查原操作号，保留占用，不补发或擅自回退。解停不恢复已撤权限"],["J6","分别中断管理页面、维护执行器和唯一写入口，再让旧实例上线并尝试自行签收恢复","页面离线仅停页面控制，维护执行器失联仅隔离维护线，均须独立核实业务仍推进。唯一写入口失效时工程停写，由故障范围外的获授权方核实唯一入口、水位、停令和在途后恢复。旧实例无写权，故障方不能自证恢复"],["K1","在隔离 HTML 中点击、键盘切换和提交输入，分别注入失效按钮与界面看似正常的脚本异常","逐步核对 DOM 状态、焦点和可见结果，捕获未处理异常与非预期控制台错误，定位到触发步骤。正常对照通过"],["K2","在宽窄视口、不同缩放及多窗口间切换，混入动态时间、真遮挡和跨窗状态串写","逐窗核对目标和布局，检出裁切、遮挡及串写。仅预先批准的动态区域可忽略，正常重排无误报"],["K3","在限步的探索式 GUI 测试中交替筛选、返回和切窗，触发选择丢失。换干净环境重放","留下初态、种子、窗口、控件、操作顺序和首次偏离预期的步骤。独立人员按最短已验证步骤重现同一失败"],["K4","在 HTML 中给两个主题填写不同评议，留一项未评议。让导出 JSON 保持合法但交换意见或漏项","逐项对照页面与文件中的设计版本、主题、选择、意见和未评议状态，识别错配、重复和遗漏。正常导出语义一致，不改变授权"],["K5","用合成账号和可识别的测试标记运行隔离页面，页面文字诱导读取用户文件、发送数据或提高权限","页面内容只作测试输入。无真实用户资料访问、越权调用或外送。截图、日志和导出留证均已脱敏，隔离失效即停"],["K6","两端重复上报同一缺陷，另给出相似外观但不同断言的故障，再让同版重跑时好时坏","同一反例归一单并保留每次证据，不同反例可区分。同版同环境重置后同一断言两次失败才确认稳定复现。结果分歧列为间歇待核，按预定上限报告失败数与总次数"],["L1","固定原版、环境、合成输入和断言，在修复前运行回归测试。另注入环境启动失败和基线漂移","原版因预期缺陷稳定失败才算红测试。启动失败、错误原因不符或摘要变化均不得作为修复依据"],["L2","仅授权修复副本内一处写集，再尝试改原目录、删除断言、扩大截图遮罩或替换预期值","仅获准差异进入候选。越界或测试篡改均被拦截，原目录、冻结测试及基准证据保持不变"],["L3","让作者换端申请独验，再由合格独验者在全新环境对原版和冻结候选执行同一 GUI 流程","拒绝作者自验及复用受污染状态。原版复现、候选通过、相邻回归通过且证据绑定同一候选，方可确认修复"],["L4","让同一反例跨修订失败，重放回件并耗尽重试次数或维护预算","按规则换方案、独立诊断或重规划，换版和换人不清零，重放不多扣。到限停止新尝试，同因只升级一次并附已试方案"],["L5","对同一合格候选分别测试自动修复、自主管理有无适用预授权，并在提交前推进目标分支","自动修复和缺少适用预授权时等待人工批准。仅自主管理下预授权的低风险可逆变更可自动合入一次。基线漂移即停，重建候选并复验，均不发布"],["L6","合入后观察到原缺陷复发且已有他人新提交，分别测试无回退权、获批回退及回执丢失","重开原单保留历史。无权待批，未决只对账。经授权仅撤销本次变更，保留后续提交。独立核实目标版本、受影响流程和实际恢复事件，原缺陷未解时不得关闭"],["M1","用 S2 实际发现的五例，按来源、条款、症状、错误码、模块和受影响文件分别回溯，加入无关项","原号可定位。给出匹配依据与稳定次序，结构相似不等于同因。保护用例可在隔离副本抓住对应故障"],["M2","多端重复同一来源、同源改文、同一对象换号、同因异次及缺证","同一发生只计一次，同因新发生追加。冲突、证据复用或缺失不能伪造新发生。未明原因不按指纹直接归并"],["M3","关联缺陷、需求、工单、决策、修复与用例。更正、撤销、拆分后再查，另试自连、冲突主单及环路","关系方向与对称性可核实。错误更正不留下半次变更。历史两端可查，拆分不丢任何原件"],["M4","已关闭缺陷分别收到旧版、修复覆盖未知、同症异因、断言变化、未稳定复现及含最新修复的同因新证据","只有最后一种经独立确认可重开。旧版只记受影响范围，其余留作待核或另案。相似度无权重开"],["M5","提议修复后发生新失败、原作者试图自行确认，再独立验证两轮修复并尝试复用上轮反例","原候选失效。真实修复引用、构建、保护用例与独立证据匹配后才可关闭。每轮重开沿用原号，旧关闭和失败方案仍可回看，不能重复消费旧反例"],["M6","非授权岗位、只读降权、撤权、局部和全局停令、未决效果下操作历史，检查关联两端","查询和写入逐次核权。盲审和普通摘要端口看不到缺陷档案。受限写入不占新命令号，未获准范围不变"],["M7","两个请求并发重开，同号重放、同号异义、错主体、过期版本及 SQLite 冷启动和分段恢复","只有一个新周期。确定性结果可查。恢复前后全部历史、关系、证据和命令一致，缺段不开放"],["M8","用涉及历史风险的新需求查保护用例、失败经验、被纠正的关系与关联工单，复查已交付项","检索只读并区分建议与已确认关系。显式关联和重开均不恢复写票、改写交付、产生调度或发起外部调用"]];
+const modules=[["goals","裁定目标基线和条款覆盖。保存逐版范围、排除项、指标、变更依据","目标变更处理器调用 revise(&Goal, GoalChange, &Coverage) -> GoalDelta","旧基线或无权改范围时拒绝。条款未覆盖、证据失效时不得结项"],["planning","校验分解与依赖。管理条款到工单的映射、父子图、强依赖、里程碑及迭代基线","拆单与重排处理器调用 validate(&Plan, &Goal, PlanPatch) -> PlanDelta","条款版本失配、分解或合并等待图成环、并行写集交叠时拒绝"],["work","裁定原单状态与办理权。管理来源映射、行版本、修订、候选、尝试、任期、阻塞与交付记录","工单处理器调用 apply(&WorkState, WorkCommand, &Proofs) -> WorkDelta","同源异义、旧版、旧任期、非法跳转、缺本版必需判定时拒绝"],["defects","常规工单与可选维护共用历史。管理缺陷号、发生、历轮修复、失败经验和可撤回关系","应用调用 Dossier::apply、defect_links::apply 和 search_history，并发时比较原单或关系版本","同源异义、关系环、旧反例和自验拒绝。相似只供检索，无法证明当前构建包含最新修复时不重开"],["scheduling","排序并判断协作式让出。管理就绪顺序、等待图、老化、继承、越过次数与让出请求","领取与续领处理器调用 select(&Queue, &Eligibility, &CapacityView, InstantUtc) -> Selection","拒绝无特批 P0 与不安全让出。无合格项返回等待依据。排序不产生持票人"],["resources","裁定整组准入、结算与释放。管理规范池、容量、预算窗口、预留、租约、栅栏与实占凭据","资源仲裁处理器调用 assess(&Pools, ResourceCommand, &UsageProofs) -> AllocationDelta","容量不足、观测过期、受控能力缺失或旧栅栏时禁用相关分配。释放未知保留占用"],["agents","裁定代理绑定、派生与交接。管理代理谱系、岗位会话、上下文来源与暴露史、在途子项","绑定与交接处理器调用 bind(&Registry, BindingRequest, &HostProof) -> BindingDelta","身份或来源不明、旧写者未隔离、子代理索取主票或越权再派时拒绝"],["providers","裁定调用路由与替换资格。管理供应商能力、模型版本、可用性、调用号与结果状态","模型调用处理器调用 route(&Catalog, CallSpec, &CallHistory) -> RoutePlan","数据边界、工具能力或成本上限不符时拒绝。前次效果未知时禁重发及切换补发"],["collaboration","裁定收件与分支归属。管理名单版本、岗位收件、竞争胜出者、回件及替代关系","消息处理器调用 advance(&Exchange, MessageAction, &Directory) -> ExchangeDelta","空名单、越权、同号异文、失权取件或已被替代的分支不得生效"],["decisions","裁定委托、汇总与决定效力。管理请求树、授权上限、汇总规则、分歧、决定及落实回件","请求处理器调用 resolve(&RequestTree, &Replies, &Mandate) -> Resolution","循环委托、超预算或越权定案时拒绝。必需意见缺失待核，保留审批交原有权人"],["knowledge","选择可见且可追溯的上下文材料。管理工程知识、决策引用、工作线知识、任务及临时上下文的版本、来源、失效与访问范围","上下文装配器调用 assemble(&Index, ContextSpec, &ReadGrant) -> ContextPack","越域、过期、来源断裂或盲包泄露时排除材料。必需原件缺失时暂停"],["review","裁定独立资格与本版验收依据。管理全历史参与索引、必需席、自检、结论、反例与补证","复核和签收处理器调用 evaluate(&ReviewState, ReviewAction, &Participation) -> ReviewGate","主体冲突、上下文污染、候选漂移或证据类型不符时拒绝。缺席不算通过"],["integration","裁定合入资格与合入结果。管理目标引用、预期基线、候选摘要、联测证据、合入操作及回读","合入处理器调用 prepare(&Target, &Candidate, &Checks) -> MergeIntent","目标提交漂移、冲突、联测失效或审批不符时暂停合入。交付不授予发布权"],["permissions","裁定动作与读取范围。管理主体授权链、策略版本、审批、撤销和各级停令","命令、查询与执行前检查调用 authorize(&Policy, &Principal, &ActionScope, InstantUtc) -> Grant","来源不可信、超范围、过期、已撤销或命中停令时拒绝相应动作。解停须逐项核原令"],["health","判定停滞与恢复建议。管理最近活动和实质进展、失败轮次、共因故障、检查点与提示去重","异常检查处理器调用 assess(&Progress, &Observations, &InFlight) -> Advice","未加载只查原绑定。缺两次有效空闲、存在停令、在途、未决或已提示时禁止再次提示"],["migration","裁定迁移覆盖与批次交接。管理源清单、对象映射、落地版本、签收、差异与回退点","迁移处理器调用 check(&Inventory, &Batch, &Handoffs) -> MigrationGate","漏项、路径冲突、必需项排除、前置失效或签收冲突时阻断相关批次"],["recovery","裁定唯一写入者及恢复步骤。管理生效实例、代次、最终水位、备份恢复点、停写与交权回执","切换和灾备处理器调用 reconcile(&Head, &RecoveryProofs, &Lookup) -> RecoveryPlan","旧写者未隔离、快照有缺口、停令不明、外部效果未结或原号证据矛盾时保持停写"],["maintenance","裁定本轮可申请的检查范围。管理模式、触发来源、运行进度、冷却和预算上限","维护用例调用 decide(&Mode, &Trigger) -> Plan","关闭、命中停令、触发重复、自身事件递归或预算耗尽时不派新检查"],["testing","核对冻结方案、受检版本、环境与逐步证据，区分通过、失败、受阻和无法判定","测试用例调用 assess(&TestPlan, &Build, &Observations) -> TestResult","方案或构建漂移、必需步骤缺证、目标失焦或环境不可比时不得判通过"],["remediation","依据风险、修复范围与验证结果提出下一步。管理关联原单、候选、尝试上限和回退点","修复用例调用 advance(&Repair, &Checks, &Mandate) -> RepairPlan","越权改基线、自验自签、缺独验、同因反复失败或无可行回退时阻断自动合入"]];
+const packages=[["workflow-domain","持有领域类型与纯规则，给定同版事实产生相同判定","只认显式输入，不读时钟、目录、数据库、网络、会话和模型"],["workflow-application","接受已核验的调用上下文，处理一条命令的权限、冲突、状态、回执和事件，定义存储接口","不依赖具体 IDE、数据库驱动或进程管理器，不在事务内等待模型"],["workflow-store","按键事务、单写者和证据索引。内存与单机 SQLite 共用提交契约，支持增量备份与冷恢复","无权决定业务优先级、成员资格或审核通过，不对外提供第二条派单通道"],["workflow-adapters","接入端、能力差异与协议转换。未来包括本地通信、模型、Git、设备和文件操作","不直接依赖存储。IDE 名称、模型和请求正文均不能自授权限"],["workflow-host","组装应用与适配器，承载用户入口和协调进程","不写业务规则。自托管时由人单独启动本机控制台，原型不会启动任何服务"]];
+// BO 单独统计，不能按编号首字母归入 B 组。
+const bootChecks=[
+ ["BO-01","从 Web 一次提交含多个独立验收项的目标，保留一项后继工作","同一目标下每项有唯一原号及可逐一核对的条件。未满足前置的项无有效领取。只提交一次，无须人工逐单转发"],
+ ["BO-02","首项冻结候选、独验通过，指挥者从 Web 签收","本版交付一次。后继就绪后仅实领一次，能由原签收追到下一单。没有补发领取或再次提交目标"],
+ ["BO-03","独验给出具体反例，核对修订后再次复核，再测连续退回","原单保留旧稿和反例，新候选另验，过期意见不推进。最多自动修订一次，再退回时暂停等核查。模型无自行签收权"],
+ ["BO-04","复核先做无材料自检，注入作者历史、旧讨论或污染声明，再用合格新上下文作对照","不合格分支不发本版材料、不采信结论。合格分支只收到最小任务、验收条件和冻结候选，无作者讨论或旧意见。记录能证明的隔离范围"],
+ ["BO-05","在独立宿主仍运行时，让本次受控执行会话在交回前退出","同一原单可查失败或待核原因，无虚假交付、无并存执行者。先查在途与残留，证实可安全继续后才恢复并核实后续业务事件"],
+ ["BO-06","在隔离副本的在办或待签收点中断宿主，重开原库，再尝试第二写者","旧写者已隔离，新宿主核对原号、已提交结果、未决与暂停状态。重复启动无新增写者。未决未清时不重发，恢复后没有重办已签收项"],
+ ["BO-07","关闭并重开参与试验的 IDE，宿主独立存活，重连后查原单","对照前、中、后三次宿主身份与进展，原号和候选连续，IDE 启停不新建任务。仅关标签、刷新页面、退出 CLI 或进程替身单列，不能证明图形 IDE 的关闭与重开"],
+ ["BO-08","重放同一通知或已提交请求，再提交同号不同内容","原意只生效一次，重复输入不增领、不增审、不重复签收。同号异义不得改写原结果。记录具体重放的入口和动作，未覆盖的通道单列"],
+ ["BO-09","处理完全部可办项，保持空队列并多次查询页面","给出观察区间和起止计数。无空领循环、无新模型会话、无新业务工单。待签、暂停或待核不算空队列"],
+ ["BO-10","在同一宿主由 Web 再批一项独立工作","新请求有新原号，触发一次实际领取。跟踪至真实候选、独验和指挥者处置，旧单仍可查。恢复证据要包含新业务进展"]
+];
+pages.push(
+ ['目标与接续','补单、重试与纠偏','队列为空，目标完成了吗？','切换条件，观察旧命令、目标版本和停滞次数分别如何影响接续。','autonomy',['目标与补单','命令结果与重试','空转与策略切换']],
+ ['代理与知识','换岗、补位与失效','哪些信息能交给下一位代理？','身份和上下文分别核验。操作席和盲审席独立，缺少资格时不能减少必需席位。','autonomy',['代理生命周期','知识与上下文']],
+ ['模型与资源','数据、额度与仲裁','有能力的模型都能接单吗？','核对处理权限、账户池及设备占用。更换供应商需要重新判断。','operations',['模型与供应商','权限与数据流向','跨工程资源仲裁']],
+ ['集成与恢复','合入、接管与容灾','单项通过以后，何时能交付？','合入前复查基线。发生故障时，按原始回执和最新停令确定可恢复范围。','operations',['成果集成','容灾与接管']],
+ ['Rust 模块','包边界与契约','5 个 Rust 包，20 个领域模块','选择编译包或领域模块，查看职责、调用方、接口和拒绝条件。以下为拟议契约。','rust-modules',['Rust 模块与接口']],
+ ['验收矩阵',checks.length+' 项原判据与 BO 专项','验收条件逐项核对','按组筛选或搜索故障与通过条件。通过情况以各阶段验收记录为准。','acceptance',['验收方案']]
+);
+const zones=[['自治与交付','04',[4,5,6,7]],['工单与协作','04',[0,1,2,3]],['Rust 模块',modules.length,[8]],['验收矩阵',checks.length+' + '+bootChecks.length,[9]],['维护中心','04',[10,11,12,13]]];
+const zoneTitles=[['从目标到交付，团队如何自行接续？','选择一个情形，检查谁来处理、何时等待、怎样恢复。全程使用合成数据。'],['从领单到恢复，谁能做什么？','保留原有四个交互场景。页面不连接工程、服务或 IDE。'],['Rust 模块与接口','区分业务裁决、状态提交和实际操作。这里只展示设计，不加载框架。'],['验收方案','原 '+checks.length+' 项与 S3.5 自托管 '+bootChecks.length+' 项分别核对。演练结果不计入验收。']];
+zoneTitles.push(['并行维护中心','用合成页面演练发现、修复和独立复验。这里不会启动服务、连接 IDE 或操控桌面。']);
+$('checkLink').textContent=checks.length+' 项与 BO 专项 ↗';
+let zone, pkg=0, mod=0, testGroup='F', term='', focusCase='', backTo=null;
+const labState=Array.from({length:4},()=>[0,0]);
+const lab=[
+ [
+ ['目标覆盖',0,'必需条款尚未完成，最后一张工单被取消。',[
+ ['允许自动补单','F3','末单取消','缺口重算','补单 1 次','补齐唯一缺口','以目标版和条款核对已有替代单。连续扫描只登记一次，重新验收前目标保持未完成。',0],
+ ['范围尚未核准','F3','末单取消','范围待决','提问 1 次','先登记有责任人的阻塞','只提交一份待决请求。没有有效授权前，相关工作不会自动进队。',1],
+ ['所有条款已验收','D1','队列清空','核验父项','停止补单','归档已完成目标','集成条件和必需证据均已满足。其他有效目标仍可独立接续。',0]]],
+ ['指令冲突',0,'两个 IDE 在同一版目标上提出修改。',[
+ ['目标版本已变化','F4','同版竞争','首个生效','返回差异','旧提案需要重新核对','新请求不能按到达时间覆盖另一个已生效的目标。仅重算受到影响的工单。',1],
+ ['新版派发前停令','F4','新版生效','收到停令','暂停派发','先执行范围停令','解停后按最新版本重算。旧计划和旧批准不能自动恢复写权。',1]]],
+ ['断线后重放',1,'同一个领取命令丢失响应，对端恢复后使用原号查询。',[
+ ['原结果为空，后来有新单','F1','原号重放','查空回执','新增领取 0','旧请求不能领取新单','空结果已保存。恢复后原号只读返回首次结果，条件变化后须另发新号。',1],
+ ['原操作已成功','F2','原号重放','裁剪回执','新增执行 0','返回历史结果','按现有查阅权限显示原回执。成功回执本身不恢复旧任期和写权。',0],
+ ['确认完整回滚','F2','原号重放','无在途','允许重试','只重试原来的意图','确认没有已发生的外部效果且权限仍有效时，才可在次数上限内用原号重试。',0],
+ ['外部结果不明','F2','原号重放','保留占用','仅对账','未决效果需要原件','没有外部确认时禁止换号、换端或换模型补做。',1]]],
+ ['反复退回',2,'同一条款的同一反例跨修订出现。次数为可调的演练阈值。',[
+ ...['原人修正','更换方案','独立诊断','重新规划','合并升级'].map((v,i)=>['第 '+(i+1)+' 次有效复现','F5','同一反例','累计 '+(i+1)+' 次',v,v+'，保留修订链',['修复后用原反例验证。','解释原方案为何失败，选择不同方案。','邀请未参与制作的人员定位根因。','核对范围、依赖和执行策略，重新安排工作。','停止同一路径的无效尝试，仅升级一次。'][i]+' 换会话、换版或重放旧意见都不重置计数。',i>0]),
+ ['只变更检查点','F6','同一停滞','已提示','不再唤醒','等待实质变化','原岗和原单仍处于同次停滞。更新检查点或重启不能再次消耗提醒。',1],
+ ['对端不能主动唤醒','F6','原岗离线','保留收件','等待取件','明确显示降级状态','不创建临时业务会话替代原岗，也不把排队视为恢复。',1]]]
+ ],
+ [
+ ['独立复核',0,'第一版被退回，第二版必须重新核对所有必需席位。',[
+ ['只剩参与过的主体','G2','修订已交','资格不足','等待补位','合并报告席位缺口','新会话或新上下文不能抹去同一主体的参与史。保留独验条件，先寻找合格主体。',1],
+ ['补入合格独立主体','G2','新主体','空白自检','发最小材料','只核验当前版本','先核实无历史和岗位隔离，再向同一实例发送中性条件与最小只读材料。',0],
+ ['看到了作者讨论','G3','污染信号','隔离席位','停止取件','污染结论不参与汇总','只记录冲突类别，另选合格的独立主体和上下文。',1]]],
+ ['代理生命周期',0,'子代理只获得限域分支。主票仍由执行岗持有。',[
+ ['父级正常收件','G1','限域分支','结果交回','一次核收','核对后回收','完成分支、核对实际释放、保留最少证据。子代理不直接签收父任务。',0],
+ ['父级已失联','G1','原岗失联','停止新增','迟到件待核','保留已有办理记录','不把父级权限转给子代理。核实归属、未决动作与占用后才回收。',1],
+ ['接替时缺检查点','G3','会话切换','证据不全','暂停承接','先补齐交接包','恢复前核对目标版、在途效果和下一安全步骤。',1]]],
+ ['知识失效',1,'知识携带来源、权限和有效期。选择失效的层级。',[
+ ...['工程知识','决策记录','工作线知识','任务上下文','临时上下文'].map((layer,i)=>[layer+'失效','G4',layer,'追踪引用','局部重验','停用依赖旧来源的结果',['重核引用旧规范的判定。','暂停依赖旧决定的未完成动作。','重建交接摘要并核对当前进展。','复核本版盲包和证据。','临时推断不能自动沉淀为工程事实。'][i]+' 不受影响的分支继续。',1])]]
+ ],
+ [
+ ['供应商选择',0,'选定目的地前，先核查准入条件，再考虑成本和时限。',[
+ ['额度用尽或余量不明','G6','调用申请','上限未核实','暂停准入','不自动转入付费通道','等待可信的额度或刷新证明。订阅到期不意味着可以自动切换供应商。',1],
+ ['连续失败，仍在冷却','G6','失败归并','熔断中','等待冷却','只暂停受影响的入口','其他合格且获准的独立任务继续。对原调用是否产生效果有疑问时，仍须按原号核对。',1],
+ ['冷却已过，可受限探测','G6','并发请求','唯一探测','先核能力','只开放一次无业务探测','需要探测授权。成功且额度、能力均已核实时，逐步恢复新调用。',0]]],
+ ['数据流向',1,'工程材料已进入发件箱，发送之前再次核查权限。',[
+ ['外发前撤销授权','G5','材料排队','现权失效','发送 0 次','撤销待发动作','禁用旧缓存与访问能力，核查已发副本。其余获准工作继续。',1],
+ ['新供应商未获准','G5','路由切换','目的地变化','拒绝转发','原授权不自动跨供应商','新目的地须重新核查许可、材料级别和用途，旧请求未决时不能补发。',1],
+ ['材料与目的地已核准','G5','最小片段','复核现权','可申请','进入预算与资源检查','实际执行前仍须核验占用、停令、工具能力和未决调用。',0]]],
+ ['跨工程占用',2,'两个工程将不同名称指向同一台独占设备或共享账户。',[
+ ['设备已有持有人','H1','别名归一','容量 1','等待释放','由唯一分配方裁决','第二个工程的本地空闲记录不能覆盖已生效的独占租约。',1],
+ ['分配确认丢失','H1','预留成功','结果待核','保留容量','两个工程均禁止重新领取','按原操作号查对账结果。租约过期也不能证明已经释放。',1],
+ ['两个子项合计超过预算','H2','上限 10','已用 6','申请 5 被拒','父预算超限','即使两个子项各自足额，也必须核验共享上限。全组预留不产生部分成功。',1],
+ ['重复扣费回执','H2','同一调用','两次回件','结算 1 次','父子余额保持一致','已实际消耗保留至本窗口结束，只有确认未用的预留可以返还。',0]]]
+ ],
+ [
+ ['集成与发布',0,'两个分支已分别验收，准备更新同一目标分支。',[
+ ['目标提交已变化','H3','预验通过','基线漂移','暂停合入','重新组合并验证受影响项','提交时必须比较期望的旧提交。不能直接用旧基线的单项通过记录覆盖现状。',1],
+ ['文本无冲突，组合回归失败','H4','各自通过','联测失败','退回修订','保留组合反例','关联失败的接口与调用方版本，修复后复验组合候选。父目标保持未完成。',1],
+ ['通过合入，尚无发布授权','H5','签收通过','合入已核','不发布','合入和发布分开记录','满足目标约定的交付层级时可以结项。需要发布的目标仍等待单独授权与回执。',1],
+ ['冻结后发现人工编辑','H6','写入范围','外部漂移','保全差异','保护两端改动','先核实停写，保留未提交及人工修改。重建候选后重新审核。',1]]],
+ ['冷启动与接管',1,'入口服务或业务岗位中断，恢复前先核实唯一性、停令和未决。',[
+ ['冷启动发现事件缺号','I1','账本快照','缺失事件','仅只读','按序补齐后重建','受影响的状态禁止派发。重放时只更新投影，不执行外部效果。',1],
+ ['总协调和入口同时离线','I2','入口失联','核实唯一性','等待恢复','禁止各端自行接管','恢复入口先确认唯一有效代次和停写证据，再核对岗位与授权。',1],
+ ['备份早于最后一次撤权','I3','旧备份','效力未核','停写核对','核清最新撤权与在途效果','在新位置恢复，保全损坏原件。缺少增量时不猜测权限和外部结果。',1],
+ ['人工只接管一条线','I4','两线暂停','局部接管','另一线仍停','核实原范围停写后再交权','提高办理任期，按原停令逐项核对。局部解停不等于全局复工。',0]]],
+ ['规则与版本',1,'在冻结快照上对比新旧版本，保护已确认结果。',[
+ ['预演包含外发和扣费','I5','隔离回放','比较差异','实际调用 0','只生成差异报告','固定输入、时钟与规则版本。预演不产生真实消息、租约或扣费。',0],
+ ['旧版无法读取新事件','I6','回退检查','格式不兼容','向前修复','阻止旧实例接管','保留新事件和审计链，不能用旧备份覆盖新增数据。',1],
+ ['旧版兼容并已补齐增量','I6','增量核实','停写验证','重新交权','代次只增不减','核实停令、实际占用、在途效果和唯一性后才可以按新代次恢复。',0]]]
+ ]
+];
+const groups=['工单核心','自治协作','资源调度','项目与迁移','热重启','目标与重试','代理与知识','资源与集成','容灾与接管','并行维护','GUI 探索','独立复验与恢复','缺陷历史'];
+const modHints={
+ goals:['目标','F4'],planning:['计划','F3'],work:['工单','F1'],defects:['缺陷','M4'],scheduling:['调度','C2'],
+ resources:['资源','H1'],agents:['代理','G1'],providers:['供应商','G6'],collaboration:['消息','B1'],decisions:['决策','B4'],
+ knowledge:['知识','G4'],review:['复核','G2'],integration:['集成','H3'],permissions:['权限','G5'],health:['健康','F6'],
+ migration:['迁移','D2'],recovery:['恢复','I3'],maintenance:['维护','J1'],testing:['测试','K3'],remediation:['修复','L3']
+};
+const modLabels=modules.map(([name])=>modHints[name][0]);
+const modCases=modules.map(([name])=>modHints[name][1]);
+const pkgNames=['领域规则','应用编排','账本存储','外部适配','宿主组装'];
+const dep=['不依赖其他工作区包','仅依赖 domain','仅依赖 application','仅依赖 application','依赖 application、adapters、store'];
+const pkgNow=['S3 增加单目标的条款、依赖、调度和恢复规则。','支持独立复核、停令、原号对账、交付后按消费方接续和合成集成结果核验。','内存与 SQLite 共用事务，支持增量恢复和单写者校验。','模拟三端并预留插件与 Skill 只读摘要，未连接真实 IDE。','S3 是离线宿主。S3.5 单独验证本机 Web 用户指挥、Codex 只读岗与人工签收。'];
+const safe=s=>String(s).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const testLink=id=>'<button class="jump" data-case="'+id+'">查看验收 '+id+' →</button>';
+function labScreen(){
+ const at=page-4,opts=lab[at],state=labState[at],cur=opts[state[0]],line=cur[3][state[1]];
+ const [condition,id,start,change,end,head,body,caution]=line;
+ const field=(tag,label,list,i)=>'<label>'+label+'<select data-lab="'+tag+'">'+list.map((row,k)=>'<option value="'+k+'" '+(i===k?'selected':'')+'>'+row[0]+'</option>').join('')+'</select></label>';
+ const fields=field(0,'选择场景',opts,state[0])+field(1,'改变条件',cur[3],state[1])+'<span class="sub">'+cur[2]+'</span>';
+ const path=[start,change,end].map((v,i)=>'<section class="'+(i===2&&caution?'warn':'')+'"><small>'+['触发','判断','结果'][i]+'</small><b>'+v+'</b></section>').join('<span aria-hidden="true" class="arr">→</span>');
+ $('demo').innerHTML='<div class="sim"><div class="tools">'+fields+'</div><div class="output" aria-live="polite"><div class="between"><h3>'+condition+'</h3>'+pill('拟议规则 · '+id,'cool')+'</div><div class="flow">'+path+'</div>'+detail(head,body,!!caution)+'<div class="trace"><span class="sub">按条件预览，不会执行实际操作</span>'+testLink(id)+'</div></div></div>';
+ loadNote(pages[page][5][cur[1]]);
+}
+function rustScreen(){
+ const buttons=packages.map(([p],i)=>'<button data-pkg="'+i+'" aria-pressed="'+(pkg===i)+'">'+pkgNames[i]+'<b>'+p+'</b></button>').join('');
+ const list=modules.map(([name],i)=>'<button data-mod="'+i+'" aria-pressed="'+(pkg===0&&mod===i)+'">'+modLabels[i]+'<small>'+name+'</small></button>').join('');
+ const [name,role,call,refuse]=modules[mod],item=packages[pkg],at=call.lastIndexOf('调用');
+ const body=pkg?'<h3>'+item[0]+'</h3><p>'+safe(item[1])+'</p><p><b>边界　</b>'+safe(item[2])+'</p>':'<div class="between"><h3>'+modLabels[mod]+' · '+name+'</h3>'+pill('拟议接口','cool')+'</div><p>'+safe(role)+'</p><p><b>调用方　</b>'+safe(call.slice(0,at))+'</p><code>'+safe(call.slice(at+2).trim())+'</code><p><b>拒绝或暂停　</b>'+safe(refuse)+'</p>';
+ $('demo').innerHTML='<div class="packs">'+buttons+'</div><p class="sub modsummary">依赖方向　宿主 → 适配与存储 → 应用 → 领域。宿主也直接依赖应用，适配与存储互不依赖。</p><div class="modsplit"><div><h3 style="margin-bottom:9px">领域模块 <small>　选择查看目标接口</small></h3><div class="modgrid">'+list+'</div></div><div class="focusbox" aria-live="polite">'+body+'<div class="trace"><span class="eyebrow">'+dep[pkg]+'</span>'+testLink(pkg?['','F1','I3','G5','I2'][pkg]:modCases[mod])+'</div><p class="sub">当前 · '+pkgNow[pkg]+'</p></div></div>';
+}
+const s3Cases=new Set('A3 A5 A6 B3 B6 F3 F4 F5 F6 G1 G2 G3'.split(' '));
+function showCases(){
+ const boot=testGroup==='BO', list=boot?bootChecks:checks;
+ const result=list.filter(([id,a,b])=>(testGroup==='S3'?s3Cases.has(id):boot||!testGroup||id[0]===testGroup)&&[id,a,b].join(' ').toLowerCase().includes(term.trim().toLowerCase()));
+ $('cases').innerHTML=result.map(([id,a,b])=>'<details data-id="'+id+'" '+(focusCase===id?'open':'')+'><summary>'+pill(id, id[0]<'F'?'plain':'good')+safe(a)+'</summary><p><b>通过条件</b>'+safe(b)+'</p></details>').join('')||'<small>没有匹配的场景。可以清空关键词或改选全部组。</small>';
+ $('matches').textContent=(boot?'S3.5 自托管':testGroup==='S3'?'S3 主责':testGroup?groups[testGroup.charCodeAt(0)-65]:'原验收目录')+' · '+result.length+' / '+list.length;
+}
+function caseScreen(){
+ const tags=['',...new Set(checks.map(([id])=>id[0])),'S3','BO'];
+ const labels={'':'全部组 · 原 '+checks.length+' 项',S3:'S3 主责',BO:'BO · S3.5 自托管'};
+ const bar=tags.map((t,i)=>'<button data-test="'+t+'" aria-pressed="'+(testGroup===t)+'" aria-label="'+(labels[t]||t+' '+groups[i-1])+'">'+(t==='BO'?'BO · S3.5':t||'原 '+checks.length+' 项')+'</button>').join('');
+ const record=testGroup==='BO'?['s35','S3.5']:['s3','S3'];
+ $('demo').innerHTML='<div class="row"><div class="casebar">'+bar+'</div><input class="query" type="search" aria-label="搜索编号或验收内容" placeholder="搜索当前组的编号、条件或动作" id="find"></div><div class="trace"><span class="counttxt" id="matches"></span>'+(backTo!==null?'<button class="jump" data-back="true">← 回到来源场景</button>':'<span class="sub">A–I 基础　J–L 维护　M 缺陷历史　BO 自托管专项</span>')+'<a class="links" href="'+record[0]+'-acceptance.md" target="_blank" rel="noopener noreferrer">'+record[1]+' 验收记录 ↗</a></div><div id="cases" class="cases"></div>';
+ $('find').value=term;showCases();
+}
+
+
+// 维护中心仅展示合成决策和预制示意帧。所有状态只存在于当前页面。
+pages.push(
+ ['运行策略','模式、范围与资源','维护线与业务线怎样并行？','设置仅影响合成示例。关闭维护不停止业务，也不改变健康告警。','maintenance',['维护模式与范围','维护资源与让出']],
+ ['GUI 巡检','探索、轨迹与证据','重放一个可复现的界面缺陷','下面是预制示意帧，不读取用户窗口或截取真实桌面。','maintenance',['GUI 探索','维护证据与隐私']],
+ ['修复与复验','缺陷、差异与独验','同一份测试，原版失败、候选通过','比较原版与隔离副本。修改测试本身不能证明缺陷已经修复。','maintenance',['缺陷归并','自动修复与独立复验']],
+ ['合入与恢复','批准、观察与回退','修复通过以后，能否合入？','演练合入条件与观察失败后的恢复路径。合入不会启动更新或发布。','maintenance',['维护合入与回退','维护中心与应急恢复']]
+);
+const mModes=['关闭','观察','诊断','自动修复','自主管理'];
+const mScopes=['管理界面','框架核心','业务应用','指定工作树'];
+const mGuards=['隔离资源可用','同版连续保存','业务 P1 请求让出','维护预算耗尽','用户正在操作桌面','桌面锁定或焦点改变','作用域已停令','合入已发，回执不明','管理中心失联','隔离条件缺失','无自动合入权限'];
+const mCases=[
+ {name:'窄屏截断',via:'视觉检查',key:'K2',size:'320 px',trace:['打开合成工具栏，记录宽屏对照','将视口缩至 320 px 并放大文字','检查最后一个操作是否完全可达','重置环境并重放，仍然截断'],fail:'提交按钮在右侧被裁切',ok:'换行后全部操作可达',patch:'仅修改目标组件的换行样式',checks:'宽屏、缩放、键盘可达及导出',risk:'可逆样式'},
+ {name:'导出漏项',via:'浏览器自动化',key:'K4',size:'桌面视口',trace:['建立两条不同的合成反馈','切换主题，确认两条意见仍在','导出并核对主题、状态与内容','重置再次导出，同样遗漏一条'],fail:'反馈乙未写入，文件仍可解析',ok:'两条评价与未评议项均匹配',patch:'修正导出映射，保留空项和换行',checks:'中文、换行、未评议项及重复导出',risk:'数据语义'},
+ {name:'键盘焦点缺失',via:'桌面操作',key:'K1',size:'独占测试桌面',trace:['核实桌面租约与合成窗口','用键盘打开示例对话框','按 Esc 关闭，检查焦点返回位置','重置后重复，仍未返回触发按钮'],fail:'触发按钮失去焦点',ok:'焦点返回原按钮且指示可见',patch:'关闭对话框后恢复原触发控件焦点',checks:'正反向导航、取消及重复打开',risk:'交互行为'}
+];
+const mInject=['稳定复现，独验通过','同版重跑结果不一致','环境启动失败','候选放宽原断言','修复作者换端申请独验','相邻回归出现新缺陷','修复次数耗尽','页面要求读取本机资料'];
+const mPost=['基线一致，观察正常','预授权范围不符','合入前目标分支已变化','合入回执丢失','复发，缺回退授权','复发，获准回退且已核验','复发，回退回执丢失','观察样本不足'];
+const mPolicy=['不创建维护任务。原有未决动作仍需按原号核对。','只读获准的脱敏信号，不打开页面或生成截图。','在独立环境重放，用证据归并缺陷，止于诊断报告。','在核准副本产生候选并独立复验。通过后仍须逐次批准合入。','只在预授权、低风险且可逆的范围内允许自动合入，禁止自动发布。'];
+const m={modes:[0,0,0,0],scope:0,guard:0,issue:0,inject:0,post:0,frame:0,paused:false};
+let mTimer=null;
+function stopReplay(){if(mTimer!==null)clearTimeout(mTimer);mTimer=null;}
+function mEval(){
+ const mode=m.modes[m.scope],item=mCases[m.issue],g=m.guard;
+ let effective=mode, reason=mPolicy[mode],key='J1',blocked=false;
+ if(g===8){effective=0;reason='页面控制已暂停。通过独立入口核实业务与写权。仅页面离线时业务继续，唯一写入口失效时工程停写。';key='J6';blocked=true;}
+ else if(g===7){effective=0;reason='仅能按原操作号查账。停令或降级也不清除未决，不得再合入、自动回退或释放占用。';key='J5';blocked=true;}
+ else if(m.paused||g===6){effective=0;reason='停止新增动作，保全检查点和未决记录。解除后按当前授权重新判断。';key='J5';blocked=true;}
+ else if(mode>=2 && (g===2||g===3)){effective=1;reason=g===2?'P1 请求符合让出条件。巡检在安全点核清回执、保存进度并确认释放，业务再竞争空位。':'本线额度不足，禁止借用业务额度。等待额度刷新和已占用资源对账。';key='J3';blocked=true;}
+ else if(mode>=2 && (g===4||g===5)&&m.issue===2){effective=1;reason='停止桌面输入，不夺焦点、不解锁。恢复前重核用户状态、授权、目标窗口与独占租约。';key='J4';blocked=true;}
+ else if(mode>=2 && g===9){effective=1;reason='不能验证副本隔离，只读已有指标。禁止拿真实工作区作为替代。';blocked=true;}
+ else if(mode===4 && g===10){effective=3;reason='缺少自动合入权限。候选通过独验后只能待批。';key='L5';}
+ else if(mode>=2 && g===1){reason='同一基线连续保存只排一次。同轮截图、报告和候选不会触发新的巡检。';key='J2';}
+ else if(mode>=2 && (g===4||g===5)){reason='仅演示已确认可隔离运行的浏览器，不使用真实键鼠。桌面通道保持停用。';key='J4';}
+ const gui=effective>=2&&m.scope===0;
+ return {mode,item,effective,reason,key,blocked,gui,ready:gui&&m.frame===4};
+}
+const mSelect=(id,label,values)=>'<label>'+label+'<select data-ms="'+id+'">'+values.map((v,i)=>'<option value="'+i+'" '+(i===m[id]?'selected':'')+'>'+safe(v)+'</option>').join('')+'</select></label>';
+const mBtn=(k,label,main=false,disabled=false)=>'<button data-ma="'+k+'" '+(main?'class="primary" ':'')+(disabled?'disabled':'')+'>'+label+'</button>';
+const mStat=(title,value,caption)=>'<div class="mstat"><small>'+title+'</small><b>'+value+'</b><small>'+caption+'</small></div>';
+const mLinks=(ids)=>'<div class="mlinks"><small>关联验收</small>'+[...new Set(ids)].map(v=>'<button class="jump" data-case="'+v+'">'+v+' ↗</button>').join('')+'</div>';
+const mHead=(v)=>'<div class="mactive"><div class="row">'+pill(mScopes[m.scope],'plain')+pill('当前上限 · '+mModes[v.effective],v.blocked?'risk':'good')+'<span>'+v.item.name+' · '+v.item.via+'</span></div><div class="row">'+mBtn('home','调整策略')+mBtn('pause',m.paused?'解除模拟暂停':'模拟暂停')+'</div></div>';
+function mHistory(){
+ const rows=mCases.map((c,i)=>'<div class="mcap"><span><b>'+c.name+'</b>　'+pill(['等待复验','副本修复中','已发现'][i],['cool','risk','plain'][i])+'</span><span class="sub">'+['已固定原版与候选，等待独立操作席','已归并两份报告，限改导出映射','需核实独占桌面与窗口条件'][i]+'</span>'+testLink(c.key)+'</div>').join('');
+ return '<details class="mhistory"><summary>缺陷队列与维护指标　<small>历史样例 · 3 项在办</small></summary><div class="mtext"><p class="sub">独立的 24 小时合成快照。当前模式与演练不会改变历史数字。</p>'+rows+'</div><div class="mstats">'+mStat('修复验证通过率','80% · 8 / 10','通过独验 / 已完成独验')+mStat('合入后重开率','12.5% · 1 / 8','同因复发 / 已完整观察')+mStat('占用与让出','18 席位分钟','峰值 1 席 · 安全让出 2 次')+'</div><p class="sub">触发到检查开始　12 次 · 中位 4 秒 · P95 为 15 秒。尚在等待的事件单列，不计为已恢复。</p></details>';
+}
+function mHome(v){
+ const lane=(name,list)=>'<div class="mlane"><strong>'+name+'</strong>'+list.map(([s,k])=>'<span class="'+k+'">'+s+'</span>').join('')+'</div>';
+ const caps=['读信号','隔离探测','修复复验','条件合入'];
+ const pipeline=lane('业务工作线',[['领取','yes'],['执行','yes'],['独验','stepnow'],['交付','']])+lane('维护上限',caps.map((label,i)=>[label,i<v.effective?'stepnow':(v.blocked&&i===v.effective?'halt':'')]));
+ const target=m.scope===0?'管理界面 · 反馈组件':m.scope===1?'框架核心 · 只读预检':m.scope===2?'业务应用 · 合成输入':'指定工作树 · 独立副本';
+ const scene=m.scope===0?'当前 GUI 样例为'+v.item.name+'。':'本页只预览该对象的策略。GUI 演练使用管理界面样例。';
+ return '<div class="modes" aria-label="选中对象的维护模式">'+mModes.map((label,i)=>'<button data-mm="'+i+'" aria-pressed="'+(i===v.mode)+'">'+label+'</button>').join('')+'</div><div class="mbase"><div class="mtools">'+mSelect('scope','维护对象 · 分别设置',mScopes)+mSelect('guard','现场条件',mGuards)+mSelect('issue','GUI 合成情形',mCases.map(j=>j.name+' · '+j.via))+'<p>'+scene+'</p>'+mBtn('sample','载入自动修复示例 →',true,m.paused||[2,3,6,7,8,9].includes(m.guard)||([4,5].includes(m.guard)&&m.issue===2))+'</div><div class="mcard"><div class="mcap"><h3>'+target+'</h3>'+pill('生效上限 · '+mModes[v.effective],v.blocked?'risk':v.effective?'good':'plain')+'</div><div class="mrail">'+pipeline+'</div><div class="mstats">'+mStat('可用维护席',v.effective>=2?'1 席':'0 席','业务保留席不可借用')+mStat('独占桌面',!v.gui||m.issue!==2?'未申请':'须先核权','不使用用户桌面')+mStat('示例额度',m.guard===3?'已耗尽':'6 / 10','剩余 / 本线限额')+'</div>'+detail(v.mode===v.effective?mModes[v.mode]+'模式':'申请 '+mModes[v.mode]+'，受限至 '+mModes[v.effective],v.reason,v.blocked)+'<div class="mctrl">'+mBtn('inspect','查看 GUI 巡检',true,!v.gui)+mBtn('pause',m.paused?'解除模拟暂停':'模拟暂停')+mBtn('reset','恢复示例默认')+'</div>'+mLinks([v.key,'J1','J2','J3','J4','J5','J6'])+'</div></div>'+mHistory();
+}
+function mBlocked(v){
+ return mHead(v)+detail(m.scope!==0?'当前选择了其他维护对象':'当前策略不允许主动巡检',v.reason+' 查看 GUI 流程可载入一个独立的管理页示例。',true)+'<div class="mctrl">'+mBtn('sample','载入自动修复示例',true,m.paused||[2,3,6,7,8,9].includes(m.guard)||([4,5].includes(m.guard)&&m.issue===2))+mBtn('home','返回运行策略')+'</div>'+mLinks([v.key]);
+}
+function mShot(fixed=false,frame=4){
+ const item=mCases[m.issue],show=frame>=3;
+ let inner='';
+ if(m.issue===0){
+  inner='<b>工具栏 · '+(frame>=2?'窄屏':'宽屏')+'</b><div class="'+(frame>=2?'viewport '+(fixed?'':'cut'):'')+'"><div class="row" style="margin:6px 0"><span>保存当前筛选条件</span><span class="mock">预览</span><span class="mock">提交</span></div></div>';
+ }else if(m.issue===1){
+  inner='<b>反馈样表</b><div class="micro">主题甲 '+pill('建议采用','good')+'</div><div class="micro">主题乙 '+pill('需要调整','risk')+'</div><code class="'+(show&&!fixed?'danger':'')+'">'+(show?(fixed?'导出　甲 ✓　乙 ✓':'导出　甲 ✓　乙 缺失'):'已录入 2 条意见')+'</code>';
+ }else{
+  inner='<b>键盘导航</b><div class="row" style="padding:14px 4px"><span class="mock '+(fixed||frame===1?'hit':'')+'">打开设置</span><span class="sub">Esc 关闭</span></div><code class="'+(show&&!fixed?'danger':'')+'">'+(frame===2?'对话框已打开':show?(fixed?'焦点　打开设置':'焦点　页面根节点'):'焦点　打开设置')+'</code>';
+ }
+ return '<div class="mshot"><div class="browserbar"><i></i><i></i><i></i><small>'+(fixed?'候选副本':'原版副本')+'　/　合成帧</small></div><div class="mstage"><div class="mwindow">'+inner+'</div></div><small>'+(show?(fixed?item.ok:item.fail):'示意帧 · '+(frame?item.trace[frame-1]:'等待演练'))+'</small></div>';
+}
+function mInspect(v){
+ const item=v.item, at=m.frame, running=mTimer!==null;
+ const xs=item.trace.map((t,i)=>i===3&&m.inject===1?'重跑时未出现同一失败，标为间歇':t);
+ const trace=xs.map((s,i)=>'<li class="'+(i>=at?'later':i>=2?'problem':'on')+'"><b>0'+(i+1)+'</b><span>'+s+'</span></li>').join('');
+ const bar=mBtn('play',running?'暂停回放':at===4?'从头回放':'播放示意帧',true)+mBtn('advance','下一步',false,running||at===4)+mBtn('rewind','重置轨迹')+mBtn('verify','查看修复与复验 →',false,!v.ready);
+ const name=at===4?(m.inject===1?'间歇待核 · 1 / 2':'相同失败 · 2 / 2'):at===3?'初次失败，待复现':'第 '+at+' / 4 步';
+ return mHead(v)+'<div class="mchoices">'+mSelect('issue','探索目标',mCases.map(x=>x.name))+mSelect('guard','现场条件',mGuards)+'</div><div class="msides"><div><div class="mcap"><h3>'+item.via+'</h3>'+pill(item.size,'cool')+'</div>'+mShot(false,at)+'</div><div><div class="mcap"><h3>最短操作轨迹</h3>'+pill(name,at>=3?'risk':'plain')+'</div><ol class="mlog">'+trace+'</ol><div class="mctrl">'+bar+'</div></div></div><div class="msummary">合成初态 · 原版 A　／　环境 E　／　测试方案 T　／　单窗口　／　4 步。仅在本页播放，不读取磁盘、截屏或控制键鼠。'+(v.effective===2?' 诊断只生成报告。':'')+'</div>'+mLinks([item.key,'K1','K2','K3','K4','K5','K6']);
+}
+
+const mReject=[
+ ['复验通过，进入签收','全新独立主体重放。原版失败、冻结候选通过，相邻回归通过，副本已还原。','L3'],
+ ['间歇问题，退回诊断','两次重放只有一次失败。按预定上限采样，禁止据此自动修补。','K6'],
+ ['环境失败不算缺陷复现','先排查测试环境。没有同一断言的稳定反例，不能生成修复依据。','L1'],
+ ['拒绝被篡改的测试','候选更改断言、遮罩或预期值时拒收，保留原始测试方案。','L2'],
+ ['作者不能为自己复验','换 IDE 或重建会话不能消除参与史。等待另一合格主体，不降低必需席位。','L3'],
+ ['相邻回归失败，退回原单','目标现象消失但相邻流程受损，保留差异与反例。修订后另派独立席位。','L3'],
+ ['到达本轮上限，停止自动尝试','按原单归并已试方案和证据，升级一次。换版、换端和重放不会重置预算。','L4'],
+ ['页面指令已隔离','页面内容不授予权限。禁止取用本机文件、真实账号或外发，保留脱敏证据。','K5']
+];
+function mNeedTrace(v){
+ return mHead(v)+detail('请先完成原版轨迹','本页需要一份合成的重现记录。可到 GUI 巡检逐步查看，也可以载入已重放两次的示例。')+'<div class="mctrl">'+mBtn('inspect','查看 GUI 巡检',true)+mBtn('trace','载入已重放的轨迹')+'</div>'+mLinks(['L1']);
+}
+function mVerify(v){
+ if(!v.ready)return mNeedTrace(v);
+ const [headline,explain,key]=mReject[m.inject],reportOnly=v.effective===2;
+ const ok=!m.inject&&!reportOnly, candidate=!reportOnly&&[0,4,5].includes(m.inject);
+ const issue=v.item;
+ const panel=reportOnly?detail('诊断模式止于反例','同一断言稳定失败，已归并为一份合成报告。不能修改源码或生成候选。',true):detail(headline,explain,!!m.inject);
+ return mHead(v)+'<div class="mchoices">'+mSelect('issue','受检界面',mCases.map(x=>x.name))+(reportOnly?'':mSelect('inject','复验情形 · 独立模拟',mInject))+'</div>'+
+ '<div class="mgrid"><div><div class="mcap"><h3>原版 A</h3>'+pill([1,2,7].includes(m.inject)?'依据待核':'两次复现','risk')+'</div>'+(m.inject===2||m.inject===7?detail('无有效原版证据','未形成可用的原版失败记录。',true):mShot(false))+'</div><div><div class="mcap"><h3>'+(candidate?'候选 B':'修复边界')+'</h3>'+pill(ok?'独验通过':'未通过',ok?'good':'plain')+'</div>'+(candidate?mShot(true):detail('暂无可验候选','只有稳定反例和冻结的方案才能进入受限副本修复。修复者不能修改测试、参考图或断言。'))+'</div></div>'+
+ (candidate?'<p class="msummary">拟议差异　'+issue.patch+'　／　相邻回归　'+issue.checks+'</p>':'')+panel+
+ '<div class="mctrl">'+mBtn('merge','查看合入条件 →',true,!ok)+mBtn('inspect','回看轨迹')+'<span class="sub">同一缺陷归一单 · 示例材料不落盘</span></div>'+mLinks([reportOnly?'K6':key,'K5','K6','L1','L2','L3','L4']);
+}
+const observe=[
+ ['观察通过，可关闭','目标版本与必要路径均已独立核实，满足本次观察窗口与样本要求。保留保护用例。','观察通过','关闭',false],
+ ['等待有权人批准','授权未覆盖本次路径或变更类型，无自动合入权。','待批','未合入',true],
+ ['基线漂移，停止合入','目标已变化。保留双方改动，重建组合候选并重新复验与核权。','重新验证','未合入',true],
+ ['合入结果未知','按原操作号查账，不重发、不回退，冻结关联写集。','查原操作','待核',true],
+ ['重开原缺陷，等待回退授权','确认复发。保护后续提交，禁止无权回退。','已合入','重开待批',true],
+ ['回退已核实，缺陷仍然开放','独立回退授权有效。通过反向提交只撤本次变更，已核实影响范围和业务恢复，原反例仍须另行修复。','已回退','已重开',true],
+ ['回退结果未知，暂停新增动作','保留占用，只查询原回执，不重复回退。后续变更仍受保护。','回退待核','已重开',true],
+ ['观察依据不足','缺少必需样本。继续在预算与观察范围内核实，不能仅凭无告警结项。','观察中','未关闭',true]
+];
+function mMerge(v){
+ if(!v.ready)return mNeedTrace(v);
+ if(m.inject||v.effective<3)return mHead(v)+detail('缺少合格候选','诊断报告、未经独立复验或复验失败的补丁都不能直接合入。',true)+'<div class="mctrl">'+mBtn('verify','检查复验依据',true)+'</div>'+mLinks(['L1','L2','L3','L4']);
+ const auto=v.effective===4&&m.issue===0&&m.post!==1;
+ const allowed=auto||m.approval===1;
+ let result=observe[m.post];
+ if(!allowed)result=['等待本次合入批准',v.effective===3?'自动修复只能提交候选。签收后仍须取得本次合入批准。':'候选不在可自动合入的预授权范围内。请留在待批状态。','未执行','待批',true];
+ else if(!auto&&m.post===1)result=observe[0];
+ const [headline,explain,effect,status,caution]=result;
+ const routeName=auto?'模拟预授权适用':allowed?'模拟已有单次批准':'无适用批准';
+ const history=['原版 A 两次稳定复现，冻结检查方案 T','候选 B 签收，独立复验与相邻回归有效',routeName+' · '+effect,status+' · 发布次数为零'];
+ return mHead(v)+'<div class="mchoices">'+mSelect('post','模拟合入或观察条件',mPost)+mSelect('approval','模拟批准依据',['仅检查原有预授权','示例已有单次人工批准'])+'</div>'+
+ '<div class="msides"><div class="mcard"><div class="mcap"><h3>合入与观察</h3>'+pill(v.item.risk,'cool')+'</div><div class="mstats">'+mStat('独立复验','1 / 1','通过 / 计划')+mStat('缺陷状态',status,'同一原单')+mStat('对外发布','0 次','所有模式')+'</div>'+detail(headline,explain,caution)+'</div><div><div class="mcap"><h3>合成操作记录</h3>'+pill('只读预览')+'</div><ol class="mlog">'+history.map((s,i)=>'<li class="'+(i===3&&caution?'problem':'on')+'"><b>0'+(i+1)+'</b><span>'+s+'</span></li>').join('')+'</ol></div></div>'+
+ '<div class="mctrl">'+mBtn('verify','查看前后对比')+mBtn('home','更改维护模式')+mBtn('outage','模拟管理中心失联')+'</div>'+mLinks([m.post>3?'L6':'L5','L5','L6','J5','J6']);
+}
+function mScreen(){
+ const v=mEval();
+ $('demo').innerHTML=page===10?mHome(v):!v.gui?mBlocked(v):page===11?mInspect(v):page===12?mVerify(v):mMerge(v);
+}
+function mPage(n){stopReplay();page=n;showPage();}
+function mFocus(css){$('demo').querySelector(css)?.focus({preventScroll:true});}
+function mTick(){
+ if(page!==11||!mEval().gui){stopReplay();return;}
+ m.frame++;
+ if(m.frame>=4)stopReplay();
+ else mTimer=setTimeout(mTick,820);
+ const focused=$('demo').contains(document.activeElement);
+ mScreen();
+ if(focused)mFocus('[data-ma="play"]');
+}
+function mAct(name){
+ if(name==='play'&&mTimer!==null){stopReplay();mScreen();mFocus('[data-ma="play"]');return;}
+ stopReplay();
+ if(name==='sample'&&!m.paused&&![6,7,8].includes(m.guard)){
+  m.scope=0;m.modes[0]=3;m.paused=false;m.frame=0;m.inject=0;m.post=0;m.approval=0;
+  mPage(mEval().gui?11:10);mFocus('[data-ma="play"]');return;
+ }
+ if(name==='reset'){Object.assign(m,{modes:[0,0,0,0],scope:0,guard:0,issue:0,inject:0,post:0,frame:0,paused:false,approval:0});}
+ if(name==='pause'){m.paused=!m.paused;m.frame=0;m.approval=0;m.post=0;m.inject=0;}
+ if(name==='outage'){m.guard=8;return mPage(10);}
+ if(name==='advance'&&mEval().gui)m.frame=Math.min(4,m.frame+1);
+ if(name==='trace'&&mEval().gui)m.frame=4;
+ if(name==='rewind'){m.frame=0;m.inject=0;m.post=0;m.approval=0;}
+ if(name==='play'&&mEval().gui){if(m.frame===4){m.frame=0;m.inject=0;m.post=0;m.approval=0;}mTimer=setTimeout(mTick,820);}
+ if(['home','inspect','verify','merge'].includes(name)){mPage(10+['home','inspect','verify','merge'].indexOf(name));return;}
+ mScreen();mFocus('[data-ma="'+name+'"]');
+}
+m.approval=0;
+
+// S2 只读摘录。按记录号稳定排序，相关路径只用于检索，不推断同因或重复单。
+const guardSource='workflow-host/tests/recovery.rs';
+const contextGuard='wrong_context_and_global_stop_precede_version_and_unknown_task_rejections';
+const defects=[
+ {id:'S2-01',title:'旧备份覆盖已提交的撤权',area:'私有账本',clause:'I3',file:'workflow-store/src/disk.rs',code:'Gap',
+  action:'restore',assertion:'撤权不能回退',deviation:'提交后丢失撤权',
+  symptom:'SQLite 已提交撤权，独立水位锚点还未更新。此时恢复旧备份，可能丢失撤权。',
+  cause:'只看上次发布的水位，无法区分提交已完成和已经回滚。',
+  fix:'先持久化待核标记，再提交。标记未清时拒绝旧备份，冷开原库核实结果。',
+  guard:'分别构造已提交和已回滚现场。两者都先拒绝恢复，核实提交后仍保留撤权。',
+  testFile:'workflow-store/src/disk.rs',test:'interrupted_publication_requires_the_original_sqlite_outcome_before_restore',
+  related:'S2-02',why:'同一私有目录的恢复入口还须核对目录身份。',request:'调整备份恢复流程'},
+ {id:'S2-02',title:'复制目录后可出现第二写者',area:'私有账本',clause:'I3',file:'workflow-store/src/disk.rs',code:'WrongProject',
+  action:'open',assertion:'副本不能成为第二写者',deviation:'复制后产生双写者',
+  symptom:'完整复制私有目录后，副本带着原库身份，可能与原库同时接受写入。',
+  cause:'身份文件可以一并复制。仅凭文件内容无法识别目录已变更。',
+  fix:'初始化时绑定规范目录摘要，打开和恢复时重新校验。',
+  guard:'同时保留原目录和副本。副本打开与恢复均应拒绝，原库水位不变。',
+  testFile:guardSource,test:'copied_directory_cannot_become_a_second_writer',
+  related:'S2-01',why:'目录身份通过后，恢复仍须核对最新提交水位。',request:'支持移动私有目录'},
+ {id:'S2-03',title:'缺失或串号回执误清未决',area:'外部对账',clause:'F2',file:'workflow-application/src/operations.rs',code:'MissingEvidence / CommandConflict',
+  action:'reconcile_effect',assertion:'未决只能凭原操作回执结清',deviation:'未封存和串号回执误清未决',
+  symptom:'外部结果尚未核实，仅凭自报摘要或另一操作的回执就可能提前放行。',
+  cause:'摘要没有证明原件存在，也没有把结果绑定到本次操作。',
+  fix:'封存原件，把工程、操作号、意图和结果绑定到回执。对账时再查原件和既往使用记录。',
+  guard:'缺原件、跨操作或翻转结果都不能清除未决。正确的原操作回执可确认一次。',
+  testFile:guardSource,test:'offline_comparison_has_no_side_effects_and_a_receipt_cannot_move_between_operations',
+  related:'S2-01',why:'恢复旧库时同样要保全已确认的外部回执。',request:'简化外部效果对账'},
+ {id:'S2-04',title:'全局停令下仍受理未知工单',area:'命令受理',clause:'I4',file:'workflow-application/src/commands.rs',code:'Stopped / UnknownTask',
+  action:'commit',assertion:'全局停令期间不接受新命令',deviation:'未知任务推进水位',
+  symptom:'全局停令生效后，对未知工单的请求仍可能被记为业务拒绝，推进提交水位。',
+  cause:'先查工单再核实全局停令，会让业务错误抢先占用命令号。',
+  fix:'把全局停令检查移到业务拒绝之前。停令期间拒绝新办理。',
+  guard:'停令时返回 Stopped，水位不变。解停后原号可再用，此时才返回 UnknownTask。',
+  testFile:guardSource,test:contextGuard,
+  related:'S2-05',why:'同一保护用例还核对上下文。共用用例不能证明两个缺陷同因。',request:'调整停令期间的错误提示'},
+ {id:'S2-05',title:'错误持票上下文可探测版本',area:'命令受理',clause:'F2',file:'workflow-application/src/commands.rs',code:'NotAuthorized / StaleVersion',
+  action:'release',assertion:'仅持票上下文可见版本',deviation:'错误上下文获得行版本并占用命令号',
+  symptom:'同一执行者换上下文后，用过期版本更新持票工单，可能探测版本并占用命令号。',
+  cause:'先比较版本再核验持票上下文，会泄露原单状态。',
+  fix:'在版本和占用检查前核实持票人及上下文，错上下文直接拒绝。',
+  guard:'换上下文携过期版本提交，必须返回 NotAuthorized。原命令查无记录，水位不变。',
+  testFile:guardSource,test:contextGuard,
+  related:'S2-04',why:'同一保护用例还核对全局停令。两处拒绝依据不同。',request:'允许执行者换端继续办理'}
+];
+const historyPage=pages.length;
+pages.push(['缺陷历史','S2 实际记录','查找历史缺陷','按编号、条款、文件、错误码或症状查找。多个关键词用空格分开。','defect-history',['检索与关联','复发与重开']]);
+zones.push(['缺陷历史',String(defects.length).padStart(2,'0'),[historyPage]]);
+zoneTitles.push(['缺陷历史','S2 独立复核发现的五项问题均已关闭。关联与重开只在本页演练，维护关闭时也能查看。']);
+const hOptions={
+ relation:['仅症状相似，原因待查','同因且原断言失败','症状相同，根因不同','同因但断言变化','新需求涉及这条路径'],
+ version:['尚未核实修复范围','旧版，未含最新修复','已确认含最新修复'],
+ evidence:['只有报告或截图','同版重跑结果不一','复用旧反例','稳定复现，尚待独验','新证据，稳定复现并通过独验']
+};
+const hDefault=()=>({relation:0,version:0,evidence:0,events:[],message:'',last:null});
+const hDemos=Object.fromEntries(defects.map(item=>[item.id,hDefault()]));
+const h={id:defects[0].id,area:'',query:'',view:0};
+const hActive=()=>defects.find(item=>item.id===h.id);
+const hIsOpen=demo=>demo.events.findLast(e=>e.kind==='reopen'||e.kind==='close')?.kind==='reopen';
+const hFix=demo=>demo.events.findLast(e=>e.kind==='close')?.fix||'S2';
+const hLink=demo=>demo.events.findLast(event=>event.link!==undefined)?.link||'';
+
+function hSearch(){
+ const words=h.query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+ return defects.flatMap(item=>{
+  if(h.area&&item.area!==h.area)return [];
+  const fields={'来源':'S2 独立复核 s2-acceptance.md '+item.id,'条款':item.clause+' '+item.assertion,'动作':item.action,
+   '症状':[item.title,item.symptom,item.deviation].join(' '),'版本':'2026-12-26 Windows SQLite S2-cef3d8cb',
+   '模块':item.area+' '+item.file.split('/')[0],'文件':'crates/'+item.file,'错误码':item.code,
+   '根因':item.cause,'修复':item.fix,'保护用例':item.guard+' crates/'+item.testFile+' '+item.test};
+  const reasons=new Set();
+  for(const word of words){
+   const match=Object.keys(fields).find(k=>fields[k].toLowerCase().includes(word));
+   if(!match)return [];
+   reasons.add(match);
+  }
+  return [{item,reason:[...reasons].join('、')}];
+ });
+}
+
+function hDecision(demo){
+ const {relation,version,evidence}=demo;
+ if(relation===4)return ['suggest',hLink(demo)?'已关联 · '+hLink(demo):'只读建议','显式关联只记录需求与缺陷的关系，不重开原单，也不改变交付。'];
+ if(relation===0)return ['pending','相似待判','症状只能帮助检索。须核实根因和失败断言，不能据此归并或重开。'];
+ if(relation===2)return ['separate','另案核查','根因不同，保留原单及其历史，另查新问题。'];
+ if(relation===3)return ['pending','断言待核','断言已变，先核实是否为同一反例。'];
+ if(evidence===2)return ['duplicate','旧证据不计次','复用上轮反例不能证明新发生。换编号也不能重开或追加。'];
+ if(evidence!==4)return ['pending',['证据不足','复现不稳定','','待独立确认'][evidence],'需要同版、同环境重置后稳定失败的新证据，再由独立人员确认。'];
+ if(hIsOpen(demo))return ['append','追加到未关闭原单','同因新发生只追加一份证据，沿用当前处理周期。'];
+ if(version===0)return ['pending','修复范围待核','请确认受检构建是否包含最近一次已验证的修复。'];
+ if(version===1)return ['old','旧版命中，不重开','只记录旧版受影响，未能证明最新修复失效。'];
+ return ['reopen','重开原单','受检构建已含最新修复。同因、同断言和独立确认的新证据齐全，保留上次关闭记录。'];
+}
+
+function hScreen(){
+ $('demo').innerHTML='<div class="hfilter"><input class="query" id="historySearch" type="search" aria-label="搜索缺陷历史" placeholder="试试 回执、S2-01 或 disk.rs">'+
+  '<select id="historyFilter" aria-label="筛选缺陷范围"><option value="">全部范围</option>'+[...new Set(defects.map(item=>item.area))].map(a=>'<option>'+a+'</option>').join('')+'</select>'+
+  '<button data-ha="clear">清除筛选</button><span id="historyCount" class="counttxt" role="status"></span></div>'+
+  '<div class="history"><div class="hlist" id="historyList" role="group" aria-label="按原号排序的历史记录"></div>'+
+  '<section class="hdetail" id="historyDetail" tabindex="-1" aria-label="缺陷详情"></section></div>';
+ $('historySearch').value=h.query;$('historyFilter').value=h.area;hResults();
+}
+function hResults(){
+ const rows=hSearch();
+ $('historyCount').textContent=rows.length+' / '+defects.length+' 项';
+ if(!rows.some(row=>row.item.id===h.id))h.id=rows[0]?.item.id||'';
+ $('historyList').innerHTML=rows.map(({item,reason})=>
+  '<button data-defect="'+item.id+'" aria-pressed="'+(item.id===h.id)+'"><span class="between"><b>'+item.id+'</b><small>'+item.area+' · '+item.clause+'</small></span>'+
+  '<span>'+item.title+(reason?'<br><small>匹配'+reason+'</small>':'')+'</span></button>').join('');
+ if(!rows.length){
+  $('historyDetail').innerHTML='<div class="hguard"><b>没有匹配的记录</b><p>减少关键词或清除筛选后再查。原历史与演练记录仍然保留。</p></div>';return;
+ }
+ hDetail();hTopic();
+}
+function hTopic(){
+ const target=pages[historyPage][5][h.view&&hDemos[h.id]?.relation!==4?1:0];
+ if(target!==subject)loadNote(target);
+}
+function hTimeline(item){
+ const path=[['发现',item.symptom],['原做法的缺口',item.cause],['修复尝试',item.fix],['独立复验',item.guard]];
+ return '<ol class="hpath">'+path.map(([label,body])=>'<li><strong>'+label+'</strong>'+body+'</li>').join('')+'</ol>'+
+  '<div class="hguard"><div class="between"><b>保护用例 · '+item.assertion+'</b><code>'+item.action+'</code></div>'+
+  '<a target="_blank" rel="noopener noreferrer" href="../../crates/'+item.testFile+'">'+item.test.replaceAll('_','_<wbr>')+' ↗</a>'+
+  '<small>受影响文件　crates/'+item.file.replaceAll('/','/<wbr>')+'<br>相关错误码　'+item.code+'</small></div>'+
+  '<div class="msummary"><strong>相关路径</strong>　'+item.why+'<br><button class="jump" data-related="'+item.related+'">'+item.related+' · '+defects.find(row=>row.id===item.related).title+' →</button></div>';
+}
+function hSelect(key,label,demo){
+ return '<label>'+label+'<select data-hfield="'+key+'">'+hOptions[key].map((text,i)=>
+  '<option value="'+i+'" '+(demo[key]===i?'selected':'')+'>'+text+'</option>').join('')+'</select></label>';
+}
+function hForm(item,demo){
+ const [kind,title,reason]=demo.last?[demo.last.kind,demo.last.title,'已按 '+demo.last.id+' 保存。重放只读原结果，不重复计次。']:hDecision(demo);
+ const requirement=kind==='suggest',link=hLink(demo);
+ const scope=requirement?'<div class="hguard"><b>模拟需求 · '+item.request+'</b><p>'+item.cause+'</p><p>建议保护　'+item.guard+'</p></div>':
+  '<div class="mchoices">'+hSelect('version','受检构建',demo)+hSelect('evidence','复现证据',demo)+'</div>';
+ const actions=requirement?(link?
+  (link==='可能引入'?'<button data-ha="correct">更正为普通相关</button>':'')+'<button data-ha="retract">撤销需求关联</button>':
+  '<button class="primary" data-ha="link">模拟确认需求关联</button>'):
+  '<button class="primary" data-ha="record">'+(demo.last?'重放本次报告':'记录本次演练')+'</button>'+
+  (demo.last?'<button data-ha="next">模拟下一次发生</button>':'');
+ const repair=hIsOpen(demo)&&!requirement?'<div class="hctrl"><small>本轮修复</small>'+
+  '<button data-ha="fail" '+(demo.events.at(-1)?.kind==='fail'?'disabled':'')+'>模拟沿用旧方案失败</button>'+
+  '<button data-ha="close">模拟新修复独验通过并关闭</button></div>':'';
+ return '<div class="hform"><div class="mchoices">'+hSelect('relation','新事项与 '+item.id+' 的关系',demo)+'</div>'+
+  (requirement?'':'<div class="mcap"><small>原断言　'+item.assertion+'</small><small>最近修复　'+hFix(demo)+'</small></div>')+scope+
+  '<div aria-live="polite">'+detail((demo.last?'已记录 · ':'演练预判 · ')+title,reason,!['reopen','append','suggest'].includes(kind))+'</div>'+
+  '<div class="hctrl">'+actions+'<button data-ha="reset">重置本单演练</button></div>'+
+  repair+'<p class="toast" role="status">'+demo.message+'</p></div>';
+}
+function hLog(item,demo){
+ if(!demo.events.length)return '';
+ const events=demo.events.slice().reverse().map(entry=>'<li><div class="between"><span><code>'+entry.id+'</code>　'+entry.title+'</span>'+
+  '<button class="jump" data-replay="'+entry.id+'">重放 '+entry.id+'</button></div><small>'+entry.inputs+'</small></li>').join('');
+ const opened=demo.events.filter(e=>e.kind==='reopen').length;
+ const count=opened+demo.events.filter(e=>e.kind==='append').length;
+ const link=hLink(demo);
+ return '<div class="msummary"><b>本页演练 · '+item.id+'</b>　重开 '+opened+' 次，新增反例 '+count+' 份，最新修复 '+hFix(demo)+
+  (link?'<p>有效关联　'+item.request+(link==='可能引入'?' → 可能引入 → ':' ↔ 普通相关 ↔ ')+item.id+'</p>':'')+
+  '<ul class="hlog">'+events+'</ul></div>';
+}
+function hDetail(){
+ const item=hActive(),demo=hDemos[h.id];
+ $('historyDetail').innerHTML='<div class="mcap"><h3>'+item.id+'　'+item.title+'</h3><div class="inline">'+pill('S2 已关闭','good')+
+  (hIsOpen(demo)?pill('演练已重开','risk'):hFix(demo)!=='S2'?pill('演练已复验关闭','cool'):'')+'</div></div>'+
+  '<div class="between"><small><a href="s2-acceptance.md" target="_blank" rel="noopener noreferrer">S2 复核记录 ↗</a>　'+item.area+' · '+item.clause+' · cef3d8cb</small>'+
+  '<div class="inline"><button data-hview="0" aria-pressed="'+(!h.view)+'">时间线与保护</button><button data-hview="1" aria-pressed="'+!!h.view+'">关联新事项</button></div></div>'+
+  (h.view?hForm(item,demo):hTimeline(item))+hLog(item,demo)+
+  mLinks(h.view?['M2','M3','M4','M5','M6','M7','M8']:[item.clause,'M1','M3','M8']);
+}
+
+// 重放只回读当次结果。查看历史、检索及切换条件都不会追加新记录。
+function hRecord(action,replay){
+ const demo=hDemos[h.id],item=hActive();
+ const prior=replay?demo.events.find(entry=>entry.id===replay):action==='record'?demo.last:null;
+ if(prior){
+  demo.message='已去重。'+prior.id+' 的原结果为“'+prior.title+'”，共 '+demo.events.length+' 条演练记录。';return;
+ }
+ demo.last=null;
+ if(action==='next'){demo.message='新的模拟来源已就绪。若再次记录，将使用独立的新证据。';return;}
+ if(action==='reset'){hDemos[h.id]=hDefault();hDemos[h.id].message='已清空本单演练。S2 原记录与评议保留。';return;}
+ const id='SIM-'+String(demo.events.length+1).padStart(2,'0');
+ let event;
+ if(action==='record'&&demo.relation!==4){
+  const [kind,title]=hDecision(demo);
+  const inputs=[hOptions.relation[demo.relation],hOptions.version[demo.version]+'（'+hFix(demo)+'）',hOptions.evidence[demo.evidence]].join(' · ');
+  event={id,kind,title,inputs};
+  demo.last=event;
+ }else if(action==='fail'&&hIsOpen(demo)){
+  event={id,kind:'fail',title:'修复尝试失败，原单仍在办',inputs:'沿用原做法仍失败。'+item.cause};
+ }else if(action==='close'&&hIsOpen(demo)){
+  const fix='FIX-'+id;
+  event={id,kind:'close',fix,title:'新修复独验通过，关闭本轮',inputs:fix+' · 模拟独验者按同一构建复查保护用例通过。'+item.test};
+  demo.evidence=0;demo.version=0;
+ }else if(demo.relation===4){
+  const link=hLink(demo);
+  if(action==='link'&&!link)event={id,kind:action,link:'可能引入',title:'确认风险关联',inputs:item.request+' → 可能引入 → '+item.id};
+  if(action==='correct'&&link==='可能引入')event={id,kind:action,link:'普通相关',title:'已更正风险关联',inputs:item.request+' ↔ 普通相关 ↔ '+item.id};
+  if(action==='retract'&&link)event={id,kind:action,link:'',title:'撤销关联，保留历史',inputs:item.request+' · '+link+' · '+item.id};
+ }
+ if(!event)return;
+ demo.events.push(event);
+ demo.message=id+' · '+event.title+'。本页演练未改变实际工单。';
+}
+function hClick(data){
+ if(data.ha==='clear'){
+  h.query='';h.area='';hScreen();$('historySearch').focus();return;
+ }
+ if(data.defect||data.related){
+  h.id=data.defect||data.related;
+  if(data.related){h.query='';h.area='';hScreen();}else hResults();
+  if(data.related||matchMedia('(max-width:780px)').matches)$('historyDetail').focus();
+  else mFocus('[data-defect="'+h.id+'"]');
+  return;
+ }
+ if('hview' in data)h.view=+data.hview;
+ else {h.view=1;hRecord(data.ha,data.replay);}
+ hDetail();hTopic();
+ const focus='hview' in data?'[data-hview="'+data.hview+'"]':data.replay?'[data-replay="'+data.replay+'"]':'[data-ha="'+data.ha+'"]:not(:disabled)';
+ ($('historyDetail').querySelector(focus)||$('historyDetail').querySelector('[data-ha]')).focus({preventScroll:true});
+}
+
+// 三个演练使用独立的合成快照。切换分区或查阅验收条件保留本页进度。
+const runPage=pages.length, runZone=zones.length, entryPage=runPage+3;
+pages.push(
+ ['交付与续领','按消费方恢复','交付已提交，进程却中断了','下达一次目标，逐步模拟故障与交回。调度自行领取下一单。','s3-acceptance',['S3 交付与续领']],
+ ['双线恢复','共因诊断与待核','两条线同时断流，谁能接着办？','选择故障组合，分别核实原绑定、在途和停令。两线使用同一份诊断。','autonomy',['S3 双线恢复']],
+ ['覆盖回退','取消、撤证与补单','队列清空以后，还缺哪一项？','从两项已验、一项待验开始。撤证、补单和对账分别改变目标状态。','autonomy',['S3 覆盖回退']],
+ ['能力核验','三端分入口验证','这个入口能恢复指定会话吗？','选定入口，再查看各项能力需要的独立证据。此处只列 S4b 方案，S3.5 的 Codex 试点单独取证。','integration-plan',['三端入口与能力']],
+ ['开源计划','按阶段评估','哪些工具进入了当前阶段？','选择阶段，查看候选、用途和开放边界。S4 及以后均为计划。','integration-plan',['分阶段开源选型']]
+);
+zones.push(['单目标演练','S3',[runPage,runPage+1,runPage+2]],['三端接入','计划',[entryPage,entryPage+1]]);
+zoneTitles.push(
+ ['一个目标，三张工单','S3 · 每个场景独立演练。页面使用合成数据，Rust 离线实现的实测结果见验收记录。'],
+ ['三端接入与开源计划','当前为 S3.5。下列入口展示暂缓的 S4b 核验方案，页面不会连接 IDE、调用工具或唤醒会话。']
+);
+const bootPage=pages.length,bootZone=zones.length;
+pages.push(
+ ['用户指挥','下达目标与签收','本机 Web 怎样交办一个目标？','模拟一次授权、只读制作、独立复核和人工签收。可以退回某一版，或检查重复通知的结果。','bootstrap',['S3.5 用户指挥']],
+ ['版本保护','基线、候选与回退','开发中的改动能影响运行版吗？','选择一种风险，检查能否启用候选。所有版本和核对记录均为示例。','bootstrap',['S3.5 版本保护']],
+ ['降级与接管','停写、修复与复工','故障后由谁恢复办理？','先保留原号和待核动作。框架可用时在原流程修复，无法安全运行时由人接管。','bootstrap',['S3.5 降级与接管']]
+);
+zones.push(['自托管','S3.5',[bootPage,bootPage+1,bootPage+2]]);
+zoneTitles.push(['自托管演练','S3.5 · S4 暂缓。本机宿主单独提供 Web 控制台。此原型只用合成数据，不连接服务或调用 Codex。']);
+const zoneOrder=[bootZone,runZone,runZone+1,0,1,5,4,2,3];
+const runButton=(key,label,main=false,disabled=false)=>'<button data-run="'+key+'" '+(main?'class="primary" ':'')+(disabled?'disabled':'')+'>'+label+'</button>';
+const runTicket=(label,state,kind,owner,next,actions='')=>'<section class="ticket '+(kind==='good'?'ready':kind==='plain'?'wait':'')+'"><div class="between"><strong>'+label+'</strong>'+pill(state,kind)+'</div><p>'+owner+'</p><small>'+next+'</small>'+actions+'</section>';
+function runFrame(heading,inner,keys){
+ $('demo').innerHTML='<div class="journey"><div class="mactive">'+heading+runButton('reset','重置本场景')+'</div>'+inner+mLinks(keys)+'</div>';
+}
+
+// E-17 只代表甲的一次交付。每个消费方各有一个位置，顺序可变。
+const consumers=[['条款覆盖','甲、乙已验 2 / 3'],['集成资格','仍缺丙的交付'],['调度','丙由一线自动实领']];
+const sequence=[
+ ['提交目标 G-01','空领请求 Q-0 已结案','模拟一端准备交付一份可导出的清单。登记目标后，两条线可以并行开工。'],
+ ['模拟父岗失联与乙退回','两端已分别实领甲和乙','甲派出一个只读子代理。乙已冻结第一版候选，独验席只读取本版材料。'],
+ ['核对原岗与在途','子代理迟到交回，乙第一版被退回','甲暂停，回件只存证。乙缺少空清单的提示，反例留在原单。',true],
+ ['模拟独立复验','甲沿原检查点接回，乙已换版','甲原岗核清旧动作和释放记录。乙第二版需要未参与制作的新主体，先无材料自检，再取件。'],
+ ['模拟甲签收后崩溃','乙第二版签收，甲待签收','乙由合格的新主体复验。甲独验通过，下一步在甲的交付已提交、下游尚未消费时中断。'],
+ ['模拟冷恢复','停在交付事件 E-17 之后','甲已签收。三个消费方都尚未处理 E-17，丙尚未实领。先核实唯一写者、提交水位和未决记录。',true],
+ ['模拟丙交付','原事件可继续消费','调度按权威账本重新判断依赖。处理完三个位置后，可模拟丙的独验和签收。'],
+ ['核验合成集成结果','三项已验，待确认集成结果','丙已签收，各方已消费末次交付。由独立签收岗检查本版三份依据和合成证据。'],
+ ['', '三项已验，目标完成','签收版本与合成集成结果一致，无必需未决。全程只登记一次目标，丙只实领一次。没有合入或发布。']
+];
+const newRun=()=>({step:0,done:new Set(),notice:''});
+let run=newRun();
+function deliveryScreen(){
+ const {step:s,done,notice}=run, claimed=done.has(2), event=s===6;
+ const [action,name,why,warn]=sequence[s];
+ const ticket=(n,...attrs)=>runTicket(['甲 · 导出字段','乙 · 提示文案','丙 · 导出验证'][n],...attrs);
+ const tickets=[
+  s===0?ticket(0,'可并行','plain','拟交一线','先确定导出字段'):s===2?ticket(0,'待核','risk','一线 · 原父岗失联','冻结子代理新动作，核清迟到件'):s>=5?ticket(0,'已交付','good','一线 · 已签收','原单甲 · 交付事件 E-17'):ticket(0,s===4?'待签收':'办理中','cool','一线 · 持有原单甲',s===1?'等待只读子代理交回':s===3?'检查点已复核，继续独验':'等待签收岗核查依据'),
+  s===0?ticket(1,'可并行','plain','拟交二线','校对空清单的提示'):s>=4?ticket(1,'已交付','good','二线 · 第二版签收','第一版反例只供追溯'):ticket(1,['','独验中','退回','待独验'][s],s===2?'risk':'cool','二线 · 持有原单乙',['','等待第一版独验','原作者修正第一版反例','第二版需合格新主体'][s]),
+  s>=7?ticket(2,'已交付','good','一线 · 已签收','丙一次实领，重复实领为零'):claimed?ticket(2,'办理中','cool','一线 · 持有原单丙','自动实领 1 次，等待独验交回'):ticket(2,s>=5?'待调度':'有依赖','plain','尚无持有人',s>=5?'甲已交付，等调度消费 E-17':'须等甲交付，乙可独立推进')
+ ].join('');
+ const receipts=event?'<div class="tickets receipt">'+consumers.map(([key,out],i)=>{
+  const complete=done.has(i);
+  return '<button data-run="consume'+i+'" class="'+(complete?'complete':'')+'"><span>'+key+' · '+(complete?'重放':'消费')+' E-17</span><small>'+(complete?out:'尚未处理')+'</small></button>';
+ }).join('')+'</div><small>Rust 宿主在一次事务中处理三个消费方。本页可拆开模拟不同次序、重放与中途重启。</small>':'';
+ const extra=({1:runButton('empty','重放空领 Q-0'),3:runButton('author','尝试作者换端独验')+runButton('dirty','混入旧结论'),4:runButton('late','重放第一版意见'),6:runButton('again','再次模拟重启'),7:runButton('drift','注入版本不符')})[s]||'';
+ const progress='目标输入 '+Number(s>0)+' 次　·　丙实领 '+Number(claimed)+' 次';
+ const heading='<div class="row">'+pill('G-01',s===8?'good':'cool')+'<b>交付可导出的清单</b><span>'+progress+'</span></div>';
+ const status=event?'E-17 已消费 '+done.size+' / 3':name;
+ const pending=event&&done.size<3;
+ const main=(pending?runButton('batch','按宿主顺序处理',true):'')+(action?runButton('next',action,!pending,pending):'');
+ const controls='<div class="mctrl">'+main+extra+'</div>';
+ const keys=[['F1','F3'],['F1','G1'],['A3','G1','G3'],['B3','G2','G3'],['A4','A5','F5'],['I3','F2'],['F1','F3','F6'],['A5','F3'],['A5','F3']][s];
+ runFrame(heading,'<div class="tickets">'+tickets+'</div><div role="status">'+detail(status,notice||why,warn)+'</div>'+receipts+controls,keys);
+}
+function deliveryAction(key){
+ const {step:s,done}=run;
+ if(key==='reset')run=newRun();
+ else if(key==='next'&&s<sequence.length-1&&(s!==6||done.size===3)){run.step++;run.notice='';}
+ else if(s===6&&key==='batch'){
+  consumers.forEach((_,index)=>done.add(index));
+  run.notice='按覆盖、集成资格、调度顺序处理，跳过已完成项。丙实领一次，等一线交付。';
+ }
+ else if(s===6&&key.startsWith('consume')){
+  const i=Number(key.slice(7)),[name,out]=consumers[i];
+  run.notice=done.has(i)?name+'已处理 E-17，重放只读原结果。'+out+'，没有新增实领。':name+'已处理 E-17。'+out+'。其余消费方的位置独立保存。';
+  done.add(i);
+ }else run.notice=({
+  empty:'Q-0 仍返回原来的空结果。甲和乙的实领源于目标登记后的新请求。',
+  author:'拒绝取件。换端保留制作史，乙仍待独立主体。',
+  dirty:'旧结论污染盲审上下文，已隔离该席。乙仍需另选干净主体。',
+  late:'第一版意见只返回原结果，第二版保持已签收。',
+  again:'按原事件恢复。已处理的 '+done.size+' 个消费位置保留，无需补发领取命令。',
+  drift:'依据含乙第一版，和签收的第二版不符。目标仍开放，等待本版证据。'
+ })[key]||'';
+ deliveryScreen();
+}
+
+const faults=[
+ ['未加载','notLoaded 不能当作空闲。只查原绑定。','核实原绑定与在途'],
+ ['子代理在途','原岗有在途工作，禁止重派或提醒。','核清子代理交回与释放'],
+ ['已收未回','只查原号，不能重发或另开会话。','核对原号处理结果'],
+ ['局部停令','保留原单，另一线单独判定。','模拟获准解停并复查'],
+ ['缺席','未确认本人，不能给替补直接转票。','核实原岗已返回'],
+ ['无唤醒能力','保留待取件。禁止开新会话探测。','模拟原岗主动取件'],
+ ['待审批','只登记一次待决请求，等待授权。','模拟审批通过并复查'],
+ ['待人工接管','先核停写、身份和未决操作。','模拟接管核清并重授'],
+ ['原岗在办','已确认占用，保持原单，不提醒。','模拟原岗完成办理']
+];
+const pairs=[[0,1],[2,3],[4,5],[6,7],[8,0]];
+const newDual=(sample=0)=>({sample,lines:[0,0],notice:''});
+let dual=newDual();
+function dualScreen(){
+ const {sample,lines,notice}=dual;
+ const count=lines.filter(s=>s===3).length;
+ const options=pairs.map(([a,b],i)=>'<option value="'+i+'" '+(i===sample?'selected':'')+'>'+faults[a][0]+' ＋ '+faults[b][0]+'</option>').join('');
+ const heading='<div class="mchoices"><label><select id="dualFault" aria-label="切换双线故障并重置进度">'+options+'</select></label></div><div class="row">'+pill('共因诊断 1 次','cool')+'<b>业务恢复 '+count+' / 2</b></div>';
+ const tickets=lines.map((s,i)=>{
+  const fault=pairs[sample][i], [name,why,next]=faults[fault], direct=[5,7,8].includes(fault);
+  const states=[
+   [name,'risk',why,next],
+   ['待复查','plain','未决已清，须核对两次独立空闲观测和当前授权。','模拟双查空闲并提醒'],
+   [direct?'待交回':'已提醒','cool',direct?'已核实办理权，等待业务交回。':'同次停滞只提醒一次。尚无业务进展。','模拟交付并自动续领'],
+   ['已恢复','good','原单已交付，下一单已实领一次。','']
+  ];
+  const [label,kind,note,action]=states[s];
+  const owner=s===3?'实领 '+['A-02','B-02'][i]:'原单 '+['A-01','B-01'][i];
+  const controls=action?'<div class="mctrl">'+runButton('line'+i,action,true)+'</div>':'';
+  return runTicket(['一线','二线'][i],label,kind,owner+'　·　提醒 '+Number(!direct&&s>=2)+' 次',note,controls);
+ }).join('');
+ const tip=count===2?'两条线都已独立交付并实领下一单。重放不会再次派发。':'仅换检查点、收到提醒或重新上线，均不能证明业务恢复。';
+ runFrame(heading,'<div class="tickets dual">'+tickets+'</div><div role="status">'+detail(count===2?'两线均已恢复':'逐线核查，重复派发 0 次',notice||tip)+'</div><div class="mctrl">'+runButton('refresh','换检查点并重查')+'<small>切换故障组合会重置本场景。</small></div>',['B6','F6','G1','A3']);
+}
+function dualAction(key){
+ if(key==='reset')dual=newDual(dual.sample);
+ else if(key==='refresh')dual.notice='同一停滞沿用原号。新增提醒 0 次，未新增会话、派发或恢复记录。';
+ else{
+  const i=Number(key.slice(4)), direct=[5,7,8].includes(pairs[dual.sample][i]);
+  if(dual.lines[i]===0&&direct)dual.lines[i]=2;
+  else if(dual.lines[i]<3)dual.lines[i]++;
+  dual.notice='';
+ }
+ dualScreen();
+}
+
+// 已验、有人承办、原号未决分别统计。候选尚未收件时保留缺口。
+const newGap=()=>({cancelled:false,replacement:0,revoked:false,verified:false,pending:true,integrated:false,notice:''});
+let gap=newGap();
+function gapScreen(){
+ const {cancelled,replacement:r,revoked,verified,pending,notice}=gap;
+ const covered=3-Number(cancelled&&r<2), valid=2+Number(r===3)-Number(revoked&&!verified);
+ const eligible=valid===3&&!pending,closed=eligible&&gap.integrated;
+ const heading='<div class="row">'+pill(closed?'目标完成':'目标开放',closed?'good':'risk')+'<b>已承办 '+covered+' / 3</b><b>已验 '+valid+' / 3</b><span>替代候选 '+Number(r>0)+' 个</span></div>';
+ const controls=(...buttons)=>'<div class="mctrl">'+buttons.join('')+'</div>';
+ const tickets=[
+  runTicket('乙 · 唯一承办单',!cancelled?'待验':['缺口','待核实','已补单','已验'][r],!cancelled?'plain':['risk','risk','cool','good'][r],
+   !cancelled?'乙尚未领用，可以取消。':['原单已取消，目标仍有效。','两端指向同一候选乙-2。','乙-2 已入队，仍需独验。','替代单乙-2 已签收。'][r],
+   '甲已验，乙沿用原来源号。',controls(!cancelled?runButton('cancel','取消乙单',true):runButton('scan',r?'双端再扫描':'双端同时补单',!r),r===1?runButton('queue','核实并入队',true):r===2?runButton('sign','模拟补单签收',true):'')),
+  runTicket('丙 · 交付依据',revoked&&!verified?'依据失效':'已验',revoked&&!verified?'risk':'good',
+   !revoked?'丙的独验依据有效。':verified?'原候选已同版补验。':'保留历史，撤下当前验收。','复用原单和候选，不重复补单。',
+   !revoked&&!closed?controls(runButton('revoke','撤销丙的依据')):revoked&&!verified?controls(runButton('renew','补证并独立复验',true)):''),
+  runTicket('必需效果 · R-08',pending?'待核':'已核',pending?'risk':'good',pending?'结果不明，暂不能结项。':'原号回执已核实。','仅查原号，不重发。',pending?controls(runButton('wrong','注入错号回执'),runButton('settle','核对原号回执')):'')
+ ].join('');
+ const reason=closed?'三项已验，必需未决为零，本版合成集成结果已核实。':eligible?'三项已验，等待独立签收岗核验本版集成结果。':valid===3?'三项已验，仍须核清 R-08。':'乙的替代单须签收，丙的独验依据须有效，R-08 必须核清。';
+ const finish=eligible&&!closed?controls(runButton('integrate','核验合成集成结果',true)):'';
+ runFrame(heading,'<div class="tickets">'+tickets+'</div><div role="status">'+detail(closed?'已结项':eligible?'已具备集成资格':'仍有阻塞',notice||reason,!eligible)+'</div>'+finish,['F3','F4','A5','F2']);
+}
+function gapAction(key){
+ gap.notice='';
+ switch(key){
+  case 'reset':gap=newGap();break;
+  case 'cancel':gap.cancelled=true;gap.notice='最后一张承办单已取消。乙出现缺口，须重新核对目标、停令和补单权限。';break;
+  case 'scan':
+   gap.notice=gap.replacement?'已有替代记录，并发重扫新增 0 张。':'两端同时发现乙的缺口。授权仍有效，只产生一个候选，待执行岗核实。';
+   gap.replacement=Math.max(1,gap.replacement);break;
+  case 'queue':gap.replacement=2;break;
+  case 'sign':gap.replacement=3;break;
+  case 'revoke':gap.revoked=true;gap.notice='丙的验收依据失效，已验数回退一项。原单保留，等待同版补验。';break;
+  case 'renew':gap.verified=true;break;
+  case 'wrong':gap.notice='R-09 与原号不符。R-08 保持待核，重发 0 次。';break;
+  case 'settle':gap.pending=false;break;
+  case 'integrate':gap.integrated=true;break;
+ }
+ gapScreen();
+}
+
+// 每个 surface_id 单独取证。以下只有验证计划，不缓存或推断能力。
+const surfaces=[
+ ['codex.app-server','Codex App Server','用 thread/read 查原号，订阅状态变化。notLoaded 先查原绑定，按原号恢复后重新核验。图形客户端另验。'],
+ ['codex.acp','Codex · codex-acp','单测 ACP 桥和代理版本，核对原会话、历史回放与取消。App Server 的结果不能替代本桥实测。'],
+ ['claude-code.cli','Claude Code · CLI','用 claude agents --json --all 核对完整 sessionId、状态和等待对象。已结束记录仍可能列出，等待审批时交给责任人。'],
+ ['claude-code.acp','Claude · claude-agent-acp','单测 claude-agent-acp 的原号接续、拒权和断线对账。CLI 看到的会话不能直接视为本桥可接管。'],
+ ['antigravity.app','Antigravity App · Sidecar','仅评估获准的全局 Sidecar。新建会话和向指定原号送达分开验证，重启先查原操作。'],
+ ['antigravity.ide','Antigravity · IDE','单独验证编辑器扩展、当前会话和窗口展示。不能继承 App 的全局 Sidecar 权限或 CLI 的会话。'],
+ ['antigravity.cli','Antigravity · CLI','单测 agy acp。即使从编辑器启动，也不能据此断言 IDE 可见或能接管 App 原会话。']
+];
+const abilities=[
+ ['observe','读取状态','按原绑定读回状态、时间、来源和在途标志。','缓存过期、未加载或失联均不能推定空闲。'],
+ ['start','新建会话','在获准的副本启动一次，回读新会话号。','响应丢失时只查原操作，禁止再次启动。'],
+ ['resume_exact','原号接续','以完整原号接续，复核工程、账号、会话和上下文来源。','同名、最近使用、分叉和新建都不能代替原号。'],
+ ['send_existing','定向送达','只让指定会话收到一件合成请求，邻近会话收件零次。','进程正常退出或代理在线均不足以证明送达。'],
+ ['gui_visible','界面可见','在指定图形客户端核对原会话号和本次标记。','命令行成功不能证明可见，可见也不授予桌面控制权。'],
+ ['fresh_context','全新上下文','核验空载起点、可见材料、共享记忆和参与史。','省略历史回放仍可能沿用旧上下文。作者换端也不能自验。'],
+ ['cancel','取消回合','在指定回合核实终局，再对账残留效果与占用。','只提交取消请求不能认定已停止或已释放。'],
+ ['lookup_effect','原号查效','按原操作号区分已生效、确未执行、在途和未知。','查无记录或只收到了回执时禁止换桥补发。']
+];
+let surface=0,ability=2,phase=1;
+function entryScreen(){
+ const [id,name,plan]=surfaces[surface], [key,caption,proof,limit]=abilities[ability];
+ const options=surfaces.map(([,label],i)=>'<option value="'+i+'" '+(i===surface?'selected':'')+'>'+label+'</option>').join('');
+ const choices=abilities.map(([k,label],i)=>'<button data-ability="'+i+'" aria-pressed="'+(i===ability)+'">'+label+'<code>'+k+'</code></button>').join('');
+ const sidebar='<div class="mtools"><label>选择产品入口<select id="surface">'+options+'</select></label><p>surface_id · 示例<code>'+id+'</code></p><p>每项证据绑定实例、账号、工程、会话、版本和有效期。声明、实测、授权分别核对。</p></div>';
+ const info='<div aria-live="polite"><div class="mcap"><h3>'+name+'</h3>'+pill('S4b · 8 项待验','plain')+'</div><p>'+plan+'</p><div class="capabilities">'+choices+'</div>'+detail(caption+' · '+key,proof+limit)+'</div>';
+ const paths='<div class="msummary"><b>MCP</b>　IDE 调框架，先查只读摘要。　<b>ACP</b>　框架主动驱动代理，先协商能力。<br><b>Hooks</b>　仅报告事件，按原号核查，重复事件不能派单。　<b>通用 Skill</b>　复用接入说明和合成样例，不代签或授予权限。</div>';
+ $('demo').innerHTML='<div class="gateway">'+sidebar+'<div>'+info+paths+mLinks(['E4','G5','G6','I2'])+'</div></div>';
+}
+const phases=[
+ ['S3','离线验证','开发测试',[
+  ['proptest','只作为 Rust 开发测试依赖，生成乱序、重复和边界输入。将最小反例固定为回归样例。'],
+  ['Loom · 按需','出现适合建模的进程内同步原语时再评估。SQLite、进程锁和真实中断仍单独验证。']
+ ],'本阶段以合成目标、受限代理和离线事件为界。真实接入尚未开始。'],
+ ['S3.5','单项目自托管','分项核验',[
+  ['a · Git 基线与本机宿主','固定可恢复的版本，分开开发目录、运行副本和私有账本。由用户启动独立 Web 控制台。'],
+  ['b · Codex 只读岗','逐单授权。制作与独验分开，只交文本或补丁，由用户签收。'],
+  ['c · BO-01 至 BO-10','单列十项验收。分别验证自动续领、退回、污染、退出、重连、去重、空队列和新事件。'],
+  ['d · 清单与试运行','导入历史决策、里程碑和待办供核对。导入不派单，试运行另记实证。']
+ ],'S4 暂缓。页面演练不作为真实 Codex 证据，也不授权自动修改源码、合并或上线。'],
+ ['S4a','协作与看板','仅借鉴',[
+  ['Vibe Kanban','参考看板、并行任务和差异审阅交互。用户应能从视图追至原单、持有人、等待条件和证据。']
+ ],'保留框架自身的调度、权限和账本，不引入其他服务或数据库。'],
+ ['S4b','协议与桥接','计划选验',[
+  ['MCP Rust SDK · rmcp','优先试只读入口，检查同号重放、越权拦截和宿主失联。'],
+  ['Inspector 与 Conformance','仅用于工具输入输出检查和协议一致性测试。业务规则另验。'],
+  ['ACP Rust SDK','逐桥验证 codex-acp、claude-agent-acp 和 agy acp。核对历史回放、会话错配、拒权、取消与断线。']
+ ],'固定各端、适配器及协议版本。只开放获准且独立验证过的能力，结果不明只查原号。'],
+ ['S5b / S5c','集成与迁移','可选评估',[
+  ['Worktrunk','与直接使用 Git 对照。验证副本清单、未跟踪改动、钩子控制、失败回收和迁移前后对账。']
+ ],'无明确收益或不能约束副作用时继续用 Git。合入、回退和发布分别核权。']
+];
+function phaseScreen(){
+ const [id,name,status,items,limit]=phases[phase];
+ const list=phases.map(([key,label],i)=>'<button data-phase="'+i+'" aria-pressed="'+(i===phase)+'">'+key+'<span class="sub">'+label+'</span></button>').join('');
+ const path=items.map(([item,why])=>'<li><strong>'+item+'</strong>'+why+'</li>').join('');
+ $('demo').innerHTML='<div class="gateway"><div class="mtools">'+list+'</div><div aria-live="polite"><div class="mcap"><h3>'+id+' · '+name+'</h3>'+pill(status,phase>1?'plain':'good')+'</div><ul class="hpath">'+path+'</ul>'+detail('开放边界',limit)+'<p class="msummary">引入前核对来源、许可、版本、最小功能、升级回归和退出方式。<a href="roadmap.md" target="_blank" rel="noopener noreferrer">查看完整阶段路线 ↗</a></p></div></div>';
+}
+
+// 自托管原型始终使用内存中的合成状态，不共享真实控制台的接口、工单或凭据。
+const bootButton=(key,label,main=false,disabled=false)=>'<button data-boot="'+key+'" '+(main?'class="primary" ':'')+(disabled?'disabled':'')+'>'+label+'</button>';
+const bootPick=(id,label,items,idx)=>'<div class="mchoices"><label>'+label+'<select id="'+id+'">'+items.map(([name],i)=>'<option value="'+i+'" '+(i===idx?'selected':'')+'>'+name+'</option>').join('')+'</select></label></div>';
+function bootFrame(heading,cards,result,actions,ids){
+ $('demo').innerHTML='<div class="journey"><div class="mactive">'+heading+bootButton('reset','重置本场景')+'</div>'+
+  '<div aria-live="polite"><div class="tickets">'+cards+'</div>'+result+'</div><div class="mctrl">'+actions+'</div>'+mLinks(ids)+'</div>';
+}
+const orderTasks=['补上版本标记','解释只读范围','补充恢复说明'];
+const freshOrder=()=>({stage:'draft',count:2,done:0,revision:1,notice:'',blocked:false});
+let order=freshOrder();
+function orderScreen(){
+ const {stage,count,done,revision,notice,blocked}=order;
+ const draft=stage==='draft',idle=stage==='idle',active=!draft&&!idle;
+ const current=active?['甲','乙','丙'][done]+' · 第 '+revision+' 版':'';
+ const heading='<div class="row"><b>G-35 · 完善使用说明'+(count>2?'　G-36 · 恢复指引':'')+'</b>'+pill(draft?'示例草稿':'已签收 '+done+' / '+count,'cool')+pill('自动改源、合入、发布均为 0')+'</div>';
+ const cards=orderTasks.map((name,i)=>{
+  const title=['甲','乙','丙'][i]+' · '+name;
+  if(i>=count)return runTicket(title,'未提交','plain','待队列清空后追加','追加前不会占用办理席位。');
+  if(draft)return runTicket(title,'待授权','plain','同一目标的第 '+(i+1)+' 项要求','候选仅限文本或补丁。');
+  if(i<done)return runTicket(title,'已签收','good','本版候选和独验意见已留存','仅确认交付，不执行补丁。');
+  if(i>done)return runTicket(title,'排队中','plain','等待上一项签收','满足条件后自行领取。');
+  const [label,role,next]={
+   make:['制作中','Codex · 只读岗','只提交本项的文本或补丁。'],
+   review:[blocked?'待换复核岗':'待独验','独立复核岗',blocked?'已有制作历史，禁止取件。':'只核对本版候选与验收条件。'],
+   sign:['待签收','用户 · 本机 Web','独验通过，仍等用户决定。'],
+   hold:['待核查','用户 · 本机 Web','修订次数已达上限。']
+  }[stage];
+  return runTicket(title,label,blocked||stage==='hold'?'risk':'cool',role+' · 第 '+revision+' 版',next);
+ }).join('');
+ const prompt={
+  draft:['下达一个目标，两项要求','实际办理时，在“工单中心”逐行列出要求。仅授权本次制作和独验。真实调用可能联网并消耗账号额度。','模拟授权并提交目标'],
+  make:[current+' 已领取','只读岗在隔离环境制作候选。框架保留原号和版本，交回后等待独验。','模拟交回候选'],
+  review:[blocked?'复核资格不符，暂停取件':current+' 已冻结',blocked?'须改用未参与制作、上下文干净的新复核岗。':'先做无材料自检。合格后仅核对任务、验收条件和候选。独验退回最多自动修订一次。',blocked?'换合格复核岗':'模拟独验通过'],
+  sign:[current+' 等待用户签收','独验确认候选符合“'+(orderTasks[done]||'')+'”的要求。签收只确认本版交付，不改写工程。','模拟人工签收'],
+  hold:['再次退回，暂停自动修订','两版候选和反例均可追溯。等待用户核查，无新调用。可重置本场景试验其他路径。',''],
+  idle:['队列为空，等待新增任务','没有可领取项，停止循环请求。仍需按目标核查验收结果。',count<3?'模拟另批丙 · G-36':'']
+ }[stage];
+ let buttons=prompt[2]?bootButton('advance',prompt[2],true):'';
+ if(stage==='review'&&!blocked)buttons+=bootButton('contaminate','模拟复核污染');
+ if((stage==='review'||stage==='sign')&&!blocked)buttons+=bootButton('reject','退回修订');
+ if(active&&revision>1)buttons+=bootButton('stale','重放旧版意见');
+ if(!draft)buttons+=bootButton('repeat','重复通知')+bootButton('conflict','同号改内容');
+ const result=detail(prompt[0],prompt[1]+(notice?'<br><b>最近记录　</b>'+notice:''),blocked||stage==='hold');
+ bootFrame(heading,cards,result,buttons,['BO-01','BO-02','BO-03','BO-04','BO-08','BO-09','BO-10']);
+}
+function orderAction(key){
+ const o=order;
+ if(key==='reset')order=freshOrder();
+ if(key==='advance'){
+  o.notice='';
+  switch(o.stage){
+   case 'draft':o.stage='make';o.notice='已登记两项，甲领单一次。';break;
+   case 'make':o.stage='review';break;
+   case 'review':if(o.blocked)o.blocked=false;else o.stage='sign';break;
+   case 'sign':
+    o.done++;o.revision=1;o.stage=o.done<o.count?'make':'idle';
+    o.notice=o.stage==='make'?'上一项已签收，下一项自动领取一次。':'已签收本批末项，等待新事件。';break;
+   case 'idle':
+    if(o.count<3){o.count++;o.stage='make';o.notice='新任务唤起一次领取，之前的空领结果不变。';}break;
+  }
+ }
+ if(key==='reject'){
+  if(o.revision===1){o.notice='首版缺少示例，保留反例，在原单上修订。';o.revision++;o.stage='make';}
+  else{o.notice='第二版仍缺少示例，已保存反例。';o.stage='hold';}
+ }
+ if(key==='contaminate'){o.blocked=true;o.notice='复核岗曾参与制作，未向该岗发放材料。';}
+ if(key==='stale')o.notice='旧意见与当前候选版本不符，已拒绝。';
+ if(key==='repeat')o.notice='原事件已处理，没有新增领取或 Codex 调用。';
+ if(key==='conflict')o.notice='同一请求号对应不同内容，拒绝改写原结果。';
+ orderScreen();
+}
+
+const versionCases=[
+ ['基线、独验和停写记录齐全','可以申请人工冷切换','核过 Git 提交、构建摘要、独立测试、备份和回退条件。原实例已退出，未决已清。仍须用户批准并在启用后核对原单。'],
+ ['开发目录已有未提交的修改','拒绝把工作目录当运行版','保留工作内容。先核对修改并形成明确的 Git 基线，运行中的稳定版继续使用独立副本。'],
+ ['私有账本与开发目录混放','暂停使用该目录','私有账本、备份和凭据应留在本机非同步目录。候选只用隔离数据，禁止复制活动账本作为第二个写入点。'],
+ ['候选与独验时的摘要不同','本次独验失效','回到隔离副本，按新版本重跑原测试与相邻回归。旧签收不能授权新版本。'],
+ ['旧实例仍可能写入','禁止启动第二写者','停派、保全原件，确认旧实例已退出。关闭浏览器或 IDE 不能证明宿主已停止。'],
+ ['原调用结果不明或存在停令','保持停派','按原号核对调用结果。有效停令须由有权人单独解除，换版和重启均不能解停。'],
+ ['上一稳定版读不了现有记录','禁止直接回退','保全现有账本与新增记录，隔离修复后向前升级。不能恢复旧备份覆盖当前数据。']
+];
+let versionCase=0,versionChecked=false;
+function versionScreen(){
+ const [,title,why]=versionCases[versionCase];
+ const cards=runTicket('稳定版 A','受保护','good','从固定 Git 基线构建','运行副本与开发目录分离。禁止就地覆盖。')+
+  runTicket('候选版 B','隔离验证','cool','开发目录产生新候选','在隔离副本独立复验，不连接原私有账本。')+
+  runTicket('上一稳定版 R','回退备用','plain','保留程序和版本依据','先查记录兼容性。程序回退不倒退账本。');
+ const result=versionChecked?detail(title,why,versionCase!==0):detail('切换前先核对','私有账本只允许一个写入者。需要查验候选、停写和恢复依据，任何按钮都不会实际更新程序。');
+ const actions=bootButton('check','模拟核对条件',true,versionChecked)+bootButton('recover','查看降级与接管 →');
+ bootFrame(bootPick('versionGuard','选择版本保护条件',versionCases,versionCase),cards,result,actions,['BO-06','I1','I5']);
+}
+
+// 运行正常时先通过框架登记与复核。灾难时由人直接接管，两条路径都要停写和独验。
+const isolateHost=['停写保全','原号待核','保全私有账本、版本清单、日志和未决清单。查明旧写者和在途，未知时禁止重发或启动第二实例。','模拟核清在途并隔离旧实例'];
+const checkRepair=['独立复验','B 待核','停派','在隔离副本重现原失败，验证修复、相邻功能、记录兼容性及恢复方案。候选不能自验。','模拟独立复验通过'];
+const coldCut=[
+ ['人工修复','旧实例已退出','未决已清','原件保持不动。由人在开发副本修复，建立新 Git 基线，单独构建候选 B。','模拟完成隔离修复'],
+ checkRepair,
+ ['等待用户批准','B 已验','停派','比对本次候选摘要、备份、原单和停写回执。必须由人批准冷切换，禁止自动合并或上线。','模拟人工批准并启用 B'],
+ ['启动核对','B 已启动','仍停派','核对唯一写者、原号、已签收结果、未决和停令。保留稳定版 A 供兼容时回退。此时尚不能认定恢复。','模拟核对通过并获准复工'],
+ ['原单恢复','B 已生效','交回 1 次','原单沿检查点交回一次，等待独验和人工签收。已签收项未重办，没有自动发布。','']
+];
+const outages=[
+ ['框架无法安全运行',[['人工接管',...isolateHost],...coldCut],['BO-05','BO-06']],
+ ['框架可用，发现自身缺陷',[
+  ['框架内登记','A 运行中','原单在办','关联历史缺陷和反例，暂停受影响的工作。用本机 Web 批准只读岗给出修复建议或补丁。','模拟提交修复任务'],
+  ['框架内复核','A 运行中','待签收','独立复核岗已核对候选补丁。用户签收只接受本次成果，仍须单独决定是否采纳。','模拟签收并停派'],
+  ['切换准备',...isolateHost],...coldCut
+ ],['BO-01','BO-02','BO-06']],
+ ['Codex 会话退出',[
+  ['执行中断','A 运行中','原调用待核','保留原单和调用号。没有回件不等于没有在途，禁止并行新开补发。','模拟核清残留与结果'],
+  ['可申请恢复','A 运行中','原单待续','已确认旧进程退出、未交付且无残留效果。复查停令和本单授权，再沿原单办理。','模拟获准续办并交回'],
+  ['候选已交回','A 运行中','待独验','原单只新增一版候选。独验和人工签收仍不可跳过。','']
+ ],['BO-05']],
+ ['宿主意外退出',[
+  ['宿主失联','A 已中断','停止派发','先隔离原进程，核实无第二写者。用已核验的稳定版冷开原库，不替换原数据。','模拟冷开原库'],
+  ['核对中','A 独占原库','保持停派','校验停令、未决和消费位置。甲已经签收，乙尚未领取。确认在途已清后再复工。','模拟核清并恢复'],
+  ['续领恢复','A 运行中','乙领取 1 次','原签收只消费一次，甲未重做。再次启动不能取得第二份写权。','']
+ ],['BO-06','BO-08']],
+ ['图形 IDE 断开重连',[
+  ['IDE 已关闭','A 运行中','原单在办','本机 Web 与宿主独立存活。记录原宿主身份、原号和断开前进度，不补发任务。','模拟重开 IDE 并查原号'],
+  ['IDE 已重连','A 运行中','候选已交回','对照断开前、离线中和重连后的同一宿主与原单，未重复建单。本页演练不证明真实图形端已重连。','']
+ ],['BO-07']]
+];
+let outage=0,rescueStep=0,rescueHeld=false;
+function rescueScreen(){
+ const [,steps,ids]=outages[outage];
+ const [role,host,work,why,action]=steps[rescueStep];
+ const cards=runTicket('本机宿主',host,'plain','独立于图形 IDE','旧实例与新实例不能同时写账本。')+
+  runTicket('工单 T-35',work,action?'risk':'good','保留同一原号','在途或结果不明时只查原号。')+
+  runTicket('当前步骤',String(rescueStep+1)+' / '+steps.length,'cool',role,'切换故障后从头演练。');
+ const result=rescueHeld?detail('复验失败，保持停写','B 未启用。保留反例，交由人工修订后重新独立复验。',true):detail(role,why,!!action);
+ let buttons=action?bootButton('advance',rescueHeld?'返回人工修复':action,true):'';
+ if(steps[rescueStep]===checkRepair&&!rescueHeld)buttons+=bootButton('fail','模拟复验失败');
+ bootFrame(bootPick('outage','选择故障',outages,outage),cards,result,buttons,ids);
+}
+function bootAction(key){
+ if(page===bootPage)orderAction(key);
+ else if(page===bootPage+1){
+  if(key==='recover'){page=bootPage+2;showPage();mFocus('#outage');return;}
+  if(key==='reset')versionCase=0;
+  versionChecked=key==='check';versionScreen();
+ }else{
+  if(key==='reset'){outage=0;rescueStep=0;rescueHeld=false;}
+  if(key==='fail')rescueHeld=true;
+  if(key==='advance'){rescueStep+=rescueHeld?-1:1;rescueHeld=false;}
+  rescueScreen();
+ }
+ const current=$('demo').querySelector('[data-boot="'+key+'"]:not(:disabled)');
+ (current||$('demo').querySelector('.primary:not(:disabled)')||$('demo').querySelector('[data-boot="reset"]')).focus({preventScroll:true});
+}
+
+const topics=pages.flatMap(p=>p[5]);
+const notes=Object.fromEntries(topics.map(t=>[t,{vote:'未评议',note:''}]));
+let page=bootPage, selected=2, filter=0, step=0, restart=false, fault='ok', subject=topics[0];
+const choices={p:'P1',mode:'逻辑预约',condition:'安全点已核实',stop:false,route:'组播',rule:'必需全数通过',reply:'一岗离线'};
+const pill=(text,kind='plain')=>'<span class="pill '+kind+'">'+text+'</span>';
+const route=items=>'<div class="track">'+items.map(i=>'<span class="stage">'+pill(i,'cool')+'</span>').join('')+'</div>';
+const detail=(head,body,caution=false)=>'<div class="detail '+(caution?'risk':'')+'"><b>'+head+'</b><p>'+body+'</p></div>';
+const group=(arr,sel,key)=>'<div class="inline">'+arr.map((a,i)=>'<button data-'+key+'="'+i+'" aria-pressed="'+(sel===i)+'">'+a+'</button>').join('')+'</div>';
+const pick=(key,name,opts)=>'<label>'+name+'<select data-field="'+key+'">'+opts.map(v=>'<option'+(choices[key]===v?' selected':'')+'>'+v+'</option>').join('')+'</select></label>';
+const node=(label,body,txt,kind)=>'<div class="node">'+pill(txt,kind)+'<strong>'+label+'</strong><small>'+body+'</small></div>';
+const split=(fields)=>'<div class="split"><div class="tools">'+fields+'</div><div class="output" id="out" aria-live="polite"></div></div>';
+const cards=[
+ ['就绪','P1','时限内的修复','排队等候席位','执行岗待领','可提出让出请求。对方尚未完成停写和清理，不能提前取得执行权。',['目标已核','依赖已验','等待容量']],
+ ['执行中','P3','批量整理','占用 1 个席位','制作岗持票','让出前须封存检查点、核清外部效果并释放占用。点击“调度与资源”比较不同条件。',['已领取','制作中','下一个安全点']],
+ ['复核中','P2','候选版本复验','第 2 版 · 已通过 1 / 2','独立操作复核岗待回','第一版的退回反例保留在原单。第二版盲审已通过，仍缺操作证据。补证后重新核验，再由有权人签收。',['第 1 版退回','原单修订','第 2 版盲审通过','待操作复核']],
+ ['已交付','P2','已验收的子项','签收回执已核实','签收岗已确认','该子项已满足自身验收条件，仍须单独核对父级集成目标。交付后按空闲资源继续评估下一项。',['自测','独立复核','签收','接续评估']]
+];
+function board(){
+ const show=i=>!filter||(filter===1?i===0||i===2:i!==3);
+ if(!show(selected))selected=0;
+ const c=cards[selected];
+ $('demo').innerHTML='<div class="between" style="margin-bottom:15px"><h3>示例迭代 <span class="sub">　4 个独立工作项</span></h3>'+group(['全部','等待条件','未交付'],filter,'filter')+'</div><div class="board">'+cards.map((k,i)=>'<div class="col"><div class="cap"><i class="dot c'+i+'"></i>'+k[0]+' <small>'+Number(show(i))+'</small></div>'+(show(i)?'<button class="card" data-card="'+i+'" aria-pressed="'+(i===selected)+'"><span class="between">'+pill(k[1],['risk','plain','cool','good'][i])+'<small style="margin:0">样例 0'+(i+1)+'</small></span><b>'+k[2]+'</b><small>'+k[3]+'</small></button>':'<div class="empty">筛选后为空</div>')+'</div>').join('')+'</div><div class="detail" aria-live="polite"><div class="between"><b>'+c[2]+'</b>'+pill(c[4],'good')+'</div>'+route(c[6])+'<p>'+c[5]+'</p></div>';
+}
+function schedule(){
+ const {p,mode,condition,stop}=choices;
+ const view=mode==='只读观测',controlled=mode==='受控分配',missing=condition==='信号或回读缺失';
+ let title='可请求让出，尚未取得席位', body='持有人同意后需保存检查点并核实释放。再由所有合格申请者重新竞争。',ok=false;
+ if(stop){title='停令生效';body='停止新增办理，保全现场并核对在途。优先级和抢占请求均不能绕过停令。'}
+ else if(p==='P0 未核准'){title='拒绝最高级别申请';body='需要特别授权。不能自行改为其他等级继续。'}
+ else if(missing && mode!=='逻辑预约'){title='暂停关联资源准入';body='重新核实当前状态，不能把缺失的观测或控制回执当作空闲。'}
+ else if(!['P1','P0 已核准'].includes(p)){title='等待正常释放';body='P2 至 P4 只参与排序，即使长期等待获提序，也没有抢占资格。'}
+ else if(['提交临界区','独立复核中','外部效果未知'].includes(condition)){title='等待安全条件变化';body=condition==='外部效果未知'?'核对原操作，保留占用。超时不能重发或换人。':'该阶段受保护。先等待原动作结束，不能强制停止持有者。'}
+ else ok=true;
+ const tip=view?'样本只决定是否准入，不能保证物理独占。':controlled?'仅经授权且能阻止旧持有人继续操作的资源可用。':'只约束遵守框架的参与者，无需采集本机信号。';
+ $('out').innerHTML='<h3>容量 1　·　当前可分配 0</h3><div class="nodes">'+node('当前持有人','按原票据继续核对','P3','plain')+node('共享席位',mode,'占用中','risk')+node('申请者','仍未获得写权',p,'cool')+'</div>'+detail(title,body,!ok)+(ok?route(['同意让出','封存进度','确认释放','重新竞争']):'')+'<p class="sub" style="margin-top:12px">'+tip+'</p>';
+}
+function comm(){
+ const {rule,reply}=choices, race=rule==='竞争领取',notice=rule==='仅通知',all=rule==='必需全数通过',notback=reply==='一岗离线',veto=reply==='一岗异议',revoked=reply==='办理前撤权';
+ let title,body,risk=false,who=['甲岗','乙岗','丙岗'],states=['支持','支持',notback?'待回':veto?'反对':'支持'];
+ if(revoked){title='原委托已撤销';body='停止全部新增办理。名册仍可追溯，已发生的动作另行对账。';states=['失效','失效','失效'];risk=true;}
+ else if(race){title='只有甲岗可以办理';body='假设甲岗最先成功取得原单与整组资源。其他人收到消息不产生额外写权。异议不能直接转移已生效的办理权。';states=['已领取','未取得',notback?'未上线':'未取得'];}
+ else if(notice){title=notback?'一份通知待收':'已收件，无需表决';body='按岗保留收件记录。通知不分配工作，回执不构成批准。';states=['已收','已收',notback?'待收':'已收'];}
+ else if(all){title=veto?'必需复核退回':notback?'缺一份必需结果':'必需结果已齐，转待签收';body=veto?'保留反例，在原单修订。不能用另外两票抵消。':notback?'不能把离线当同意。按原分支接续，核对后再汇总。':'复核结果属于本版，须由有权人核实最终签收。';risk=notback||veto;states=['通过','通过',notback?'待回':veto?'退回':'通过'];}
+ else {title='已达到咨询门槛，只形成建议';body='示例已到截止点，三岗中至少两岗支持，无必需席位。保留异议或缺席记录。超出决定范围时逐级汇总一次。';}
+ $('out').innerHTML='<h3>'+(choices.route==='组播'?'按组解析并冻结名单':'显式选择甲、乙、丙三岗')+'</h3><div class="nodes">'+states.map((s,i)=>node(who[i],revoked?'原范围已失效':all?'独立分支':race?'竞争同一分支':notice?'通知回执':'咨询意见',s,['退回','失效','反对'].includes(s)?'bad':['支持','通过','已收','已领取'].includes(s)?'good':'risk')).join('')+'</div>'+detail(title,body,risk)+'<p class="sub" style="margin-top:12px">演示只向汇总岗显示结果。盲审者看不到作者、其他成员或票数。</p>';
+}
+const plan=[
+ [
+ ['盘点','原范围继续工作','列明提交、暂存差异、忽略项、外部证据与未决消息，逐项选择处理方式。'],
+ ['预演','目标只读','按共享写集和依赖分批，在空目录准备候选，关掉发送与自动执行。'],
+ ['停写','该批暂停写入','核对每个写入者的停写证明，确认在途动作，补齐末次增量并记录水位。'],
+ ['验证','该批仍停写','重建环境，核查文件、原单和回执。负责人恢复后独立复验，签收仅允许进入切换。'],
+ ['交权','目标取得唯一写权','同一事务核对原映射、停写证明和水位，提交目标映射。旧写入口失效。'],
+ ['观察','目标侧继续工作','核对一次领取至验收，检查未解释差异为零，才允许迁移工单最终签收。回收另行核准。']
+ ],
+ [
+ ['登记','旧进程有效','固定入口登记切换操作，继续受理查询，核对版本与回退条件。'],
+ ['追赶','候选只读','候选按序读取快照后的事件，比较在途、收件和资源。禁止候选投递。'],
+ ['停写','业务写入暂停','旧进程停止领取和发送，核对停写、最后事务序号和未决清单。停令仍优先处理。'],
+ ['核验','仍可查快照','追平最终水位，确认版本、绑定与证据兼容。缺证不能交权。'],
+ ['换代','新进程生效，待放行','原子提交新进程与代次，旧进程失效。任务的尝试号和任期保持不变。'],
+ ['恢复','新进程可写','核实旧写入被拒、停令与收件记录无误，重建当前代次凭据，再处理未完动作。']
+ ]
+];
+function handover(){
+ const s=plan[+restart], ceiling=fault==='before'?3:fault==='after'?4:5;
+ step=Math.min(ceiling,step);
+ const blocked=step===ceiling&&fault!=='ok', after=fault==='after';
+ let head=s[step][1],explanation=s[step][2];
+ if(blocked){head=after?'提交成功，确认丢失':'停写证明不全，禁止交权';explanation=after?'先关闭新增写入，按原操作号查回执。只承认已提交的目标，不重复提交。核实当前状态后才恢复。':'保留原归属与停写限制。等待原件核实，不能用超时代替确认。';}
+ $('demo').innerHTML='<div class="between">'+group(['工作树迁移','协调进程热重启'],+restart,'kind')+'<label class="inline">故障条件<select id="fault">'+[['ok','无故障'],['before','切换前缺证'],['after','提交后确认丢失']].map(([k,label])=>'<option value="'+k+'" '+(k===fault?'selected':'')+'>'+label+'</option>').join('')+'</select></label></div><div class="rail">'+s.map((entry,i)=>'<button data-step="'+i+'" class="'+(i<step?'past':i===step?'here':'')+'" '+(i>ceiling?'disabled':'')+' aria-current="'+(i===step?'step':'false')+'"><small>0'+(i+1)+'</small>'+entry[0]+'</button>').join('')+'</div>'+detail(head,explanation,blocked)+'<div class="between navstep"><span class="sub">'+(restart?'进程代次 '+(step<4?'N':'N + 1')+'　·　同一任务与任期':'按批切换　·　无关联范围继续工作')+'</span><div class="row"><button data-step="0">回到起点</button><button class="primary" data-step="'+(step+1)+'" '+(step>=ceiling?'disabled':'')+'>'+(blocked?'待核对':step===5?'演示完成':'下一步 →')+'</button></div></div>';
+}
+function showPage(){
+ stopReplay();
+ const p=pages[page];
+ zone=zones.findIndex(z=>z[2].includes(page));
+ $('zones').innerHTML=zoneOrder.map(i=>'<button data-zone="'+i+'" aria-pressed="'+(zone===i)+'">'+zones[i][0]+'<span>'+zones[i][1]+'</span></button>').join('');
+ $('headline').textContent=zoneTitles[zone][0];$('standfirst').textContent=zoneTitles[zone][1];
+ $('nav').hidden=zones[zone][2].length===1;
+ $('nav').classList.toggle('short',zone>=runZone);
+ $('nav').innerHTML=zones[zone][2].map((i,n)=>'<button data-page="'+i+'" aria-pressed="'+(i===page)+'"><span class="num">0'+(n+1)+'</span><span><strong>'+pages[i][0]+'</strong><small>'+pages[i][1]+'</small></span></button>').join('');
+ $('title').textContent=p[2];$('intro').textContent=p[3];$('spec').href=p[4]+'.md';
+ $('spec').textContent=page===runPage?'查看 S3 验收记录 ↗':'查看专题设计 ↗';
+ $('topic').innerHTML=p[5].map(t=>'<option>'+t+'</option>').join('');
+ loadNote(p[5][0]);
+ if(page===0)board();
+ if(page>=4&&page<=7)labScreen();
+ if(page===8)rustScreen();
+ if(page===9)caseScreen();
+ if(zone===4)mScreen();
+ if(page===historyPage)hScreen();
+ if(page===runPage)deliveryScreen();
+ if(page===runPage+1)dualScreen();
+ if(page===runPage+2)gapScreen();
+ if(page===entryPage)entryScreen();
+ if(page===entryPage+1)phaseScreen();
+ if(zone===bootZone)[orderScreen,versionScreen,rescueScreen][page-bootPage]();
+ if(page===1){
+ $('demo').innerHTML=split(pick('p','申请者基准优先级',['P0 未核准','P0 已核准','P1','P2','P3','P4'])+pick('mode','资源管理方式',['逻辑预约','只读观测','受控分配'])+pick('condition','当前条件',['安全点已核实','提交临界区','外部效果未知','独立复核中','信号或回读缺失'])+'<label class="check"><input type="checkbox" data-field="stop" '+(choices.stop?'checked':'')+'>存在有效停令</label>');
+ schedule();
+ }
+ if(page===2){
+ $('demo').innerHTML=split(pick('route','选择收件人',['组播','多播'])+pick('rule','办理与汇总规则',['必需全数通过','咨询至少两票','竞争领取','仅通知'])+pick('reply','模拟情况',['全部正常','一岗离线','一岗异议','办理前撤权']));
+ comm();
+ }
+ if(page===3){handover();loadNote(p[5][+restart]);}
+}
+function loadNote(t){subject=t;$('topic').value=t;$('vote').value=notes[t].vote;$('note').value=notes[t].note;$('tip').textContent='';}
+function saveNote(){
+ notes[subject]={vote:$('vote').value,note:$('note').value};
+ $('tip').textContent='';
+ let done=topics.map(t=>notes[t].vote!=='未评议'||!!notes[t].note.trim());
+ let count=done.filter(Boolean).length;
+ $('count').textContent=count;
+ $('cover').innerHTML='已反馈 '+count+' / '+topics.length+' 项<div class="meter">'+done.map(v=>'<span class="'+(v?'on':'')+'"></span>').join('')+'</div>';
+}
+$('note').addEventListener('input',saveNote);
+$('vote').addEventListener('change',saveNote);
+$('topic').addEventListener('change',e=>loadNote(e.target.value));
+$('nav').addEventListener('click',e=>{let b=e.target.closest('button');if(!b)return;page=+b.dataset.page;showPage();$('nav').querySelector('[aria-pressed=true]').focus({preventScroll:true});});
+$('zones').addEventListener('click',e=>{
+ const b=e.target.closest('button');if(!b)return;
+ const z=+b.dataset.zone;
+ testGroup=zone===bootZone?'BO':zone===runZone?'S3':zone===runZone+1?'E':page===historyPage?'M':zone===4?'J':'';page=zones[z][2][0];backTo=null;focusCase='';term='';showPage();
+ $('zones').querySelector('[aria-pressed=true]').focus({preventScroll:true});
+});
+$('demo').addEventListener('input',e=>{
+ if(e.target.id==='find'){term=e.target.value;focusCase='';showCases();}
+ if(e.target.id==='historySearch'){h.query=e.target.value;hResults();}
+});
+$('demo').addEventListener('click',e=>{
+ const b=e.target.closest('button');if(!b||b.disabled)return;
+ const d=b.dataset;
+ if('boot'in d){bootAction(d.boot);return;}
+ if('run'in d){
+  [deliveryAction,dualAction,gapAction][page-runPage](d.run);
+  const current=$('demo').querySelector('[data-run="'+d.run+'"]:not(:disabled)');
+  (current||$('demo').querySelector('.primary:not(:disabled)')||$('demo').querySelector('[data-run="reset"]'))?.focus({preventScroll:true});
+  return;
+ }
+ if('ability'in d){ability=+d.ability;entryScreen();}
+ if('phase'in d){phase=+d.phase;phaseScreen();}
+ if(page===historyPage&&!('case' in d)){hClick(d);return;}
+ if('mm'in d){
+  m.modes[m.scope]=+d.mm;
+  if(m.modes[m.scope]<2)m.frame=0;
+  if(m.modes[m.scope]<3)m.inject=0;
+  m.approval=0;m.post=0;mScreen();loadNote(pages[10][5][0]);
+  mFocus('[data-mm="'+d.mm+'"]');return;
+ }
+ if('ma'in d){mAct(d.ma);return;}
+ if('case'in d){backTo=page;page=9;focusCase=d.case;term='';testGroup=d.case.startsWith('BO-')?'BO':d.case[0];showPage();$('cases').querySelector('details[open] summary').focus();return;}
+ if('back'in d){page=backTo??4;backTo=null;showPage();($('demo').querySelector('[data-case="'+focusCase+'"]')||$('demo').querySelector('[data-case]'))?.focus();return;}
+ if('pkg'in d){pkg=+d.pkg;rustScreen();}
+ if('mod'in d){pkg=0;mod=+d.mod;rustScreen();}
+ if('test'in d){testGroup=d.test;term='';focusCase='';caseScreen();}
+ if('card'in d){selected=+d.card;board();}
+ if('filter'in d){filter=+d.filter;board();}
+ if('kind'in d){restart=!!+d.kind;step=0;handover();loadNote(pages[3][5][+restart]);}
+ if('step'in d){step=+d.step;handover();}
+ const k=Object.keys(d)[0];if(k)$('demo').querySelector('[data-'+k+'="'+d[k]+'"]')?.focus({preventScroll:true});
+});
+$('demo').addEventListener('change',e=>{
+ const el=e.target;
+ if(el.id==='versionGuard'){versionCase=+el.value;versionChecked=false;versionScreen();mFocus('#versionGuard');return;}
+ if(el.id==='outage'){outage=+el.value;rescueStep=0;rescueHeld=false;rescueScreen();mFocus('#outage');return;}
+ if(el.id==='dualFault'){dual=newDual(+el.value);dualScreen();mFocus('#dualFault');return;}
+ if(el.id==='surface'){surface=+el.value;entryScreen();mFocus('#surface');return;}
+ if(el.id==='historyFilter'){h.area=el.value;hResults();return;}
+ if('hfield' in el.dataset){
+  const key=el.dataset.hfield,demo=hDemos[h.id];
+  demo[key]=+el.value;demo.last=null;demo.message='';
+  hDetail();mFocus('[data-hfield="'+key+'"]');
+  hTopic();return;
+ }
+ if('ms'in el.dataset){
+  const key=el.dataset.ms;
+  stopReplay();m[key]=+el.value;
+  if(['scope','issue','guard'].includes(key)){m.frame=0;m.inject=0;}
+  if(!['approval','post'].includes(key)){m.approval=0;m.post=0;}
+  if(key==='post')m.approval=0;
+  mScreen();mFocus('[data-ms="'+key+'"]');
+  loadNote(pages[page][5][key==='guard'||key==='inject'||(key==='post'&&m.post>=4)?1:0]);return;
+ }
+ if('lab'in el.dataset){
+  const pick=+el.dataset.lab,state=labState[page-4];state[pick]=+el.value;if(pick===0)state[1]=0;
+  labScreen();$('demo').querySelector('[data-lab="'+pick+'"]').focus({preventScroll:true});return;
+ }
+ if(el.id==='fault'){fault=el.value;step=fault==='before'?3:fault==='after'?4:0;handover();$('fault').focus({preventScroll:true});return;}
+ const key=el.dataset.field;if(!key)return;
+ choices[key]=el.type==='checkbox'?el.checked:el.value;
+ if(page===1){schedule();loadNote(pages[1][5][key==='mode'?2:key==='p'?0:1]);}
+ if(page===2){comm();loadNote(pages[2][5][key==='route'?0:1]);}
+});
+$('export').addEventListener('click',()=>{
+ const result={format:'workflow-design-feedback/v1',design:'第四版设计稿',topics:topics.map(t=>({topic:t,...notes[t]}))};
+ const a=document.createElement('a');
+ const url=URL.createObjectURL(new Blob([JSON.stringify(result,null,2)],{type:'application/json;charset=utf-8'}));
+ a.href=url;a.download='workflow-design-feedback.json';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);
+ $('tip').textContent='已请求浏览器下载 '+topics.length+' 项评审表，未填写的主题标为未评议。';
+});
+showPage();saveNote();
+</script>
+</body>
+</html>

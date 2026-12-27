@@ -1,0 +1,362 @@
+[
+  {
+    "id": "DEC-CORE",
+    "title": "既定架构与账本边界",
+    "phase": "历史",
+    "summary": "采用五个 Rust 包和二十项领域职责。每个工程只有一个有效写入者和一份私有业务账本。Python 参考实现与离线页面不参与派单。",
+    "source": "docs/design/rust-modules.md",
+    "depends": "",
+    "checks": ""
+  },
+  {
+    "id": "MS-S1",
+    "title": "S1 · 命令终局与逐版独验",
+    "phase": "历史",
+    "summary": "内存账本保留空领和业务拒绝。旧意见不能改变第二版。七项架构复现中的 R1–R6 已纳入本阶段验证，调试版和发布版各通过 44 项测试。",
+    "source": "docs/design/s1-acceptance.md",
+    "depends": "DEC-CORE",
+    "checks": "A4 F1"
+  },
+  {
+    "id": "MS-S2",
+    "title": "S2 · 持久化与冷恢复",
+    "phase": "历史",
+    "summary": "本机 SQLite 验证独占打开、停令、提交水位、增量恢复和原号核对。覆盖四个真实进程中断点，调试版和发布版各通过 81 项测试。",
+    "source": "docs/design/s2-acceptance.md",
+    "depends": "MS-S1",
+    "checks": "F2 I1 I3 I4 I5"
+  },
+  {
+    "id": "S2-01",
+    "title": "旧备份可能覆盖已提交的撤权",
+    "phase": "历史",
+    "summary": "提交后发布水位前发生中断。修复后先保留待核标记，原库确认提交或回滚前拒绝恢复旧备份。保护用例见 disk.rs。",
+    "source": "docs/design/s21-acceptance.md",
+    "depends": "MS-S2",
+    "checks": ""
+  },
+  {
+    "id": "S2-02",
+    "title": "复制私有目录后可出现第二写者",
+    "phase": "历史",
+    "summary": "复制库会带走身份文件。打开和恢复都要复核原规范目录，拒绝副本，原库水位不变。保护用例见 recovery.rs。",
+    "source": "docs/design/s21-acceptance.md",
+    "depends": "MS-S2",
+    "checks": ""
+  },
+  {
+    "id": "S2-03",
+    "title": "缺件或串号回执曾错误解除未决",
+    "phase": "历史",
+    "summary": "原件须绑定工程、操作、意图和结论。缺件、串号或翻转结论时保留待核，正确回执只结清原操作。",
+    "source": "docs/design/s21-acceptance.md",
+    "depends": "MS-S2",
+    "checks": ""
+  },
+  {
+    "id": "S2-04",
+    "title": "全局停令期间仍受理未知工单",
+    "phase": "历史",
+    "summary": "先核停令，停写时既不占命令号也不推进水位。解除后原号才可记录未知工单的终局。",
+    "source": "docs/design/s21-acceptance.md",
+    "depends": "MS-S2",
+    "checks": ""
+  },
+  {
+    "id": "S2-05",
+    "title": "错误持票上下文可探测版本并占号",
+    "phase": "历史",
+    "summary": "版本比较前先核对持票上下文。错上下文不能取得版本差异，命令号保留给有权主体。与 S2-04 共用一个保护测试。",
+    "source": "docs/design/s21-acceptance.md",
+    "depends": "MS-S2",
+    "checks": ""
+  },
+  {
+    "id": "MS-S21",
+    "title": "S2.1 · 检索、纠错与原号重开",
+    "phase": "历史",
+    "summary": "维护关闭时仍可查历史。对五个历史问题重跑四项保护测试，模拟复发另计。调试版和发布版各通过 102 项测试。",
+    "source": "docs/design/s21-acceptance.md",
+    "depends": "S2-01 S2-02 S2-03 S2-04 S2-05",
+    "checks": "M1 M2 M3 M4 M5 M6 M7 M8"
+  },
+  {
+    "id": "S2.1-01",
+    "title": "主单归并曾越过间接关联的局部停令",
+    "phase": "历史",
+    "summary": "若甲归乙后甲暂停，乙归丙也会改变甲。修复后比较归并前后整条链并查停令。与 S2-04 相关，两案根因不同。",
+    "source": "docs/design/s21-acceptance.md",
+    "depends": "MS-S21 S2-04",
+    "checks": ""
+  },
+  {
+    "id": "MS-S3",
+    "title": "S3 · 一次目标与故障后续领",
+    "phase": "历史",
+    "summary": "单工程模拟目标验证退回、覆盖回退、双线故障和 R7。签收后中断再冷开，三方分别消费一次且后继只领一次。调试版和发布版各通过 131 项测试。",
+    "source": "docs/design/s3-acceptance.md",
+    "depends": "MS-S21",
+    "checks": "A3 A5 A6 B3 B6 F3 F4 F5 F6 G1 G2 G3"
+  },
+  {
+    "id": "UI-S3",
+    "title": "S3 · 离线原型的交互基线",
+    "phase": "历史",
+    "summary": "S3 记录包含 35 个评议主题、JSON 导出、七种视口和三端能力演练。后续更新保留旧评议标识。演示数据不接生产账本。",
+    "source": "docs/design/s3-acceptance.md",
+    "depends": "MS-S3",
+    "checks": ""
+  },
+  {
+    "id": "DEC-TOOLS",
+    "title": "开源工具的采用原则",
+    "phase": "历史",
+    "summary": "S3 仅把 proptest 用于开发测试。协议桥、工作树管理和界面工具分阶段评估。进入构建前记录来源、许可、版本、最小功能及退出办法。",
+    "source": "docs/design/integration-plan.md",
+    "depends": "MS-S3",
+    "checks": ""
+  },
+  {
+    "id": "DEC-S35",
+    "title": "提前自托管的操作边界",
+    "phase": "历史",
+    "summary": "已选本机 Web 指挥和受限 Codex 新进程。正常运行时在框架内处理自身缺陷，灾难时人工接管。切换版本须独立核对，S4 仍暂停。此项只记录决定。",
+    "source": "docs/design/bootstrap.md",
+    "depends": "MS-S3",
+    "checks": ""
+  },
+  {
+    "id": "PEND-OPS",
+    "title": "长期保管与恢复目标待定",
+    "phase": "待议",
+    "summary": "确定账本和备份的保管方式、留存周期、允许丢失量和恢复时限。测量覆盖中断与待核等待的样本，未定阈值不判达标。",
+    "source": "docs/design/operations.md",
+    "depends": "MS-S2 S2-01 S2-02",
+    "checks": ""
+  },
+  {
+    "id": "PEND-TOOLS",
+    "title": "何时有必要引入 Loom",
+    "phase": "待议",
+    "summary": "出现可用 Loom 同步原语表达的并发状态机时再评估。SQLite、进程锁与操作系统中断仍靠跨进程故障注入验证。",
+    "source": "docs/design/integration-plan.md",
+    "depends": "DEC-TOOLS",
+    "checks": ""
+  },
+  {
+    "id": "PEND-IDE",
+    "title": "三端试点的能力与授权范围待定",
+    "phase": "待议",
+    "summary": "按入口选择首批获准能力，明确数据级别、费用上限、原号查效与独立性证据。Codex 新进程的结果不能推广到其他会话、产品或桥。",
+    "source": "docs/design/integration-plan.md",
+    "depends": "DEC-S35 DEC-TOOLS",
+    "checks": ""
+  },
+  {
+    "id": "PEND-MAINT",
+    "title": "主动维护的预算和开放范围待定",
+    "phase": "待议",
+    "summary": "选定受检对象、合成数据、业务等待上限与故障时的撤权路径。模式默认关闭，候选修复、合入、回退和发布分别核权。",
+    "source": "docs/design/maintenance.md",
+    "depends": "DEC-S35",
+    "checks": ""
+  },
+  {
+    "id": "S4A-BOARD",
+    "title": "看板冲突、迭代与目标覆盖",
+    "phase": "S4a",
+    "summary": "以 Vibe Kanban 交互为参考，按工作线看持有人、依赖、缺口及证据。两端拖动同版只有一方成功，带出或取消子项不能隐去缺口。补齐关联图与纠错视图。",
+    "source": "docs/design/work-items.md",
+    "depends": "UI-S3 S2.1-01",
+    "checks": "A2 D1"
+  },
+  {
+    "id": "S4A-INBOX",
+    "title": "组内收件与竞争领取",
+    "phase": "S4a",
+    "summary": "冻结名单、按岗位去重并复核离组权限。注入部分预留失败，确认补偿结清前无人开工，有新依据才重开竞争。",
+    "source": "docs/design/communications.md",
+    "depends": "MS-S3",
+    "checks": "B1 B2"
+  },
+  {
+    "id": "S4A-DECIDE",
+    "title": "委托、必需席与决定失效",
+    "phase": "S4a",
+    "summary": "校验委托边界，同一分歧只上报一次。多数意见不能代替缺席的必需复核。知识记录过期时沿引用链停用受影响的交接材料。",
+    "source": "docs/design/communications.md",
+    "depends": "S4A-INBOX",
+    "checks": "B4 B5 G4"
+  },
+  {
+    "id": "S4B-GATE",
+    "title": "本机固定入口与协议故障恢复",
+    "phase": "S4b",
+    "summary": "试用 rmcp、Inspector 和 Conformance。先验第四个模拟端最小只读能力。入口和协调岗同时失联时阻止双写，丢回执或旧代回件只沿原操作查证。",
+    "source": "docs/design/integration-plan.md",
+    "depends": "MS-S3 DEC-TOOLS S2-02 S2-03",
+    "checks": "E4 I2"
+  },
+  {
+    "id": "S4B-ROUTE",
+    "title": "逐端接入、撤权与熔断",
+    "phase": "S4b",
+    "summary": "分别验证 Codex、Claude Code 和 Antigravity 的原生与 ACP 通道，评估 ACP Rust SDK 及各桥。撤权后拦截排队外发和缓存复用。额度或能力不明时禁自动换付费渠道。",
+    "source": "docs/design/integration-plan.md",
+    "depends": "S4B-GATE PEND-IDE",
+    "checks": "G5 G6"
+  },
+  {
+    "id": "S4B-EXT",
+    "title": "验证第四端、插件与 Skill 的最小接入",
+    "phase": "S4b",
+    "summary": "复核能力方向、版本拒绝、语义检索候选和原生工具的等价结果。模拟已执行未回执，不能换路径重做。分支证据归入入口验收，不新增主责编号。",
+    "source": "docs/design/plugins.md",
+    "depends": "S4B-GATE",
+    "checks": ""
+  },
+  {
+    "id": "S5A-ORDER",
+    "title": "等待、公平与依赖提序",
+    "phase": "S5a",
+    "summary": "区分基础优先级与老化排序。验证未授权紧急请求、依赖提序和解除、等待图成环以及小额插队达到上限时的容量保留。",
+    "source": "docs/design/scheduling.md",
+    "depends": "MS-S3",
+    "checks": "C1 C2"
+  },
+  {
+    "id": "S5A-POOL",
+    "title": "资源池唯一占用与跨工程仲裁",
+    "phase": "S5a",
+    "summary": "归一设备别名和父子目录。两个工程竞争只允许一份独占，观测过期、获胜方断线或释放回执丢失时保留占用，核实后才可重授。",
+    "source": "docs/design/scheduling.md",
+    "depends": "MS-S3",
+    "checks": "C3 C4 H1"
+  },
+  {
+    "id": "S5A-RESUME",
+    "title": "安全让出、续办与预算结算",
+    "phase": "S5a",
+    "summary": "处于提交、复核或效果未明阶段时拒绝让出。安全点后沿原检查点恢复并拒绝旧票。逐级核算父子预算，未决保留，重复回执只结算一次。",
+    "source": "docs/design/scheduling.md",
+    "depends": "S5A-ORDER S5A-POOL",
+    "checks": "C5 C6 H2"
+  },
+  {
+    "id": "S5B-BASE",
+    "title": "写集、基线与工作树差异",
+    "phase": "S5b",
+    "summary": "对照原生 Git 评估 Worktrunk，核保全差异和钩子边界。拒绝重叠写集。目标移动或外部改写时先保全双方，重建并重验候选。",
+    "source": "docs/design/operations.md",
+    "depends": "MS-S3 DEC-TOOLS",
+    "checks": "H3 H6"
+  },
+  {
+    "id": "S5B-INTEGRATE",
+    "title": "组合回归与发布回退",
+    "phase": "S5b",
+    "summary": "注入各自通过但组合破坏业务约束的反例。发布与回退单独核权，模拟回滚丢回执时先对账。获准回退只撤本次变更并保留后续提交。",
+    "source": "docs/design/operations.md",
+    "depends": "S5B-BASE",
+    "checks": "H4 H5"
+  },
+  {
+    "id": "S5C-IMPORT",
+    "title": "兼容入口与迁移清单",
+    "phase": "S5c",
+    "summary": "两个旧入口忙时仍能收件，同源只留一票。核对三处水位、库外停令与工作树差异。用原生 Git 对照 Worktrunk，验证空工程、局部续传与对象守恒。",
+    "source": "docs/design/continuity.md",
+    "depends": "MS-S3 DEC-TOOLS S2-02",
+    "checks": "A1 D2"
+  },
+  {
+    "id": "S5C-MOVE",
+    "title": "独立签收、迁址观察与回退",
+    "phase": "S5c",
+    "summary": "负责人不能自签，前置失效后保留下游进度。跨工程签收失联保持冻结，整库回退先核增量。迁移观察完成前不交付，跨重启提醒去重。",
+    "source": "docs/design/continuity.md",
+    "depends": "S5C-IMPORT",
+    "checks": "D3 D4 D5"
+  },
+  {
+    "id": "S5D-HANDOFF",
+    "title": "候选追平与原子交权",
+    "phase": "S5d",
+    "summary": "模拟不兼容转换、交权前后崩溃和迁移同时申请切换。核对最终水位、原号及代次，交权串行，停写期新增停令仍有效。",
+    "source": "docs/design/continuity.md",
+    "depends": "S4B-GATE S5C-MOVE S2-01",
+    "checks": "E1 E2 E3"
+  },
+  {
+    "id": "S5D-ROLLBACK",
+    "title": "拒绝旧实例与不兼容回退",
+    "phase": "S5d",
+    "summary": "分别拒绝旧实例、任期和租约。账本不可读时停写。回退前核齐增量，旧版无法读取新记录时保留新库并向前修复。",
+    "source": "docs/design/continuity.md",
+    "depends": "S5D-HANDOFF PEND-OPS",
+    "checks": "E5 I6"
+  },
+  {
+    "id": "S5D-DRILLS",
+    "title": "跨阶段演练第一轮和第二轮",
+    "phase": "S5d",
+    "summary": "串联跨端领取、抢占、退回、迁移和热重启。再验共享资源、撤权、组合失败、备份缺口与故障后实领。两轮各记结果，不增加场景数。",
+    "source": "docs/design/acceptance.md",
+    "depends": "S4A-BOARD S4A-DECIDE S4B-ROUTE S5A-RESUME S5B-INTEGRATE S5D-ROLLBACK",
+    "checks": ""
+  },
+  {
+    "id": "S6A-MODE",
+    "title": "维护模式、事件去重与业务预算",
+    "phase": "S6a",
+    "summary": "从默认关闭逐级申请五种模式。无法隔离或授权不符时降级。相同触发合并，维护产物不触发自身。预算耗尽仅停维护，业务保留席不外借。",
+    "source": "docs/design/maintenance.md",
+    "depends": "PEND-MAINT S5A-RESUME",
+    "checks": "J1 J2 J3"
+  },
+  {
+    "id": "S6A-STOP",
+    "title": "桌面独占、停令与独立恢复",
+    "phase": "S6a",
+    "summary": "用户输入、锁屏或失焦时立即停止。撤权时阻止新动作，已发未决按原号查。分别中断管理页面、执行器和唯一写入口，核实影响与恢复责任。",
+    "source": "docs/design/maintenance.md",
+    "depends": "S6A-MODE S4B-GATE S2-04",
+    "checks": "J4 J5 J6"
+  },
+  {
+    "id": "S6B-UI",
+    "title": "交互、布局与可重放探索",
+    "phase": "S6b",
+    "summary": "用隔离页面验证鼠标、键盘、焦点、脚本异常及宽窄多窗。保留初态、种子、偏离步骤与最短复现，正常对照不能误报。",
+    "source": "docs/design/maintenance.md",
+    "depends": "S6A-STOP UI-S3",
+    "checks": "K1 K2 K3"
+  },
+  {
+    "id": "S6B-EVIDENCE",
+    "title": "导出语义、隐私与缺陷归并",
+    "phase": "S6b",
+    "summary": "逐项比对反馈导出和未评议状态。验证诱导越权被拦、留证脱敏。区分重复上报、不同断言及间歇失败，独立复现后再认定稳定。",
+    "source": "docs/design/maintenance.md",
+    "depends": "S6B-UI MS-S21",
+    "checks": "K4 K5 K6"
+  },
+  {
+    "id": "S6C-CANDIDATE",
+    "title": "冻结反例、隔离修复与独验",
+    "phase": "S6c",
+    "summary": "原版须因预定断言稳定失败，限制副本写集并防止弱化测试。独立复验者在干净环境验证原版、候选及相邻回归。",
+    "source": "docs/design/maintenance.md",
+    "depends": "S6B-EVIDENCE S5B-INTEGRATE",
+    "checks": "L1 L2 L3"
+  },
+  {
+    "id": "S6C-REVERT",
+    "title": "修订限额、合入权限与复发回退",
+    "phase": "S6c",
+    "summary": "跨版累计失败，到限只升级一次。第三轮演练区分导出修复待批与样式预授权。分支漂移重验，复发按原号核对，回退保留后来提交。",
+    "source": "docs/design/maintenance.md",
+    "depends": "S6C-CANDIDATE",
+    "checks": "L4 L5 L6"
+  }
+]
