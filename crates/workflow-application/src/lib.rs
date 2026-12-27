@@ -9,6 +9,7 @@ pub mod flow;
 pub mod history;
 pub mod operations;
 pub mod query;
+pub mod resources;
 pub mod routes;
 pub mod team;
 pub use workflow_domain as domain;

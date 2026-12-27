@@ -4,6 +4,14 @@
 
 A local Rust and SQLite workbench for AI agent handoffs, independent review and recovery across IDEs. The interface and most documentation are in Chinese. [MIT License](LICENSE).
 
+## 隔离演练
+
+在仓库根目录执行下方命令。实验入口只使用合成数据或一次性目录，失败返回非零状态。各阶段的开放范围和未验项见[路线图](docs/design/roadmap.md)。
+
+~~~powershell
+cargo run --locked -p workflow-host --bin workflow-lab -- s5a
+~~~
+
 ## 快速试用
 
 **查看界面**　下载并解压仓库，用浏览器打开 [docs/design/index.html](docs/design/index.html)。离线原型使用示例数据，无需账号或服务。原型包含规划中的功能，实际接入范围见下表。
@@ -30,7 +38,7 @@ python -I -B -X utf8 checks/s4_web.py "$env:CARGO_TARGET_DIR/debug/workflow.exe"
 
 ## 多 AI 代理与跨 IDE 协作框架
 
-**S4 · 本机协作与入口**　[S4a 协作与看板](docs/design/s4a-acceptance.md) · [S4b 本机入口与通道](docs/design/s4b-acceptance.md) · [工作台入口与配对](docs/design/bootstrap.md) · [工作台源码](crates/workflow-host/src/office.html)。本轮范围止于 S4b，不推进 S5。复制仓库不会启动服务，导入清单没有派发权。运行数据、访问凭据、模型会话均保存在仓外。机器相关的本地入口路径仅写入忽略目录。
+**S4 · 本机协作与入口**　[S4a 协作与看板](docs/design/s4a-acceptance.md) · [S4b 本机入口与通道](docs/design/s4b-acceptance.md) · [工作台入口与配对](docs/design/bootstrap.md) · [工作台源码](crates/workflow-host/src/office.html)。正式宿主沿用 S4b。复制仓库不会启动服务，导入清单没有派发权。运行数据、访问凭据、模型会话均保存在仓外。机器相关的本地入口路径仅写入忽略目录。
 
 **[Antigravity 一句话接入](docs/design/antigravity.md)**　在已绑定的本工程根目录创建项目，输入「请按根目录 GEMINI.md 接入协作工作台，核验本岗全部接口并报告状态，暂不领取任务。」正式工作台的“入口与通道”可复制这句话、查看最近核验或撤销本岗接入。
 
