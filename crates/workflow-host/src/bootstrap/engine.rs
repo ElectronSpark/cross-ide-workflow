@@ -815,10 +815,10 @@ pub(super) fn command(home: &Path, cfg: &Config, db: &SqliteLedger, bytes: &[u8]
                 })
             }
             "restart" | "stop"
-                if !s
-                    .items
-                    .iter()
-                    .any(|j| matches!(j.state.as_str(), "running" | "reviewing" | "uncertain")) =>
+                if super::validation::idle(tx)?
+                    && !s.items.iter().any(|j| {
+                        matches!(j.state.as_str(), "running" | "reviewing" | "uncertain")
+                    }) =>
             {
                 reply = &d.op;
                 s.log(if reply == "stop" {
@@ -851,6 +851,19 @@ pub(super) fn command(home: &Path, cfg: &Config, db: &SqliteLedger, bytes: &[u8]
                         .find(|j| j.id == d.id)
                         .ok_or(Error::UnknownTask)?;
                     super::workflow::admit(tx, &s, job)?;
+                }
+                if matches!(d.op.as_str(), "accept" | "return") {
+                    let job = s
+                        .items
+                        .iter()
+                        .find(|j| j.id == d.id)
+                        .ok_or(Error::UnknownTask)?;
+                    super::validation::accept(
+                        tx,
+                        job,
+                        super::validation::Site { home, cfg },
+                        d.op == "accept",
+                    )?;
                 }
                 let app = contexts::for_job(tx, &s, d.id)?;
                 user_action(&app, &mut s, &d)?;

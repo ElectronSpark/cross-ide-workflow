@@ -384,6 +384,12 @@ body:has(dialog[open]){overflow:hidden}
       <button data-page="workflows" data-team-nav hidden>
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="3" width="8" height="6" rx="1"/><path d="M12 9v4m-7 3v-3h14v3"/><rect x="2" y="16" width="6" height="5" rx="1"/><rect x="16" y="16" width="6" height="5" rx="1"/></svg>工作流
       </button>
+      <button data-page="validation" data-team-nav hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 8 3v6c0 5-5 8-8 9-3-1-8-4-8-9V6zM8 12l3 3 5-6"/></svg>隔离验证
+      </button>
+      <button data-page="defects" data-team-nav hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12v18H6zM9 8h6m-6 4h3m-3 4h6"/></svg>缺陷与回归
+      </button>
       <button data-page="resources" id="resourceTab" hidden>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 7 9-4 9 4-9 4zM3 12l9 4 9-4M3 17l9 4 9-4"/></svg>资源管理中心
       </button>
@@ -760,6 +766,53 @@ body:has(dialog[open]){overflow:hidden}
         </section>
       </div>
       <section id="sprintDetail" class="panel padded stack" aria-label="本期范围与复盘"></section>
+    </div>
+  </section>
+  <section id="defects" aria-labelledby="defectTitle" hidden>
+    <div class="heading between">
+      <div><h2 id="defectTitle">缺陷与回归</h2>
+        <p>从原工单的隔离验证记录追查反例、修订和保护用例。登记依据不会发起退修或重开工单。</p></div>
+      <button id="defectRefresh">重新核对</button>
+    </div>
+    <div id="defectNotice" class="notice warn" role="alert" hidden></div>
+    <section class="panel padded stack tight">
+      <h3>可登记的修前失败</h3>
+      <div id="defectFailures" class="stack tight"></div>
+    </section>
+    <div class="stack">
+      <section class="panel padded stack tight">
+        <h3>历史缺陷</h3>
+        <label>查找原件<input id="defectSearch" type="search" placeholder="缺陷号、工单号、症状、原因或用例"></label>
+        <small>相似症状只供比对。认定复发、异因或无关须另记判断依据。</small>
+        <div class="row" id="defectList"></div>
+      </section>
+      <section class="panel padded stack" id="defectDetail" aria-live="polite"></section>
+    </div>
+  </section>
+  <section id="validation" aria-labelledby="valTitle" hidden>
+    <div class="heading between">
+      <div><h2 id="valTitle">隔离验证</h2><p>限定一次原单交付、一个已核准的提交和一套固定检查。</p></div>
+      <button id="valRefresh">刷新验证记录</button>
+    </div>
+    <div class="stack">
+      <div id="valNotice" class="notice warn" role="alert" hidden></div>
+      <section class="panel padded stack">
+        <h3>受测版本</h3>
+        <div id="valTrust" class="stack tight"></div>
+        <div class="row">
+          <label>原工单号<input type="number" min="1" step="1" id="valJob"></label>
+          <label>限时（秒）<input type="number" min="1" step="1" max="7200" id="valTimeout" value="1200"></label>
+          <label>批准到期（本地）<input type="datetime-local" id="valUntil"></label>
+          <button id="valPreview" disabled>核对范围</button>
+        </div>
+        <div id="valProof" class="stack tight" aria-live="polite"></div>
+      </section>
+      <section class="panel padded stack">
+        <h3>批准记录</h3>
+        <div id="valApprovals" class="stack"></div>
+        <h3>运行与回收</h3>
+        <div id="valRuns" class="stack" aria-live="polite"></div>
+      </section>
     </div>
   </section>
   <section id="workflows" aria-labelledby="workflowTitle" hidden>
@@ -1168,6 +1221,8 @@ function page(name,feedbackTopic) {
     show(button.dataset.page,active);
   }
   if(name==="workflows")loadWorkflow();
+  if(name==="validation")loadValidation();
+  if(name==="defects")loadDefects();else clearDefects();
   if(name==="finder") refreshSavedFilter();
   else clearSavedFilter();
   if(name==="relations"&&!relationView&&!relationBusy)loadRelations(relationQuery);
@@ -1322,7 +1377,8 @@ function renderWorkDetail(item) {
   const guidance = hint?.text || queueGuidance(item);
   const receipt = state.registration?.jobs?.[item?.id];
   const rank=priorityOf(item?.id);
-  const key = JSON.stringify([item,receipt,rank,hint,state.team?.command_center?.requests?.filter(r=>r.active&&r.job===item?.id),!!state.team?.resource_center,guidance,state.team?.portfolio?.rows.filter(r=>r.groups.includes(item?.group)).map(r=>r.id)]);
+  const verification=state.team?.validation_gates?.find(g=>g.job===item?.id);
+  const key = JSON.stringify([item,receipt,rank,hint,verification,state.team?.command_center?.requests?.filter(r=>r.active&&r.job===item?.id),!!state.team?.resource_center,guidance,state.team?.portfolio?.rows.filter(r=>r.groups.includes(item?.group)).map(r=>r.id)]);
   if (detailKey === key) return;
   detailKey = key;
   if (!item) {
@@ -1341,9 +1397,26 @@ function renderWorkDetail(item) {
     if(r) copy.append(viewButton(hint.kind==="approval"?"核对申请 #"+r.id:"查看待启用范围",()=>focusApproval(r,hint.kind==="activate")));
   } else if(hint?.kind==="close") copy.append(viewButton("到看板关闭目标",()=>navigate("board",
     ()=>$("plan-target-board-"+item.group)?.scrollIntoView({block:"center"}))));
+  if(verification){
+    if(item.state==="acceptance"&&!verification.ready){
+      copy.replaceChildren(el("h3",verification.step?"正在验证 · "+valStep[verification.step]:verification.pending?"等待隔离验证":"签收前需要核查验证证据"));
+    }
+    copy.append(el("p","批准 #"+verification.approval+" · "+(verification.reason||
+      (verification.ready?"隔离验证已通过，签收时复核当前依据。":"还没有可用于签收的验证结果。"))));
+    copy.append(viewButton("查看缺陷与回归",()=>defectForJob(item.id)));
+    copy.append(viewButton("查看隔离验证",()=>{
+      $("valJob").value=String(item.id);page("validation");
+    }));
+  }
   const next = group("between action",copy);
   if (item.state === "acceptance") {
-    next.append(group("row",action("return","退回"),action("accept","接受结果",true)));
+    const submit=action("accept","接受结果",true),back=action("return","退回");
+    for(const b of [submit,back]){
+      if(verification&&(b===submit?!verification.ready:verification.pending)){
+        b.disabled=true;b.dataset.verifyBlocked="true";
+      }
+    }
+    next.append(group("row",back,submit));
   } else if (["returned","blocked"].includes(item.state)) {
     next.append(action("retry","批准重试",true));
     if(item.state==="returned" && item.prior?.length===5 && !item.split) next.append(action("split","核对旧版反例归组",false));
@@ -1867,7 +1940,7 @@ function connection() {
   const busy = hasPendingWork();
   show("busyNotice",busy);
   for (const button of all("[data-op]")) {
-    button.disabled = !online || sending || (busy && ["restart","stop"].includes(button.dataset.op));
+    button.disabled = !online || sending || button.dataset.verifyBlocked==="true" || (busy && ["restart","stop"].includes(button.dataset.op));
   }
   $("confirm").disabled = !online || sending;
   $("cancel").disabled = sending;
@@ -1910,6 +1983,7 @@ function update(snapshot) {
   const changed = JSON.stringify(before?.items) !== JSON.stringify(data.items);
   checkRelationVersion(before,data);
   checkWorkflowVersion(data);
+  valSnapshot(data);
   if (changed || !!before?.team?.resource_center !== !!data.team?.resource_center ||
       JSON.stringify(before?.team?.planning) !== JSON.stringify(data.team?.planning)) renderQueue();
   else {
@@ -1998,6 +2072,8 @@ $("pairCancel").onclick = () => finishPairing("配对已取消。重新配对会
 $("pairExport").onclick = () => $("download").click();
 function disconnected(reason) {
   resetWorkflow(true);
+  clearValidation(true);
+  clearDefects();
   clearSavedFilter();
   clearRelations("连接失效，重连后请重新查询。",true);
   online = false;
@@ -2452,7 +2528,7 @@ $("teamForm").onsubmit = async event => {
       const message = rejection(response.error);
       if (reply.status === 412 || (reply.status === 409 &&
           /版本.*(?:冲突|变化|不符|过期)|请求号冲突|修订不匹配|StaleVersion/.test(message))) {
-        if (area === "design" || area === "command_center" || area === "planning" || area === "saved_views" || area === "workflow" || area === "sprint") {
+        if (area === "design" || area === "command_center" || area === "planning" || area === "saved_views" || area === "workflow" || area === "sprint" || area === "validation" || area === "defects") {
           edit.locked = true;
           notice("teamError","版本已变。请先复制本次内容，关闭后查看最新记录，勿直接重交。");
           return;
@@ -2469,6 +2545,7 @@ $("teamForm").onsubmit = async event => {
     }
     if(area==="workflow")workflowSuccess={body,reply:response.result,selected:wfCurrent()?.id,version:wfSelected()?.version};
     if(area==="sprint"&&response.result?.id)sprintId=response.result.id;
+    if(area==="defects"&&response.result?.id){defectFocus=response.result.id;$("defectSearch").value="";}
     if (edit?.ballot || edit?.permit || (area === "command_center" && body.op === "read")) edit.locked = true;
     $("teamDialog").close();
     if (ag) result(body.op === "ag_enable" ? "Antigravity 接入已启用。请复制提示词，在受信工程中核验本机接口。" : "已撤销 Antigravity 接入。");
@@ -2496,7 +2573,7 @@ $("teamForm").onsubmit = async event => {
       result($("teamTitle").textContent+"已完成"+(id ? " · 编号 #"+id : "")+"。");
     }
   } catch {
-    if ((area === "design" || area === "command_center" || area === "planning" || area === "saved_views" || area === "workflow" || area === "sprint") && edit) {
+    if ((area === "design" || area === "command_center" || area === "planning" || area === "saved_views" || area === "workflow" || area === "sprint" || area === "validation" || area === "defects") && edit) {
       edit.locked = true;
       notice("teamError","回执未确认。请先复制内容，关闭后核对原件，不要重交。操作号 "+data.request);
       return;
@@ -6529,7 +6606,271 @@ function renderSprints(model){
   }
 }
 
+// The browser can only request the registered, pinned profile for one job.
+let valLoad=0,valGeneration=0,valRecord=null;
+const valRead=body=>filterRequest("validation_query",body);
+const valReason=()=>field("reason","依据与原因","long",{limit:300});
+const valStep={scope:"核对版本",format:"格式",test:"Rust 测试",clippy:"Clippy",build:"构建",gui:"浏览器",diff:"Git 差异",boundary:"工作区边界",cleanup:"回收"};
+function valForget(){
+  valGeneration++;
+  $("valProof").replaceChildren();
+}
+for(const key of ["valJob","valTimeout","valUntil"])$(key).oninput=valForget;
+function clearValidation(disconnect=false){
+  valLoad++;valRecord=null;
+  valForget();
+  $("valPreview").disabled=true;
+  for(const key of ["valTrust","valApprovals","valRuns"])$(key).replaceChildren();
+  notice("valNotice","");
+  if(disconnect)$("valJob").value=$("valUntil").value="";
+}
+function valProgress(){
+  for(const row of all("[data-live-check]")){
+    const gate=state.team?.validation_gates?.find(g=>String(g.approval)===row.dataset.liveCheck);
+    const stage=gate?.step;
+    row.textContent=stage?"正在进行 · "+valStep[stage]+"（第 "+(Object.keys(valStep).indexOf(stage)+1)+" / 9 步）":"正在核对操作进度";
+  }
+}
+function valSnapshot(data){
+  if(valRecord)valProgress();
+  if(valRecord&&valRecord.revision!==data.team?.version){
+    clearValidation(!data.team);
+    notice("valNotice","原件已更新，正在重新核对。");
+    if(!$("validation").hidden&&data.team)loadValidation();
+  }
+}
+function valSteps(steps){return (steps||[]).map(k=>valStep[k]||k).join(" → ")}
+function valDetails(label,item){
+  const d=el("details",null,"revision");
+  const pre=el("pre",JSON.stringify(item,null,2));
+  pre.style.cssText="white-space:pre-wrap;overflow-wrap:anywhere;max-height:16em;overflow:auto";
+  d.append(el("summary",label),pre);
+  return d;
+}
+async function loadValidation(){
+  if(!online||!state?.team||$("validation").hidden)return;
+  clearValidation();
+  const serial=valLoad;
+  try{
+    const c=await valRead({op:"catalog"});
+    if(serial!==valLoad)return;
+    if(c.revision!==state.team.version)throw Error("版本已变化，请刷新验证记录。");
+    valRecord=c;
+    const t=c.trust;
+    const box=$("valTrust");
+    if(t.ready){
+      box.append(group("row",badge("已核定","good"),badge(t.synthetic?"合成工程":"完整提交"),el("strong",t.commit,"mono")),
+        el("p",valSteps(t.steps)),el("p","每次在新目录核查已提交版本。候选只绑定摘要，模型返回的代码不会在此执行。"),
+        valDetails("核定清单与程序摘要",t));
+    }else box.append(el("p","尚无适用于当前版本的可信清单。请在本机核对定版代码和工具后办理。","notice warn"));
+    if(!$("valUntil").value)$("valUntil").value=localTime(Date.now()/1000+3600);
+    $("valPreview").disabled=!t.ready;
+    $("valApprovals").replaceChildren(...c.approvals.slice().reverse().map(valApproval));
+    $("valRuns").replaceChildren(...c.runs.slice().reverse().map(valRun));
+    valProgress();
+    if(!c.approvals.length)text("valApprovals","尚未核准验证。");
+    if(!c.runs.length)text("valRuns","尚无运行记录。");
+  }catch(e){if(serial===valLoad){clearValidation();notice("valNotice",e.message)}}
+}
+$("valRefresh").onclick=loadValidation;
+$("valPreview").onclick=async()=>{
+  if(!valRecord?.trust?.ready)return;
+  valForget();
+  const serial=valGeneration;
+  notice("valNotice","");
+  const job=Number($("valJob").value),timeout_secs=Number($("valTimeout").value);
+  const until=Math.floor(new Date($("valUntil").value).getTime()/1000);
+  if(timeout_secs>7200||![job,timeout_secs,until].every(n=>Number.isSafeInteger(n)&&n>0)||until<=Date.now()/1000)
+    return notice("valNotice","请填写原号、1 到 7200 秒时限和有效的未来时间。");
+  const input={job,profile:"fixed",timeout_secs,until};
+  try{
+    const p=await valRead({op:"preview",...input});
+    if(serial!==valGeneration)return;
+    const box=$("valProof");
+    box.append(group("row",badge(p.ok?"可核准":"有阻因",p.ok?"good":"warn"),el("strong","原单 #"+p.job)),
+      el("p",valSteps(p.steps)),el("p","受测提交 "+p.commit+" · 单席限时 "+timeout_secs+" 秒 · 截止 "+format(until)),
+      valDetails("完整预演",p));
+    for(const x of p.issues||[])box.append(el("p",x.message||String(x),"notice warn"));
+    if(p.ok&&p.preview&&p.job===job&&p.commit===valRecord.trust.commit)
+      box.append(viewButton("核准一次验证",()=>teamForm("validation","核准受控验证",
+        "核准 #"+job+" 使用提交 "+p.commit+"。到达签收前，按原回件绑定验证。限时 "+timeout_secs+" 秒，不含合入、发布或外发。",
+        {op:"authorize",...input,preview:p.preview},[valReason()],"核准")));
+  }catch(e){if(serial===valGeneration)notice("valNotice",e.message)}
+};
+
+function valApproval(a){
+  const status=a.revoked?"已撤销":a.ticket?"已占用":a.active?"待验证":"已失效";
+  const box=record(group("between",el("strong","批准 #"+a.approval+" · 原单 #"+a.job),badge(status)),
+    el("p",a.reason),el("small","截止 "+format(a.until)+" · 限时 "+a.timeout_secs+" 秒 · 验证号 "+(a.ticket||"待分配")),
+    valDetails("原单、模板和执行范围",a));
+  box.dataset.valApproval=a.approval;
+  if(!a.revoked&&a.active)box.append(viewButton("撤销批准",()=>teamForm("validation","撤销验证批准",
+    "撤销 #"+a.job+" 的批准 #"+a.approval+"。保留已发生的结果，未确认的回件仍须核查。",
+    {op:"revoke",approval:a.approval},[valReason()],"撤销")));
+  return box;
+}
+function valRun(r){
+  const ok=r.trusted&&r.status==="passed"&&r.reclaimed&&r.unchanged;
+  const status=ok?"验证通过":r.status==="running"?"验证中":r.status==="failed"?"未通过":"待核实";
+  const box=record(group("between",el("strong","验证 #"+r.id+" · 原单 #"+r.job),badge(status,ok?"good":"warn")),
+    el("p","第 "+r.attempt+" 次 · 独验操作 "+r.run+" · 批准 #"+r.approval),
+    el("small",format(r.started)+" → "+(r.ended?format(r.ended):"等待结算")),
+    el("small","受测提交 "+r.commit,"mono"));
+  box.dataset.validation=r.id;
+  if(r.status==="running"){
+    const progress=el("p");
+    progress.dataset.liveCheck=r.approval;box.append(progress);
+  }
+  if(r.revoked)box.append(el("p","本次核准已撤销。仅供查看历史证据。","notice warn"));
+  else if(ok)box.append(el("small","显示验证当时的结果，签收时会复查当前权限和工作区。"));
+  for(const s of r.steps)box.append(group("row",badge(s.state==="skipped"?"未执行":s.passed?"通过":"未通过",s.passed?"good":s.state==="skipped"?"":"bad"),
+    el("span",valStep[s.kind]||s.kind),el("small",s.elapsed_ms+" ms · 退出码 "+(s.code??"未知"))));
+  if(r.error)box.append(el("p",r.error,"notice warn"));
+  box.append(el("p",(r.reclaimed?"临时资产已回收":"回收待确认")+" · "+(r.unchanged?"原工作区未变":"工作区待核对")),
+    valDetails("程序、候选和逐步证据",r));
+  const job=state.items.find(j=>j.id===r.job);
+  if(job)box.append(viewButton("查看原单 #"+job.id,()=>jumpToOrder(job)));
+  if(job&&r.status==="failed")box.append(viewButton("核对缺陷与回归",()=>defectForJob(job.id)));
+  return box;
+}
+let defectCatalog=null,defectFocus=0,defectLoad=0,defectTimer=0;
+const defectStates={hold:"保留待核",retry:"可登记下一次核验",escalate:"退修到界，交负责人核查",verified:"已验证"};
+const defectKinds={different_cause:"同症异因",recurrence:"修订后复发",unrelated:"无关对照"};
+function clearDefects(){
+  clearTimeout(defectTimer);
+  defectLoad++;
+  defectCatalog=null;
+  for(const id of ["defectFailures","defectList","defectDetail"])$(id).replaceChildren();
+  notice("defectNotice","");
+}
+async function loadDefects(){
+  clearDefects();
+  if(!online||!state?.team||$("defects").hidden)return;
+  const token=defectLoad;
+  try{
+    const c=await filterRequest("defect_query",{op:"catalog"});
+    if(token!==defectLoad||$("defects").hidden)return;
+    if(c.revision!==state.team.version)throw Error("原件已变化，请重新核对。");
+    if(c.expires!==null){
+      const remaining=c.expires*1000-Date.now();
+      if(remaining<=0)throw Error("核准已到期，请重新核对。");
+      defectTimer=setTimeout(loadDefects,Math.min(2147483647,remaining));
+    }
+    defectCatalog=c;
+    const box=$("defectFailures");
+    for(const p of c.available.filter(p=>!p.passed)){
+      const b=teamButton("登记反例",()=>openDefect(p),"primary");
+      b.dataset.defectOpen=p.id;
+      box.append(group("between",el("span","工单 #"+p.job+" · 验证 #"+p.id+" · 测试失败 · "+p.commit.slice(0,12)),b));
+    }
+    if(!box.childElementCount)box.append(el("small","暂无未登记且可核验的测试失败。"));
+    renderDefectList();
+  }catch(e){if(token===defectLoad)notice("defectNotice",e.message)}
+}
+function defectField(name,label){return field(name,label,"long",{limit:500})}
+function openDefect(p){
+  teamForm("defects","登记反例","工单 #"+p.job+" · 原验证 #"+p.id+"。文字描述由主控核对，实际结果来自固定测试步骤。",
+    {op:"open",job:p.job,before:p.id},[
+      defectField("symptom","症状"),defectField("input","最小输入"),defectField("expected","预期行为"),
+      defectField("actual","实际偏差"),defectField("cause","失败原因"),defectField("failed_plan","已失败方案"),
+      field("guard","保护用例的完整测试名","text",{limit:500}),field("adjacent","相邻用例的完整测试名","text",{limit:500}),
+      field("owner","核查负责人","text",{limit:500}),
+      field("limit","退修上限（次）","number",{min:1,max:3,value:2})],"登记原件");
+}
+function recordDefect(d,available){
+  const choices=[["","请选择验证原号"],...available.map(p=>[p.id,"#"+p.id+" · "+p.commit.slice(0,12)+(p.passed?" · 通过":" · 失败")])];
+  teamForm("defects","登记修订核验","缺陷 #"+d.id+" · 以新提交的受控运行核对。实测结论不能手填。",
+    {op:"record",id:d.id,version:d.version},[
+      field("evidence","验证原件","number",{choices}),defectField("change","本次修订差异"),
+      defectField("finding","核验说明，失败时填写原因")],"核对并登记");
+}
+function relateDefect(d,prior){
+  const choices=[["","请选择历史原号"],...prior.map(r=>[r.id,"缺陷 #"+r.id+" · "+r.original.symptom])];
+  teamForm("defects","登记对照判断","核对缺陷 #"+d.id+" 与历史原件。对照判断不会改变原单状态。",
+    {op:"link",id:d.id,version:d.version},[
+      field("other","历史缺陷","number",{choices}),
+      field("kind","本次判断","text",{choices:[["","请明确判断"],...Object.entries(defectKinds)]}),
+      defectField("reason","判断依据")],"登记对照");
+}
+function defectJump(id){
+  defectFocus=id;
+  $("defectSearch").value="";
+  renderDefectList();
+  $("defectDetail").scrollIntoView({block:"start"});
+}
+function defectForJob(id){
+  $("defectSearch").value="工单 #"+id;
+  page("defects");
+}
+function defectProof(p,before){
+  const status=p.passed?"测试通过":"测试失败";
+  const proof=group("fragment stack tight",
+    group("row",el("strong",(before?"修前复现":"修订后核验")+" · 验证 #"+p.id),badge(status,p.passed?"good":"warn")),
+    el("span","操作 "+p.run+" · 第 "+p.attempt+" 次 · 核准 #"+p.approval+" · 提交 "+p.commit.slice(0,12)),
+    el("small","相邻回归通过 · 同次 GUI 通过 · 工作区未变 · 已回收"),
+    valDetails("展开提交、输入与程序摘要",p));
+  proof.dataset.defectProof=p.id;
+  return proof;
+}
+function renderDefectList(){
+  if(!defectCatalog)return;
+  const list=$("defectList"),box=$("defectDetail");
+  list.replaceChildren();
+  box.replaceChildren();
+  const q=$("defectSearch").value.trim().toLowerCase(),exact=/^#?(\d+)$/.exec(q);
+  const order=/^工单\s*#?(\d+)$/.exec(q);
+  const filtered=defectCatalog.rows.filter(d=>{
+    const f=d.original;
+    if(order)return f.job===Number(order[1]);
+    return exact?d.id===Number(exact[1]):[f.symptom,f.cause,f.guard,f.failed_plan,"工单 #"+f.job,"缺陷 #"+d.id].some(v=>v.toLowerCase().includes(q));
+  });
+  const d=filtered.find(r=>r.id===defectFocus)||filtered.at(-1);
+  if(!d){box.append(el("p","没有符合条件的缺陷记录。"));return}
+  defectFocus=d.id;
+  for(const item of filtered.slice().reverse()){
+    const b=viewButton("缺陷 #"+item.id+" · "+item.original.symptom,()=>{defectFocus=item.id;renderDefectList()});
+    b.dataset.defectId=item.id;
+    b.setAttribute("aria-pressed",String(item.id===d.id));
+    list.append(b);
+  }
+  const f=d.original,j=state.items.find(j=>j.id===f.job);
+  const head=group("between",el("h3","缺陷 #"+d.id+" · "+f.symptom),
+    badge(defectStates[d.state],d.state==="verified"?"good":d.state==="retry"?"info":"warn"));
+  if(j)head.append(viewButton("查看工单 #"+j.id,()=>jumpToOrder(j)));
+  head.dataset.defectVersion=d.id+"-"+d.version;
+  box.append(head,el("small","负责人 "+f.owner+" · 已核退修 "+d.attempts+" / "+f.limit+" · 同因失败 "+d.same_failure+" 次"),
+    el("p","最小输入 · "+f.input),el("p","预期 · "+f.expected),el("p","实际 · "+f.actual),
+    el("p","原因 · "+f.cause),el("p","已失败方案 · "+f.failed_plan),el("p","保护用例 · "+f.guard+" · 相邻用例 "+f.adjacent),
+    defectProof(d.before,true));
+  if(d.state==="hold")box.prepend(el("p","有未决操作或依据已变化，以下仅保留历史核验内容。","notice warn"));
+  for(const item of d.revisions){
+    box.append(el("h3","修订 · "+item.change),el("p",item.finding),defectProof(item.evidence,false));
+  }
+  if(d.prior.length)box.append(valDetails("原工单历次退回",d.prior));
+  const last=d.revisions.at(-1)?.evidence||d.before;
+  const ready=defectCatalog.available.filter(p=>p.job===f.job&&p.id>last.id);
+  if(d.state==="retry"){
+    if(ready.length)box.append(teamButton("登记修订核验",()=>recordDefect(d,ready),"primary"));
+    else box.append(el("small","待取得同一工单的修订验证原件。"));
+  }
+  const links=group("stack tight",el("h3","历史对照"));
+  for(const ref of [...d.links,...d.incoming]){
+    links.append(group("row",viewButton("缺陷 #"+ref.other,()=>defectJump(ref.other)),
+      badge(defectKinds[ref.kind]),el("span",ref.reason)));
+  }
+  for(const id of d.matches.filter(id=>!d.links.some(l=>l.other===id))){
+    links.append(viewButton("同症候选 #"+id+" · 未判定",()=>defectJump(id)));
+  }
+  const prior=defectCatalog.rows.filter(p=>p.id<d.id&&!d.links.some(l=>l.other===p.id));
+  if(prior.length&&d.state!=="hold")links.append(teamButton("登记对照判断",()=>relateDefect(d,prior)));
+  if(links.childElementCount===1)links.append(el("small","暂无对照记录。"));
+  box.append(links);
+}
+$("defectSearch").oninput=renderDefectList;
+$("defectRefresh").onclick=loadDefects;
 function renderTeam() {
+  if(!state.team)clearDefects();
+  else if(!$("defects").hidden&&defectCatalog?.revision!==state.team.version)loadDefects();
   const model = state.team;
   renderPlanning(model?.planning);
   for (const button of all("[data-team-nav]")) button.hidden = !model;
@@ -6545,7 +6886,7 @@ function renderTeam() {
   }
   if (!model) {
     if(findPage)invalidateFind("请重新核验读取资格");
-    if (["board","inbox","decisions","finder","workflows","relations","sprints"].some(id => !$(id).hidden)) page("work");
+    if (["board","inbox","decisions","finder","workflows","validation","defects","relations","sprints"].some(id => !$(id).hidden)) page("work");
     return;
   }
   renderBoard();

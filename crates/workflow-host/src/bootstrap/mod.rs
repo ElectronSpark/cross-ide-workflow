@@ -13,6 +13,7 @@ use workflow_store::{Head, SqliteLedger};
 mod antigravity;
 mod codex;
 mod command_center;
+mod defects;
 mod design;
 mod engine;
 mod filter_client;
@@ -24,11 +25,12 @@ mod resource_center;
 mod scheduler;
 mod sprint;
 mod team;
+mod validation;
 mod web;
 mod workflow;
 
 const PROJECT: &str = "workflow-35";
-const BUILD: &str = "5.36.0";
+const BUILD: &str = "5.37.0";
 const ORDER_FLOOR: &[u8] = b"1+order";
 // Resource layout 1 with a reader requirement. A 5.25 reader would silently
 // discard a seat withdrawal and could permit an obsolete decision to pass.
@@ -120,6 +122,8 @@ struct Job {
     checks: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workflow: Option<workflow::Binding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    validation: Option<u64>,
     binding: Option<workflow_application::domain::review::ReviewBinding>,
     prior: Vec<Value>,
 }
@@ -192,6 +196,12 @@ fn reader_features(tx: &dyn Tx, trust: bool, delivery: bool, stages: bool) -> Re
     }
     if tx.get("office", "sprints_tip")?.is_some() || tx.get("office", "sprints")?.is_some() {
         features.push("sprint-v1");
+    }
+    if tx.get("office", "validation_tip")?.is_some() || tx.get("office", "validation")?.is_some() {
+        features.push("validation-v1");
+    }
+    if tx.get("office", "defects_tip")?.is_some() || tx.get("office", "defects")?.is_some() {
+        features.push("defects-v1");
     }
     Ok(if features.is_empty() {
         Value::Null
@@ -443,7 +453,7 @@ pub fn run(a: Vec<String>) -> R<()> {
         println!("{PRODUCT} {BUILD}");
         if matches!(a[0].as_str(), "-h" | "--help") {
             println!(
-                "workflow init DIR pilot|selfhost ROOT BASELINE PORT CODEX\nworkflow start|status|backup DIR\nworkflow restore DIR REV\nworkflow filter DIR|--seat < query.json"
+                "workflow init DIR pilot|selfhost ROOT BASELINE PORT CODEX\nworkflow start|status|backup DIR\nworkflow restore DIR REV\nworkflow filter DIR|--seat < query.json\nworkflow trust-validation DIR COMMIT < tools.json"
             );
         }
         return Ok(());
@@ -459,6 +469,7 @@ pub fn run(a: Vec<String>) -> R<()> {
         return Err("使用绝对运行路径".into());
     }
     match a[0].as_str() {
+        "trust-validation" if a.len() == 3 => validation::prepare(home, &a[2]),
         "agent" if a.len() == 4 => codex::agent(home, a[2].parse().map_err(err)?, &a[3]),
         "init" if a.len() == 7 => {
             init(home, &a[2], &a[3], &a[4], a[5].parse().map_err(err)?, &a[6])

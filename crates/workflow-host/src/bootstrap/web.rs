@@ -497,6 +497,9 @@ fn wakes_scheduler(route: &Route) -> bool {
                         | "relations"
                         | "waits"
                         | "workflow_query"
+                        | "validation_query"
+                        | "defect_query"
+                        | "defects"
                         | "workflow"
                 )
             ) || (v["area"] == "command_center" && v["body"]["op"] == "read")
@@ -536,11 +539,15 @@ pub(super) fn serve(home: &Path, cfg: Config, db: SqliteLedger) -> R<bool> {
     }
     drop(queue);
     let mut due = Some(Instant::now());
+    let mut validations = super::validation::Queue::default();
     let mut seats = super::team::Seats::default();
     let mut link = super::antigravity::Link::boot(home, &cfg);
     loop {
         if due.is_some_and(|time| Instant::now() >= time) {
-            due = match super::scheduler::drive(home, &cfg, &db, epoch) {
+            let site = super::validation::Site { home, cfg: &cfg };
+            due = match super::scheduler::drive(home, &cfg, &db, epoch)
+                .and_then(|delay| validations.advance(site, &db, delay))
+            {
                 Ok(delay) => {
                     runtime.issue.clear();
                     delay.map(|d| Instant::now() + d)
@@ -585,6 +592,7 @@ pub(super) fn serve(home: &Path, cfg: Config, db: SqliteLedger) -> R<bool> {
                     epoch,
                     &cfg,
                     seats.read_only(actor),
+                    home,
                 ) {
                     Ok(result) => {
                         if actor == super::antigravity::ACTOR {

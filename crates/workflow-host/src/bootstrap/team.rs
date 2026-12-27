@@ -344,6 +344,7 @@ pub(super) fn view(db: &SqliteLedger, s: &Office, epoch: &str, cfg: &Config) -> 
         v["planning"]=planning::view(s,epoch);
         v["design"]=design::view(tx,s)?;
         v["board"]=project(tx,s,&v["design"])?;
+        v["validation_gates"]=validation::gates(tx,s)?;
           v["sprint"]=sprint::view(tx,s,&v["board"])?;
         v["portfolio"]=portfolio::view(tx,s,&v["board"],&v["design"],&cfg.mode)?;
         v["resource_center"]=resource_center::view(tx,s,epoch)?;
@@ -456,7 +457,7 @@ struct Call {
 }
 #[cfg(test)]
 fn command(db: &SqliteLedger, actor: u64, bytes: &[u8]) -> R<Value> {
-    handle(db, actor, bytes, "test", true, false)
+    handle(db, actor, bytes, "test", true, false, None)
 }
 pub(super) fn execute(
     db: &SqliteLedger,
@@ -465,8 +466,17 @@ pub(super) fn execute(
     epoch: &str,
     cfg: &Config,
     read_only: bool,
+    home: &Path,
 ) -> R<Value> {
-    handle(db, actor, bytes, epoch, cfg.mode == "pilot", read_only)
+    handle(
+        db,
+        actor,
+        bytes,
+        epoch,
+        cfg.mode == "pilot",
+        read_only,
+        Some(validation::Site { home, cfg }),
+    )
 }
 fn handle(
     db: &SqliteLedger,
@@ -475,6 +485,7 @@ fn handle(
     epoch: &str,
     pilot: bool,
     read_only: bool,
+    site: Option<validation::Site<'_>>,
 ) -> R<Value> {
     let cmd: Call = serde_json::from_slice(bytes).map_err(err)?;
     if matches!(cmd.area.as_str(), "filter" | "relations" | "waits") {
@@ -535,6 +546,21 @@ fn handle(
     }
     if read_only {
         return Err("该凭据仅限收件计数".into());
+    }
+    if cmd.area == "defect_query" {
+        if actor != 1 {
+            return Err("非主控岗位".into());
+        }
+        return db.transact(|tx| defects::query(tx, bytes)).map_err(err)?;
+    }
+    if cmd.area == "validation_query" {
+        if actor != 1 {
+            return Err("非主控岗位".into());
+        }
+        let site = site.ok_or("本机运行身份不可用")?;
+        return db
+            .transact(|tx| validation::query(tx, site, bytes))
+            .map_err(err)?;
     }
     if cmd.area == "workflow_query" {
         if actor != 1 {
@@ -616,7 +642,9 @@ fn handle(
                 | "portfolio"
                 | "design"
                 | "workflow"
+                | "validation"
                 | "sprint"
+                | "defects"
                 | "command_center"
                 | "resource_center"
         )
@@ -645,8 +673,12 @@ fn handle(
         saved_views::check_call(bytes)?;
     } else if cmd.area == "workflow" {
         workflow::check_call(bytes)?;
+    } else if cmd.area == "validation" {
+        validation::check_call(bytes)?;
     } else if cmd.area == "sprint" {
         sprint::check_call(bytes)?;
+    } else if cmd.area == "defects" {
+        defects::check_call(bytes)?;
     }
     let key = format!("{actor}-{}", cmd.request);
     let digest = format!(
@@ -689,7 +721,11 @@ fn handle(
                 "planning" => planning::apply(tx, &mut s, &cmd.body, epoch)?,
                 "saved_views" => saved_views::apply(tx, actor, epoch, pilot, &cmd.body)?,
                 "workflow" => workflow::apply(tx, &mut s, epoch, &cmd.body)?,
+                "validation" => {
+                    validation::apply(tx, &mut s, site.ok_or(Error::MissingEvidence)?, &cmd.body)?
+                }
                 "sprint" => sprint::apply(tx, &s, &cmd.body, actor, &cmd.request)?,
+                "defects" => defects::apply(tx, &s, &cmd.body, actor, &cmd.request)?,
                 "board" if delivery => delivery::apply(tx, &s, &cmd.body)?,
                 "board" if cmd.body["op"] == "close" => close(tx, &mut s, &cmd.body)?,
                 "board" => board(&mut s, &cmd.body),
@@ -724,7 +760,9 @@ fn handle(
                     | "resource_center"
                     | "saved_views"
                     | "workflow"
+                    | "validation"
                     | "sprint"
+                    | "defects"
                     | "planning"
             ) {
                 // Advance the existing reader floor only with the first durable loss.
