@@ -16,6 +16,7 @@
 | [s5b](s5b-acceptance.md) | H3–H6 | 临时 Git 仓库的组合验证、目标漂移拦截和回退。发布用模拟端 |
 | [s5c](s5c-acceptance.md) | A1、D2–D5 | 合成三库和 Git 迁移、断点续传、独立签收与观察。无真实数据交权 |
 | [s5d](s5d-acceptance.md) | E1–E3、E5、I6 | SQLite 冻结交权、跨进程故障恢复与兼容回退。正式宿主未热切换 |
+| [s6a](s6a-acceptance.md) | J1–J6 | 五级策略、事件去重、资源争用与失联恢复。桌面占用由夹具模拟 |
 
 ## 延期待办
 

@@ -8,8 +8,9 @@ fn main() -> ExitCode {
         [phase] if phase == "s5b" => workflow_host::integration::exercise(),
         [phase] if phase == "s5c" => workflow_store::relocation::exercise(),
         [phase] if phase == "s5d" => workflow_store::cutover::exercise(),
+        [phase] if phase == "s6a" => workflow_application::maintenance::exercise(),
         _ => {
-            eprintln!("usage: workflow-lab s5a|s5b|s5c|s5d");
+            eprintln!("usage: workflow-lab s5a|s5b|s5c|s5d|s6a");
             return ExitCode::from(2);
         }
     };
