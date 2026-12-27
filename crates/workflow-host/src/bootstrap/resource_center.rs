@@ -9,6 +9,7 @@ mod fair;
 mod grants;
 mod graph;
 mod needs;
+mod panel;
 mod recovery;
 pub(super) use recovery::can_replace;
 mod wakeup;
@@ -330,20 +331,12 @@ impl Center {
     }
     fn project(&self, s: &Office, epoch: &str) -> Value {
         let at = now();
-        let pools: Vec<_> = self
-            .pools
-            .values()
-            .map(|p| {
-                let mut row = json!(p);
-                row["held"] = json!(self.held(&p.name));
-                row["available"] = json!(p.ready(at));
-                row
-            })
-            .collect();
+        let pools: Vec<_> = self.pools.values().map(|p| self.usage(p, at)).collect();
+        let (queue, totals) = self.panel(s, epoch, at);
         let head = self.choose(s, epoch).map(|i| s.items[i].group);
         let gate = s.native.view(epoch, s.paused, head);
         json!({"project":PROJECT,"seat":{"name":SEAT,"capacity":1,"pending":gate["pending"]},
-          "incidents":self.incidents,"proposals":self.proposals,"queue":self.queue(s,at),"cycle":self.cycle(s),"consumed":self.cursor["event"],"resumes":self.resumes,"recovery":self.recovery(s,epoch,at),"leases":self.leases,"budget":{"remaining":gate["remaining"],"used":gate["used"],"until":gate["until"]},"pools":pools,"dependencies":self.dependencies(s,epoch,at),"grants":self.grant_rows(epoch,at),"events":self.events,"version":self.events.len()})
+          "incidents":self.incidents,"proposals":self.proposals,"queue":queue,"totals":totals,"cycle":self.cycle(s),"consumed":self.cursor["event"],"resumes":self.resumes,"recovery":self.recovery(s,epoch,at),"leases":self.leases,"budget":{"remaining":gate["remaining"],"used":gate["used"],"until":gate["until"]},"pools":pools,"dependencies":self.dependencies(s,epoch,at),"grants":self.grant_rows(epoch,at),"events":self.events,"version":self.events.len()})
     }
 }
 
