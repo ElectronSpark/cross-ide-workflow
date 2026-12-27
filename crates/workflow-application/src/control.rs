@@ -102,7 +102,16 @@ impl Stops {
     }
 }
 
-pub(crate) fn check_global(tx: &dyn Tx) -> Result<(), Error> {
+/// Shared stop and in-flight checks for the trusted handover transaction.
+pub fn check_handover(tx: &dyn Tx) -> Result<(), Error> {
+    check_global(tx)?;
+    if any_unsettled(tx)? {
+        return Err(Error::InvalidData);
+    }
+    Ok(())
+}
+
+pub fn check_global(tx: &dyn Tx) -> Result<(), Error> {
     Stops::load(tx, &StopScope::Global)?.check()
 }
 
