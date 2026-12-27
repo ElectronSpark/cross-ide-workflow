@@ -47,6 +47,12 @@ def check(p):
     assert not p.status()['team']['gateway']['codex']['used']
     rows=center(p)['requests']
     assert len(rows)==3 and rows[0]==first and len({r['key'] for r in rows})==3
+    bundle,=center(p)['bundles']
+    assert bundle['ids']==[1,2,3] and bundle['affected']==[1,2,3]
+    assert rows[0]['route']==['执行岗','工作线','总协调','用户']
+    post(p,'reference',409,key=first['key'],decision=42,revision=1,reason='invented')
+    assert not center(p)['requests'][0]['references']
+    print('C: one common cause, three distinct applications, no invented decision')
     old=center(p)['turns']
     p.action('stop')
     assert p.p.wait(15)==0

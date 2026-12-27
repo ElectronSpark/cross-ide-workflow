@@ -217,6 +217,10 @@ impl Team {
         data
     }
 }
+pub(super) fn decisions(tx: &dyn Tx) -> Result<Value, Error> {
+    Ok(Team::load(tx)?.decisions.view(1, now()))
+}
+
 pub(super) fn view(db: &SqliteLedger, s: &Office, epoch: &str, cfg: &Config) -> R<Value> {
     db.transact(|tx| {
         let team=Team::load(tx)?;

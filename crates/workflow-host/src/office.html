@@ -1707,6 +1707,21 @@ function renderCommandExtras(model) {
   };
   const phases = {work:"制作",check:"自检",review:"独验"};
   const orders = new Map(state.items.map(item => [item.id,item]));
+  const decisions = (state.team.decisions?.decisions || []).filter(d =>
+    d.gate === "accepted" && !["pending","disputed","invalid"].includes(d.advice));
+  function linkDecision(request,choices) {
+    const decision = field("decision","已签认决定","number",{wide:true,
+      choices:[["","请选择决定"],...choices.map(d => [d.id,"#"+d.id+" · 第 "+d.revision+" 版 · "+d.question])]});
+    const revision = field("revision","决定版本","number",{wide:true});
+    teamForm("command_center","关联复核前置",
+      "申请 #"+request.id+" · 工单 #"+request.job+"。仅关联无争议的已签认决定，不能代替主控核准或平台确认。关联后不得自行解除，失效后不得沿用。",
+      {op:"reference",key:request.key},[decision,revision,field("reason","关联依据","long",{limit:500})],"确认关联");
+    if (!decision.input) return;
+    revision.input.readOnly = true;
+    decision.input.onchange = () => {
+      revision.input.value = choices.find(d => d.id === Number(decision.input.value))?.revision ?? "";
+    };
+  }
   function requestRow(request) {
     const [kind,next] = Object.hasOwn(kinds,request.kind) ? kinds[request.kind] :
       ["待核对","请沿原工单核对处理条件。"];
@@ -1722,12 +1737,32 @@ function renderCommandExtras(model) {
         ["下一步",request.active ? next : "仅供追溯。当前条件请查原单，历史记录不代表已获准。"],
         ["申请摘要",request.key]));
     row.dataset.request = request.id;
+    if (request.route?.length) row.append(el("p","逻辑路由　"+request.route.join(" → "),"small"));
+    const refs = request.references || [];
+    for (const ref of refs) {
+      const gate = Object.hasOwn(gates,ref.gate) ? gates[ref.gate] : ref.gate;
+      row.append(group("stack tight fragment",
+        group("between",el("strong","复核前置 · 决定 #"+ref.decision+" · 第 "+ref.revision+" 版"),
+          badge(ref.valid ? "有效" : "失效 · 不得沿用",ref.valid ? "good" : "warn")),
+        fieldList(["当前状态",gate],["关联依据",ref.reason])));
+    }
+    if (refs.length) row.append(el("p","复核前置不得自行解除。失效或有争议时，须回到原决定核对。","small"));
     const order = orders.get(request.job);
+    const actions = toolsRow();
     if (order) {
       const open = el("button","查看原工单 #"+order.id);
       open.onclick = () => jumpToOrder(order);
-      row.append(toolsRow(open));
+      actions.append(open);
     } else row.append(el("p","未找到原工单，请先核对原号。","small"));
+    if (request.active) {
+      const choices = decisions.filter(d => !refs.some(r => r.decision === d.id && r.revision === d.revision));
+      if (choices.length) {
+        const link = teamButton("关联复核前置",() => linkDecision(request,choices));
+        link.dataset.reference = request.id;
+        actions.append(link);
+      }
+    }
+    row.append(actions);
     return row;
   }
   const active = requests.filter(request => request.active);
@@ -1735,8 +1770,31 @@ function renderCommandExtras(model) {
   const pending = group("panel padded stack",
     group("between",el("h2","当前申请"),badge(active.length ? active.length+" 项阻塞" : "暂无申请",active.length ? "warn" : "")));
   pending.id = "approvalActive";
-  if (active.length) pending.append(...active.map(requestRow));
-  else pending.append(el("p","当前没有申请造成的阻塞。是否可以续领仍以原工单和通道状态为准。","small"));
+  pending.append(el("p","路由只表示逻辑处理阶段，不代表实际人员签字。共因汇总仅供核对，各份申请分别保留原依据和权限范围。","small"));
+  const remaining = new Map(active.map(request => [request.id,request]));
+  if (model.bundles?.length) {
+    const bundles = group("stack",el("h3","共因汇总"));
+    bundles.id = "approvalBundles";
+    for (const bundle of model.bundles) {
+      const members = [];
+      for (const id of bundle.ids) {
+        if (remaining.has(id)) members.push(remaining.get(id));
+        remaining.delete(id);
+      }
+      if (!members.length) continue;
+      const kind = Object.hasOwn(kinds,bundle.kind) ? kinds[bundle.kind][0] : "待核对";
+      const details = el("details",null,"revision");
+      details.id = "approvalBundle-"+members.map(r => r.id).join("-");
+      details.open = $(details.id)?.open ?? members.length === 1;
+      details.append(el("summary",kind+" · "+members.length+" 份申请 · "+bundle.reason),
+        group("fragment stack",fieldList(["原申请",ids(members.map(r => r.id))],["影响工单",ids(bundle.affected)]),
+          ...members.map(requestRow)));
+      bundles.append(details);
+    }
+    pending.append(bundles);
+  }
+  for (const request of remaining.values()) pending.append(requestRow(request));
+  if (!active.length) pending.append(el("p","当前没有申请造成的阻塞。是否可以续领仍以原工单和通道状态为准。","small"));
   const history = el("details",null,"panel padded revision");
   history.id = "approvalHistory";
   history.open = !!$("approvalHistory")?.open;

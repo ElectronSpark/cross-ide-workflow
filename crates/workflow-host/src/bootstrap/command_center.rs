@@ -1,6 +1,7 @@
 //! Ticket-scoped conversation. Only an explicit conversion may enqueue work.
 use super::*;
 mod needs;
+mod routing;
 
 fn query_kind(text: &str) -> &'static str {
     if ["阻塞", "为什么", "卡", "权限", "授权"]
@@ -33,6 +34,8 @@ struct Center {
     turns: Vec<Value>,
     #[serde(default)]
     requests: Vec<Value>,
+    #[serde(default)]
+    links: Vec<Value>,
     #[serde(flatten)]
     extra: std::collections::BTreeMap<String, Value>,
 }
@@ -46,7 +49,8 @@ fn load(tx: &dyn Tx) -> Result<Center, Error> {
 
 pub(super) fn view(tx: &dyn Tx, _s: &Office, _epoch: &str) -> Result<Value, Error> {
     let center = load(tx)?;
-    Ok(json!({"turns":center.turns,"requests":center.requests}))
+    let (requests, bundles) = routing::project(&center, &team::decisions(tx)?);
+    Ok(json!({"turns":center.turns,"requests":requests,"bundles":bundles}))
 }
 
 pub(super) fn observe(db: &SqliteLedger, epoch: &str) -> R<()> {
@@ -181,7 +185,10 @@ pub(super) fn apply(
     epoch: &str,
 ) -> Result<R<Value>, Error> {
     let mut c = load(tx)?;
-    let reply = converse(&mut c, s, b, epoch);
+    let reply = match b["op"].as_str() {
+        Some("reference") => routing::bind(&mut c, &team::decisions(tx)?, b),
+        _ => converse(&mut c, s, b, epoch),
+    };
     if reply.is_ok() {
         tx.put(
             "office",
