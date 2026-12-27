@@ -105,7 +105,7 @@ fn watch(tx: &dyn Tx, s: &Office, j: &Job, epoch: &str) -> E<Option<(u64, u32)>>
 pub(in crate::bootstrap) fn watch_until(db: &SqliteLedger, epoch: &str) -> R<Option<u64>> {
     db.transact(|tx| {
         let s = Office::get(tx)?;
-        let Some(j) = s.items.iter().find(|j| j.state != "done") else {
+        let Some(j) = s.items.iter().find(|j| j.state == "uncertain") else {
             return Ok(None);
         };
         Ok(watch(tx, &s, j, epoch)?.map(|e| e.0))

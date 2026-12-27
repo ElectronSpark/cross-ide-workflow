@@ -21,7 +21,7 @@ def pool(name, capacity=1, online=True, **extra):
 
 
 def catalog(p):
-    assert p.status()['version']=='5.19.0'
+    assert p.status()['version']=='5.20.0'
     assert not model(p)['pools']
     plan=p.status()['team']['portfolio']['rows']
     assert len([r for r in plan if r['id'].startswith('S77')])==10
@@ -111,6 +111,32 @@ def dependency(p):
 
 from s77_admit import admission
 
+from s77_wake import wake,wake_check
+
+def timed(p):
+    (p.work / 'release-first').touch()
+    p.action('new',title='A',detail='S7-A1')
+    send(p,'register',**pool('builder',online=False))
+    requires(p,1,need('builder'))
+    grant(p,'builder',[1])
+    scoped_budget(p,3,groups=[1])
+    until=int(time.time())+3
+    body=request(p,'resource_center','resume_at',pool='builder',generation=1,at=until,reason='timer')
+    p.call('team',body)
+    assert p.call('team',body)['result']=={'replay':True}
+    assert not calls(p)
+    for _ in range(100):
+        if len(calls(p))==3:
+            break
+        time.sleep(.12)
+    assert len(calls(p))==3 and int(time.time())>=until
+    final=wait_for(p, lambda s:s['items'][0]['state']=='acceptance','deadline')
+    check_runs(p,final,1)
+    c=model(p)
+    assert not c['resumes'] and len([r for r in c['events'] if r['op']=='resumed'])==1
+    assert len(c['leases'])==1 and c['consumed']==c['version']
+    print('E: deadline once with browser closed')
+
 # scenarios
 
 
@@ -118,5 +144,5 @@ if __name__=='__main__':
     exe,fixture=(Path(s).resolve(strict=True) for s in sys.argv[1:])
     if not __debug__ or exe==fixture or MARKER.encode('ascii') not in fixture.read_bytes():
         raise SystemExit('Requires checks/s7_fixture.rs and assertions')
-    for example in [catalog,delegation,dependency,admission]:
+    for example in [catalog,delegation,dependency,admission,wake,wake_check,timed]:
         trial(exe,fixture,sha256(exe.read_bytes()).hexdigest(),example)

@@ -14,6 +14,7 @@ use workflow_application::{
     },
     flow::{Lane, Preflight, Revision, Waiting},
 };
+mod contexts;
 mod recovery;
 pub(super) use recovery::watch_until;
 mod seat;
@@ -25,7 +26,7 @@ impl Ledger for Borrow<'_> {
         op(&mut **self.0.borrow_mut())
     }
 }
-type App<'a> = Service<Borrow<'a>>;
+type App<'a> = Service<contexts::Group<'a>>;
 type E<T> = Result<T, Error>;
 const ADMIN: Caller = Caller {
     actor: ActorId(1),
@@ -78,14 +79,11 @@ fn lease(app: &App, s: &Office, j: &mut Job) -> E<()> {
                 },
             })
             .collect();
-        let version = s
-            .items
-            .iter()
-            .filter(|x| x.id == x.group && x.group < j.group)
-            .count() as u64;
-        if app.set_goal(ADMIN, j.group, version, Goal { id: 1, scopes })?
-            != Revision::Committed(version + 1)
-        {
+        let goal = Goal {
+            id: j.group,
+            scopes,
+        };
+        if app.set_goal(ADMIN, j.group, 0, goal)? != Revision::Committed(1) {
             return Err(Error::StaleVersion);
         }
     }
@@ -148,12 +146,18 @@ fn dispatch_checked(tx: &mut dyn Tx, idx: usize, gate: Option<&str>) -> E<Reques
         || j.state != "queued"
         || j.plan.held
         || j.plan.cancelled
-        || s.items[..idx].iter().any(|p| p.state != "done")
+        || s.items[..idx]
+            .iter()
+            .any(|p| p.state != "done" && (gate.is_none() || p.group == j.group))
+        || match gate {
+            Some(e) => super::resource_center::select(tx, &s, e)? != Some(idx),
+            None => false,
+        }
     {
         return Err(Error::Pending);
     }
     if j.phase == "work" {
-        lease(&Service::new(Borrow(RefCell::new(tx))), &s, &mut j)?;
+        lease(&contexts::for_job(tx, &s, j.id)?, &s, &mut j)?;
         j.attempt += 1;
         j.state = "running".into();
         j.owner = "Codex · 执行".into();
@@ -258,7 +262,7 @@ fn receive_classified(
     s.native.settle(j.run, valid)?;
     super::resource_center::release(tx, &j)?;
     let task = TaskId(j.task);
-    let app = Service::new(Borrow(RefCell::new(tx)));
+    let app = contexts::for_job(tx, &s, j.id)?;
     j.error.clear();
     let event = if !f.fault.is_empty() {
         block(&mut j, &f.fault);
@@ -434,9 +438,10 @@ pub(super) fn pump(home: &Path, cfg: &Config, db: &SqliteLedger) -> R<()> {
 }
 pub(super) fn pump_epoch(home: &Path, cfg: &Config, db: &SqliteLedger, epoch: &str) -> R<()> {
     let s = Office::snapshot(db)?;
-    let Some((idx, j)) = s.items.iter().enumerate().find(|(_, j)| j.state != "done") else {
+    let Some(idx) = super::resource_center::position(db, &s, epoch)? else {
         return Ok(());
     };
+    let j = &s.items[idx];
     if j.state == "uncertain" {
         return recovery::collect(home, db, idx, epoch);
     }
@@ -807,7 +812,8 @@ pub(super) fn command(home: &Path, cfg: &Config, db: &SqliteLedger, bytes: &[u8]
                 s = Office::get(tx)?;
             }
             "accept" | "return" | "retry" | "split" => {
-                user_action(&Service::new(Borrow(RefCell::new(tx))), &mut s, &d)?;
+                let app = contexts::for_job(tx, &s, d.id)?;
+                user_action(&app, &mut s, &d)?;
                 if d.op == "accept" {
                     let job = s
                         .items

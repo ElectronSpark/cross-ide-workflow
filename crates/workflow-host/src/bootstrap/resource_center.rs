@@ -4,7 +4,9 @@ mod admission;
 pub(super) use admission::{ready, release, reserve};
 mod grants;
 mod needs;
+mod wakeup;
 use std::collections::{BTreeMap, BTreeSet};
+pub(super) use wakeup::{delay, drain, position, select};
 
 fn valid_pool(name: &str) -> bool {
     let bytes = name.as_bytes();
@@ -42,6 +44,8 @@ impl Pool {
 struct Center {
     pools: BTreeMap<String, Pool>,
     events: Vec<Value>,
+    cursor: Value,
+    resumes: BTreeMap<String, (u64, u64)>,
     leases: Vec<admission::Lease>,
     grants: Vec<grants::Grant>,
     contracts: Vec<needs::Contract>,
@@ -52,6 +56,12 @@ struct Center {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Change {
+    ResumeAt {
+        pool: String,
+        generation: u64,
+        at: u64,
+        reason: String,
+    },
     Require {
         job: u64,
         phase: String,
@@ -160,6 +170,12 @@ impl Center {
     }
     fn edit(&mut self, change: Change, s: &Office, pilot: bool, epoch: &str) -> R<Value> {
         match change {
+            Change::ResumeAt {
+                pool,
+                generation,
+                at,
+                reason,
+            } => self.resume_at(pool, generation, at, reason),
             Change::Require {
                 job,
                 phase,
@@ -199,6 +215,7 @@ impl Center {
                 until,
                 evidence,
             } => {
+                self.resumes.remove(&pool);
                 let held = self.held(&pool);
                 let p = self.pools.get_mut(&pool).ok_or("请用规范池名")?;
                 if generation != p.generation {
@@ -236,10 +253,10 @@ impl Center {
                 row
             })
             .collect();
-        let head = s.items.iter().find(|j| j.state != "done").map(|j| j.group);
+        let head = self.choose(s, epoch).map(|i| s.items[i].group);
         let gate = s.native.view(epoch, s.paused, head);
         json!({"project":PROJECT,"seat":{"name":SEAT,"capacity":1,"pending":gate["pending"]},
-          "leases":self.leases,"budget":{"remaining":gate["remaining"],"used":gate["used"],"until":gate["until"]},"pools":pools,"dependencies":self.dependencies(s,epoch,at),"grants":self.grant_rows(epoch,at),"events":self.events,"version":self.events.len()})
+          "consumed":self.cursor["event"],"resumes":self.resumes,"leases":self.leases,"budget":{"remaining":gate["remaining"],"used":gate["used"],"until":gate["until"]},"pools":pools,"dependencies":self.dependencies(s,epoch,at),"grants":self.grant_rows(epoch,at),"events":self.events,"version":self.events.len()})
     }
 }
 

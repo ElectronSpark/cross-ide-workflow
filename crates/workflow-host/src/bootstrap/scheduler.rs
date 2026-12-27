@@ -91,8 +91,11 @@ pub(super) fn view(
     seat: &Value,
     fault: bool,
 ) -> R<Value> {
-    let mut todo = s.items.iter().filter(|j| j.state != "done");
-    let j = todo.next();
+    let j = resource_center::position(db, s, epoch)?.map(|i| &s.items[i]);
+    let todo = s
+        .items
+        .iter()
+        .filter(|p| p.state != "done" && j.is_none_or(|j| p.id != j.id));
     let code = classify(
         j,
         s.paused,
@@ -118,6 +121,7 @@ pub(super) fn view(
     } else {
         advice(code, alarm)
     };
+    delay = resource_center::delay(db, delay)?;
     let progress = if let Some(j) = j {
         db.transact(|tx| tx.get("schedule", &format!("progress-{}", j.id)))
             .map_err(err)?
@@ -137,7 +141,11 @@ pub(super) fn view(
 pub(super) fn record_stall(db: &SqliteLedger, at: u64) -> R<()> {
     db.transact(|tx| {
         let mut s = Office::get(tx)?;
-        let Some(j) = s.items.iter().find(|j| j.state != "done") else {
+        let Some(j) = s
+            .items
+            .iter()
+            .find(|j| matches!(j.state.as_str(), "running" | "reviewing"))
+        else {
             return Ok(());
         };
         if !matches!(j.state.as_str(), "running" | "reviewing")
@@ -170,10 +178,12 @@ pub(super) fn drive(
     if seat["state"] == "conflict" {
         return Ok(None);
     }
+    resource_center::drain(db, epoch)?;
     engine::pump_epoch(home, cfg, db, epoch)?;
     command_center::observe(db, epoch)?;
+    resource_center::drain(db, epoch)?;
     let s = Office::snapshot(db)?;
-    let j = s.items.iter().find(|j| j.state != "done");
+    let j = resource_center::position(db, &s, epoch)?.map(|i| &s.items[i]);
     let ready = j.is_some_and(|job| s.native.ready_for(epoch, job.group));
     let code = classify(j, s.paused, ready, false, false);
     let code = resource_state(db, j, epoch, code)?;
@@ -184,7 +194,7 @@ pub(super) fn drive(
     if alarm && matches!(code, "running" | "reviewing") {
         record_stall(db, now())?
     }
-    Ok(delay.map(Duration::from_millis))
+    Ok(resource_center::delay(db, delay)?.map(Duration::from_millis))
 }
 
 #[cfg(test)]

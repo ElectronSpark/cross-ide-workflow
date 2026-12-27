@@ -191,7 +191,10 @@ fn field(b: &Value, key: &str, limit: usize) -> R<String> {
 }
 
 fn answer(s: &Office, j: &Job, q: &str, epoch: &str) -> String {
-    let first = s.items.iter().find(|t| t.state != "done");
+    let first = s
+        .items
+        .iter()
+        .find(|t| t.state != "done" && t.group == j.group);
     let action = match j.state.as_str() {
         "done" => "已签收。查看原件和独验依据，发布与运行情况另行核对。",
         "queued" if first.is_some_and(|t| t.id != j.id) => "等待更早的工单完成，请查看队首。",
@@ -201,7 +204,7 @@ fn answer(s: &Office, j: &Job, q: &str, epoch: &str) -> String {
         "queued" if !s.native.ready_for(epoch, j.group) => {
             "等待核准或通道恢复，请核对范围、次数与期限。"
         }
-        "queued" => "等候宿主调度。",
+        "queued" => "请核对资源需求与调度队列，条件齐备时宿主会按原单领取。",
         "uncertain" => "原操作待核，切勿补派。",
         "blocked" | "returned" => "请查看原工单的阻塞或退回依据，补证后再申请重试。",
         "acceptance" => "等待指挥者核对候选并签收或退回。",

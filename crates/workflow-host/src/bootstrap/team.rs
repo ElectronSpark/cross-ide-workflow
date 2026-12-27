@@ -229,7 +229,7 @@ pub(super) fn view(db: &SqliteLedger, s: &Office, epoch: &str, cfg: &Config) -> 
         v["design"]=design::view(tx,s)?;
         v["command_center"]=command_center::view(tx,s,epoch)?;
         v["resource_center"]=resource_center::view(tx,s,epoch)?;
-        let head = s.items.iter().find(|j| j.state != "done").map(|j| j.group);
+        let head=resource_center::select(tx,s,epoch)?.map(|i|s.items[i].group);
         v["gateway"]=json!({"epoch":epoch,"codex":s.native.view(epoch,s.paused,head),
             "routes":team.routes.view_at(now(),epoch,s.paused),
             "surfaces":[
