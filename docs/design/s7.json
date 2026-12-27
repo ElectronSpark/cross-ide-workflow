@@ -1,0 +1,74 @@
+[
+  {
+    "id": "S7A",
+    "phase": "S7a",
+    "title": "清单、目标与历史收尾",
+    "summary": "区分历史、待议、规划和实际工单。按明确关联汇总。",
+    "depends": "5.0.1",
+    "source": "docs/design/s7.md",
+    "checks": "S7a"
+  },
+  {
+    "id": "S7B",
+    "phase": "S7b",
+    "title": "持续调度和停滞检测",
+    "summary": "单一宿主跟踪执行，准时接续，合并重复唤醒。",
+    "depends": "S7a",
+    "source": "docs/design/s7.md",
+    "checks": "S7b"
+  },
+  {
+    "id": "S7C",
+    "phase": "S7c",
+    "title": "故障恢复与派发权限",
+    "summary": "按原号核对回件，限制派发范围和期限。",
+    "depends": "S7b",
+    "source": "docs/design/s7.md",
+    "checks": "S7c"
+  },
+  {
+    "id": "S7D",
+    "phase": "S7d",
+    "title": "跨 IDE 动态岗位",
+    "summary": "核实三端身份、可用性和换岗。",
+    "depends": "S7c",
+    "source": "docs/design/s7.md",
+    "checks": "S7d"
+  },
+  {
+    "id": "S7E",
+    "phase": "S7e",
+    "title": "自动集成和发布回退",
+    "summary": "组合验证、发布与原单回退。",
+    "depends": "S7d",
+    "source": "docs/design/s7.md",
+    "checks": "S7e"
+  },
+  {
+    "id": "S7F",
+    "phase": "S7f",
+    "title": "独立维护与 GUI 巡检",
+    "summary": "独立巡检、修复和复验。",
+    "depends": "S7e",
+    "source": "docs/design/s7.md",
+    "checks": "S7f"
+  },
+  {
+    "id": "S7G",
+    "phase": "S7g",
+    "title": "长稳和故障验收",
+    "summary": "长时间运行并注入故障。",
+    "depends": "S7f",
+    "source": "docs/design/s7.md",
+    "checks": "S7g"
+  },
+  {
+    "id": "AG-CONFIG-01",
+    "phase": "延期",
+    "title": "简化 Antigravity 工程配置",
+    "summary": "低优先级，短期不执行。",
+    "depends": "重新排期",
+    "source": "docs/design/roadmap.md",
+    "checks": ""
+  }
+]

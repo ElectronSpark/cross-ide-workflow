@@ -507,6 +507,7 @@ body:has(dialog[open]){overflow:hidden}
       <div><h1 id="planTitle">项目清单</h1><p id="planOverview">按阶段核对历史快照中的范围、依赖和验收来源。导入清单不会派发工单。</p></div>
       <button data-op="import" class="primary" id="import" hidden disabled>导入项目清单</button>
     </div>
+    <div class="panel padded stack tight" id="planActions" hidden></div>
     <div class="split">
       <aside class="panel" aria-label="清单条目">
         <div class="filters">
@@ -806,7 +807,39 @@ $("workSearch").oninput = renderQueue;
 
 function renderPlan(resetPhases=false) {
   if (!state) return;
-  const data = state.backlog;
+  const portfolio = state.team?.portfolio;
+  const data = portfolio?.rows || state.backlog;
+  const names = {history:"历史",decision:"待议",deferred:"延期",planned:"未关联",active:"在办",closable:"待关单",done:"已关闭",conflict:"待核对"};
+  show("planActions",Boolean(portfolio));
+  if (portfolio) {
+    const {board,decisions,inbox} = state.team;
+    const actions = [];
+    const jump = (label,area,id) => actions.push(teamButton(label,() => {
+      if (area==="work") return jumpToOrder(state.items.find(item=>item.id===id));
+      const filter = {board:"boardQuery",decisions:"decisionQuery",inbox:"inboxQuery"}[area];
+      $(filter).value = "";
+      if (area==="board") $("iteration").value = "";
+      $(filter).oninput();
+      page(area);
+      const row = $("plan-target-"+area+"-"+id);
+      if (row) {
+        row.tabIndex = -1;
+        row.focus({preventScroll:true});
+        row.scrollIntoView({block:"center"});
+      }
+    }));
+    for (const job of state.items.filter(j=>j.state!=="done"))
+      jump("#"+job.id+" · "+job.title+" · "+statusOf(job)[0],"work",job.id);
+    for (const g of board.goals.filter(g=>g.closable&&!g.closed)) jump("目标 "+g.group+" 待关单","board",g.group);
+    for (const d of decisions.decisions.filter(d=>!["accepted","revoked"].includes(d.gate)))
+      jump("决定 #"+d.id+" · "+(gates[d.gate]||"待核"),"decisions",d.id);
+    for (const m of inbox.messages.filter(m=>!m.archived && m.mode!=="notice" &&
+        (m.mode==="race" ? m.phase!=="started" : m.recipients.filter(r=>r.taken&&r.eligible).length<m.required)))
+      jump("收件 #"+m.id+(m.expired?" 过期待核":" 待处理"),"inbox",m.id);
+    $("planActions").replaceChildren(group("between",el("h2","当前待办"),badge(portfolio.unfinished+" 张未结工单","info")),
+      actions.length ? toolsRow(...actions) : el("p","没有待处理的工单、关单、决定或收件。","small"),
+      el("small","未关联清单的目标　"+ids(portfolio.unlinked)+"　·　历史收件 "+inbox.messages.filter(m=>m.archived).length+" 条"));
+  }
   const phase = $("phase");
   if (resetPhases) {
     const old = phase.value;
@@ -824,13 +857,14 @@ function renderPlan(resetPhases=false) {
       text("planOverview","按阶段核对历史快照中的范围、依赖和验收来源。导入清单不会派发工单。");
     }
   }
+  if (portfolio) text("planOverview","历史快照 "+state.backlog.length+" 项 · 清单共 "+data.length+" 项 · 仅明确关联的目标计入进度。关联不会派发任务。");
   const query = $("planSearch").value.trim().toLowerCase();
   const rows = data.filter(row => (!phase.value || phase.value === row.phase) && matches(row,query));
   const item = rows.find(row => row.id === chosen) || rows[0];
   chosen = item?.id;
-  show("import",state.mode === "selfhost" && !data.length);
+  show("import",state.mode === "selfhost" && !state.backlog.length);
   text("planMatches","显示 "+rows.length+" / "+data.length+" 项");
-  replaceList("plan",rows.map(row => listButton(row.id,row.title,el("span",row.phase,"tag info"),"",row.id === chosen,
+  replaceList("plan",rows.map(row => listButton(row.id,row.title,el("span",names[row.progress] || row.phase,"tag info"),row.phase,row.id === chosen,
     () => { chosen = row.id; renderPlan(); showDetail("plan"); })),data.length ? "没有符合条件的条目" : "暂无项目清单");
   if (!item) {
     const empty = state.mode === "selfhost" ? "从本机项目目录导入清单后，即可按阶段查看条目。" : "试运行模式不导入项目清单。";
@@ -838,10 +872,23 @@ function renderPlan(resetPhases=false) {
     return;
   }
   $("planDetail").replaceChildren(
-    group("row",el("span",item.id,"mono"),el("span",item.phase,"tag info"),el("small","历史快照 · 只读")),
+    group("row",el("span",item.id,"mono"),el("span",item.phase,"tag info"),el("small",names[item.progress] || "历史快照 · 只读")),
     el("h2",item.title),el("p",item.summary,"prose"),
     group("fragment",fieldList(["阶段",item.phase],["依赖",item.depends || "无"],["验收编号",item.checks || "未指定"],["来源",item.source])),
     el("small","验收编号用于追溯判据，实际结果以来源中的记录为准。"));
+  if (portfolio) {
+    const tools = toolsRow();
+    for (const [op,label] of [["attach","关联目标"],["detach","解除关联"]]) {
+      const choices = state.team.board.goals.filter(g=>item.groups.includes(g.group)===(op==="detach"))
+        .map(g=>[g.group,"#"+g.group+" · "+state.items.find(i=>i.id===g.group)?.title]);
+      if (choices.length) tools.append(teamButton(label,()=>teamForm("portfolio",label,
+        "清单 "+item.id+" · 不改变目标、权限或执行顺序。",{op,plan:item.id},
+        [field("group","执行目标","number",{choices}),explanation("关联或更正依据")])));
+    }
+    $("planDetail").append(el("strong","关联目标　"+ids(item.groups)),tools);
+    for(const entry of item.audit) $("planDetail").append(el("small",format(entry.time)+" · "+
+      (entry.op==="attach"?"关联":"解除")+" #"+entry.group+" · "+entry.reason,"prose"));
+  }
 }
 $("phase").onchange = () => renderPlan();
 $("planSearch").oninput = () => renderPlan();
@@ -958,6 +1005,7 @@ function update(snapshot) {
   if (changed) renderQueue();
   if (changed || JSON.stringify(before?.team) !== JSON.stringify(data.team)) renderTeam();
   if (before?.mode !== data.mode || JSON.stringify(before?.backlog) !== JSON.stringify(data.backlog)) renderPlan(true);
+  else if (changed || JSON.stringify(before?.team) !== JSON.stringify(data.team)) renderPlan();
   if (JSON.stringify(before) !== JSON.stringify(data)) renderHost();
   connection();
 }
@@ -1559,6 +1607,7 @@ function goalRow(goal) {
   meter.value = count;
   meter.setAttribute("aria-label","目标 "+goal.group+" 覆盖 "+count+" / "+total);
   const row = record(line,meter,el("p","已覆盖 "+count+" / "+total+" 项 · 缺口 "+ids(goal.missing),"small"));
+  row.id = "plan-target-board-"+goal.group;
   if (goal.integrated && !goal.closed && !goal.missing.length) {
     row.append(toolsRow(teamButton("关闭目标",() => teamForm("board","关闭目标 "+goal.group,
       "确认全部条款已覆盖且集成已完成。此操作不发布成果。",{op:"close",group:goal.group},[],"确认关闭"))));
@@ -1679,22 +1728,23 @@ function reservationTools(row) {
 }
 function messageRow(row) {
   const {id,summary,required,mode,recipients} = row;
-  const received = recipients.filter(r => r.eligible && r.taken).length;
+  const received = recipients.filter(r => (row.archived || r.eligible) && r.taken).length;
   const race = mode === "race";
-  const phase = row.expired ? "已过期" : race ? phases[row.phase] :
+  const phase = row.archived ? "已收齐 · 已归档" : row.expired ? "已过期" : race ? phases[row.phase] :
     mode === "notice" ? "无需签收" : received === required ? "已齐" : "待收件";
   const title = group("between",el("span","收件 #"+id+" · v"+row.version,"mono"),
-    toolsRow(badge(modeNames[mode],"info"),badge(phase,row.expired ? "warn" : "good")));
+    toolsRow(badge(modeNames[mode],"info"),badge(phase,row.expired && !row.archived ? "warn" : "good")));
   const card = record(title,el("h3",summary),
-    el("small","有效收件 "+received+" · 必需 "+required+" · 截止 "+format(row.until)));
+    el("small",(row.archived?"历史收件 ":"有效收件 ")+received+" · 必需 "+required+" · 截止 "+format(row.until)));
+  card.id = "plan-target-inbox-"+id;
   if (race) {
     card.append(fieldList(["模拟工单","#"+row.task],["轮次",String(row.round)],
       ["胜出岗位",row.winner ? "#"+row.winner : "尚未确定"],["资源占用",row.held == null ? "待核" : row.held+" / 2"]));
   }
   const list = toolsRow();
   for (const r of recipients) {
-    const label = !r.eligible ? "失效" : r.taken ? "已收" : "待收";
-    list.append(badge("#"+r.role+" "+label,!r.eligible ? "bad" : r.taken ? "good" : ""));
+    const label = row.archived ? "已收" : !r.eligible ? "失效" : r.taken ? "已收" : "待收";
+    list.append(badge("#"+r.role+" "+label,!row.archived && !r.eligible ? "bad" : r.taken ? "good" : ""));
   }
   card.append(list);
   if (race) card.append(reservationTools(row));
@@ -1816,6 +1866,7 @@ function decisionRow(d) {
     expand("候选与核验依据",fieldList(["方案",d.options.join("、")],["咨询岗位",ids(d.voters)],["必需岗位",ids(d.required)],
       ["支持门槛",String(d.threshold)],["委托额度",d.budget+" · 最多 "+d.depth+" 层"],["引用",ids(d.refs)],
       ["截止时间",format(d.deadline)]),...decisionEvidence(d)));
+  card.id = "plan-target-decisions-"+d.id;
   if (d.history?.length) {
     card.append(expand("历史版本 · "+d.history.length,...d.history.map(previous =>
       group("stack tight",el("strong","第 "+previous.revision+" 版"),...decisionEvidence(previous)))));

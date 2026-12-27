@@ -2,7 +2,7 @@
 
 [架构总览](README.md) · [工作区清单](../../Cargo.toml) · [目标与代理](autonomy.md) · [接入与开源选型](integration-plan.md) · [运行与容灾](operations.md) · [并行实时维护](maintenance.md) · [验收场景](acceptance.md)
 
-**当前范围止于 S4b，S5 不推进。** Rust 2024 工作区仍是五个包、二十项领域职责。[S4a 协作与看板](s4a-acceptance.md)和 [S4b 本机协议与通道](s4b-acceptance.md)复用[首次自托管](bootstrap.md)的本机宿主。模型提供候选与意见，指挥者通过 Web 提交决定，Rust 核准有效状态变化。HTML、Markdown、模型与岗位提示词均不能直写账本。多端自治、主动维护、图形操作适配器和宿主外独立恢复服务仍属后续设计。
+Rust 2024 工作区沿用五个包、二十项领域职责。[S4a 协作与看板](s4a-acceptance.md)和 [S4b 本机协议与通道](s4b-acceptance.md)复用[首次自托管](bootstrap.md)的本机宿主。[5.0 系列](selfhost-rollout.md)已接入单工程逻辑执行席，S5 其余能力与 S6 限[隔离演练](lab-checks.md)。[S7a–c](s7.md)为本轮设计与开发范围。模型提供候选与意见，指挥者通过 Web 提交决定，Rust 核准有效状态变化。HTML、Markdown、模型与岗位提示词均不能直写账本。
 
 ## 五个包，一条依赖方向
 
@@ -61,9 +61,23 @@ workflow start ── 启动并等待唯一服务进程 ──── 受控的�
 | [routes.rs](../../crates/workflow-application/src/routes.rs) | `pilot` 主控通过 `routes` 模拟单一账户池、授权变化、额度、冷却、探测及跨代回执 | 只接受合成样本，模拟路径不调用适配器。G5、G6、E4、I2 的结果限本地模拟 |
 | [workflow-mcp.rs](../../crates/workflow-host/src/bin/workflow-mcp.rs) 与宿主 `summary` | stdio 的 `workflow_summary` 通过回环 HTTP 请求本岗摘要。每次核验凭据及协议，按白名单返回摘要 | 不打开工程库，不接受写操作，不读取工单正文。失联或撤权时不返回旧结果 |
 
-本机协议与真实 Codex 调用是独立路径。其他厂商及 ACP、rmcp、Inspector、Conformance 均未测、未启用。下文的领域模块和端口表保留完整目标，包含尚未实现的资源调度与热重启设计。
+本机摘要与真实 Codex 调用是独立路径。[Antigravity 本机桥](../../crates/workflow-host/src/bin/workflow-antigravity.rs)另经[工程绑定](../../crates/workflow-host/src/bootstrap/antigravity.rs)接入独立岗位，权限见[接入记录](antigravity.md)。工作台按岗投递后仍需图形端主动取件。下文的领域模块和端口表保留完整目标，含未接入正式宿主的能力。
 
 **两种 HTML 的区别。** 宿主返回的管理台按本机凭据访问真实项目。[设计原型](index.html)只用本页样例，不能作为启动器、授权来源或运行证据。[项目清单](bootstrap.json)随构建提供只读资料。导入后仍需在 Web 单独建单并明确批准才可执行。
+
+## 5.0 系列宿主与 S7 的职责划分
+
+在 5.0 系列中，[执行席](../../crates/workflow-host/src/bootstrap/engine/seat.rs)通过[资源仲裁](../../crates/workflow-application/src/resources.rs)管理容量为一的逻辑池。派发记录、原生通道预扣、占席同事务提交，事务外才启动执行器。回件核对操作号后结算。升级前无票的在途须匹配原预扣，不能补造票。冲突时停派并保留原件。[隔离入口](../../crates/workflow-host/src/bin/workflow-lab.rs)的多工程、设备、Git、热切换和维护试验不改变正式宿主权限。
+
+下表给出 S7a–c 的设计分工。运行版本和验证范围仍须按[升级记录](selfhost-rollout.md)及各次验收核对。
+
+| 阶段 | 复用位置 | 边界 |
+| --- | --- | --- |
+| S7a | `Office`、`team`、`web` 生成当前主体可见的状态与关系，由 `office.html` 展示 | 以原号和对象类型区分端点。修改关联走命令与回执，保留更正依据。页面不能从标题猜关联或代签 |
+| S7b | 宿主服务循环与 `engine` 检查前置、在途和下一可领项，沿用原派发事务 | 单个宿主协调。查询、浏览器刷新、历史回放和计时本身都不产生领取权。停滞诊断与实际派发复用同一组条件 |
+| S7c | `engine` 核对原操作与回件，`codex` 提供启动与封存证据，`gateway` 和执行席核对范围、期限、预扣及持有者 | 自动恢复先证明旧操作不再生效且无既有效果。每次新启动都重新核权。无法确认时保留原号、占用与待核原因 |
+
+S7d–g 的三端动态岗位、自动集成发布与回退、主动维护与 GUI 巡检、长稳验收按[后续路线](roadmap.md)分别设计和授权。
 
 ## 源码现状与目标映射
 
@@ -76,7 +90,7 @@ workflow start ── 启动并等待唯一服务进程 ──── 受控的�
 | [health.rs](../../crates/workflow-domain/src/health.rs) 与 [supervision.rs](../../crates/workflow-domain/src/supervision.rs) → `health`、`agents` | 模拟两轮观测、实质进展、连续停滞、共因归并和有限提醒。核对检查点、受限子代理与交回 | 真实宿主观测与绑定、实际提醒送达和外部恢复证明 |
 | [continuity.rs](../../crates/workflow-domain/src/continuity.rs) → `migration`、`recovery` | 清单逐项对账、拟议换代、确认丢失后的只读绑定选择 | 迁移执行、独立签收、在线换代、跨目录交权与异机灾备 |
 | [跨包基础流程](../../crates/workflow-host/tests/offline.rs)及 [S3 验收](s3-acceptance.md) | 三端模拟、两线程竞争、同源登记、回执重放。基础工单显式领取，目标流程在应用层自动续领 | 跨厂商身份与完整授权、工作树合入及通用知识服务 |
-| [并行实时维护](maintenance.md) → `maintenance`、`testing`、`defects`、`remediation` | 维护线自身尚无对应实现。现有 `health` 仅对给定观测提出建议 | 维护模式与触发、隔离检查、图形操作与取证、归并缺陷、候选修复与独验、合入后观察和故障恢复 |
+| [并行实时维护](maintenance.md) → `maintenance`、`testing`、`defects`、`remediation` | [维护控制](../../crates/workflow-application/src/maintenance.rs)、[修复演练](../../crates/workflow-host/src/remediation.rs)覆盖隔离策略、浏览器诊断和临时 Git 回退，详见 [S6 实测范围](lab-checks.md) | 正式维护预算、真实桌面独占、生产巡检与修复授权、宿主外独立恢复 |
 
 **S3 调用链。** [受信离线驱动器](../../crates/workflow-host/src/driver.rs)通过 `start_goal` 登记一次目标，后续编辑用 `set_goal`。业务回复经过 `reply_at` 原子检查时钟、身份与命令。首次成功后、冷启动或可执行条件改变时，`advance` 在独立事务中消费已提交事件、派生可执行范围并沿原命令规则实领。历史重放只读。[监督入口](../../crates/workflow-application/src/flow/supervision.rs)复核检查点、参与史和原件。`progress` 返回当前覆盖、持有人、等待原因、责任岗、下一条件和最近的异常建议。`integrate` 只登记与签收版本绑定的合成验证结果。逻辑职责可以分布在多个文件中，监督记录和事件处理不增加领域模块。[`proptest`](../../crates/workflow-host/Cargo.toml) 限测试依赖。
 
@@ -250,7 +264,7 @@ S4b 的本机摘要接受开放的 `surface` 标识，只协商协议 1 的 `obs
 | `Arbiter::reserve(Bundle) -> AllocationReply`、`EffectPort::execute(Intent) -> EffectStatus`、`EffectPort::lookup(OperationId) -> EffectStatus` | 适配器接唯一分配方及外部执行端。模型、消息、设备、文件与 Git 按原号执行、查询或补偿。能力不足时限制为预演或待核 |
 | `IdentityPort::verify(Connection) -> VerifiedCaller`、`Clock::sample() -> TimeProof` | 宿主装配可信身份、能力与时间来源，接通固定入口。时钟不可信时暂停依赖期限的动作 |
 
-端口表省略外围错误类型。S2 已接入 SQLite，写入前在同一事务内核对版本、岗位、上下文、停令和未决。内存和持久实现共用同一套契约测试，覆盖空队列重放、并发、回滚、确认丢失和重复回件。S3 的离线依赖调度与 S3.5 的本机顺序接续分别验证。S4b 仅涉及本机协议和冷恢复，热重启留在 S5d 设计中。
+端口表省略外围错误类型。S2 已接入 SQLite，写入前在同一事务内核对版本、岗位、上下文、停令和未决。内存和持久实现共用同一套契约测试，覆盖空队列重放、并发、回滚、确认丢失和重复回件。S3 的离线依赖调度与 S3.5 的本机顺序接续分别验证。[S5d 热重启](s5d-acceptance.md)限隔离演练，正式升级仍按原库冷切换核验。
 
 ### 维护适配器与操作边界
 

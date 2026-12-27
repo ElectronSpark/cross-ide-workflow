@@ -221,6 +221,7 @@ pub(super) fn view(db: &SqliteLedger, s: &Office, epoch: &str, cfg: &Config) -> 
     db.transact(|tx| {
         let team=Team::load(tx)?;
         let mut v=team.view(s,1);
+        v["portfolio"]=portfolio::view(tx,s,&v["board"])?;
         v["gateway"]=json!({"epoch":epoch,"codex":s.native.view(epoch,s.paused),
             "routes":team.routes.view_at(now(),epoch,s.paused),
             "surfaces":[
@@ -430,7 +431,12 @@ fn handle(
     {
         return Err("协作请求格式无效".into());
     }
-    if actor != 1 && matches!(cmd.area.as_str(), "board" | "gateway" | "routes") {
+    if actor != 1
+        && matches!(
+            cmd.area.as_str(),
+            "board" | "gateway" | "routes" | "portfolio"
+        )
+    {
         return Err("非主控岗位".into());
     }
     let key = format!("{actor}-{}", cmd.request);
@@ -472,6 +478,7 @@ fn handle(
         } else {
             match cmd.area.as_str() {
                 "board" => board(&mut s, &cmd.body),
+                "portfolio" => portfolio::apply(tx, &s, &cmd.body)?,
                 "gateway" => s.native.apply(&cmd.body, epoch, now()),
                 "routes" if pilot => t.routes.apply(actor, &cmd.body, now(), epoch, s.paused),
                 "inbox" => t.inbox.apply(actor, &cmd.body, now()),
@@ -480,7 +487,7 @@ fn handle(
             }
         };
         if reply.is_ok() {
-            if cmd.area != "board" {
+            if cmd.area != "board" && cmd.area != "portfolio" {
                 tx.put(
                     "team",
                     "v1",

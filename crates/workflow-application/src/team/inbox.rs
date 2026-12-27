@@ -49,6 +49,8 @@ struct Recipient {
     // 显式指定和选组重叠时仍须保留全部组资格，显式路径不能绕过离组。
     groups: BTreeSet<String>,
     revoked_at_directory: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revoked_at: Option<u64>,
     taken_at: Option<u64>,
 }
 
@@ -157,7 +159,7 @@ fn check_text(text: &str, limit: usize) -> Result<(), String> {
 }
 
 impl Inbox {
-    fn role(&mut self, role: u64, next: Role) -> Result<Value, String> {
+    fn role(&mut self, role: u64, next: Role, now: u64) -> Result<Value, String> {
         if !(2..=1_000_000).contains(&role) {
             return Err("收件岗位编号范围为 2 至 1000000".into());
         }
@@ -171,9 +173,11 @@ impl Inbox {
         // 把撤权写入旧分支。重新入组或恢复账号只影响后续投递。
         for msg in &mut self.messages {
             if let Some(r) = msg.recipients.iter_mut().find(|r| r.role == role)
+                && r.revoked_at_directory.is_none()
                 && (!next.active || !r.groups.is_subset(&next.groups))
             {
-                r.revoked_at_directory.get_or_insert(self.directory);
+                r.revoked_at_directory = Some(self.directory);
+                r.revoked_at = Some(now);
             }
         }
         self.roles.insert(role, next);
@@ -217,6 +221,7 @@ impl Inbox {
                 role,
                 groups,
                 revoked_at_directory: None,
+                revoked_at: None,
                 taken_at: None,
             });
         }
@@ -249,7 +254,7 @@ impl Inbox {
                 role,
                 groups,
                 active,
-            } => return self.role(role, self::Role { groups, active }),
+            } => return self.role(role, self::Role { groups, active }, now),
             Send(d) => return self.send(d, now),
             Replace { id, .. }
             | Take { id }
@@ -266,6 +271,9 @@ impl Inbox {
             .ok_or(DENIED)?;
         if actor != CONTROL && !msg.eligible(actor, now) {
             return Err(DENIED.into());
+        }
+        if msg.archived(now) {
+            return Err("逐岗收件已归档，仅可查阅".into());
         }
         match command {
             Take { .. } => {
@@ -315,6 +323,7 @@ impl Inbox {
                 r.role = new;
                 r.taken_at = None;
                 r.revoked_at_directory = None;
+                r.revoked_at = None;
                 Ok(json!({"id": id, "version": version, "required": msg.required()}))
             }
             other => msg.competition(actor, other, now),
@@ -342,6 +351,20 @@ impl Inbox {
 }
 
 impl Message {
+    // 归档只描述收件终态，按当前名单和原始回执推导，不写入账本或改变竞争阶段。
+    fn archived(&self, now: u64) -> bool {
+        self.delivery.mode == Mode::Each
+            && self.delivery.until <= now
+            && self.delivery.task.is_none()
+            && self.reservations.is_empty()
+            && !self.recipients.is_empty()
+            && self.recipients.iter().all(|r| {
+                r.taken_at.is_some_and(|at| at < self.delivery.until)
+                    && (r.revoked_at_directory.is_none()
+                        || r.revoked_at.is_some_and(|at| at >= self.delivery.until))
+            })
+    }
+
     fn required(&self) -> usize {
         match self.delivery.mode {
             Mode::Each => self.recipients.len(),
@@ -473,6 +496,7 @@ impl Message {
             "winner": winner.filter(|&w| admin || w == actor),
         });
         if admin {
+            result["archived"] = json!(self.archived(now));
             result["directory"] = json!(self.directory);
             result["roles"] = json!(self.delivery.roles);
             result["groups"] = json!(self.delivery.groups);
@@ -538,6 +562,75 @@ mod tests {
     }
 
     #[test]
+    fn expired_each_archive_is_read_only_and_preserves_receipts_across_reload() {
+        let mut b = directory();
+        b.ok(
+            CONTROL,
+            json!({"op":"inbox_send","mode":"each","groups":["甲"],
+            "summary":"逐岗核对","until":20}),
+        );
+        b.ok(2, take());
+        assert_eq!(b.view(CONTROL, 20)["messages"][0]["archived"], false);
+        b.apply(3, &take(), 19).unwrap();
+        let bytes = serde_json::to_vec(&b).unwrap();
+        let mut b: Inbox = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(b.view(CONTROL, 19)["messages"][0]["archived"], false);
+        assert!(b.view(2, 19)["messages"][0].get("archived").is_none());
+        assert_eq!(b.view(2, 20)["messages"], json!([]));
+        let view = b.view(CONTROL, 20);
+        let msg = &view["messages"][0];
+        assert_eq!(msg["archived"], true);
+        assert_eq!(msg["phase"], "open");
+        assert_eq!(msg["held"], 0);
+        assert_eq!(msg["version"], 1);
+        assert_eq!(msg["recipients"][0]["taken_at"], 10);
+        assert_eq!(msg["recipients"][1]["taken_at"], 19);
+        assert!(b.apply(2, &take(), 20).is_err());
+        let replace = json!({"op":"inbox_replace","id":1,"old":2,"new":4,"reason":"补位"});
+        assert!(b.apply(CONTROL, &replace, 20).is_err());
+        assert_eq!(serde_json::to_vec(&b).unwrap(), bytes);
+    }
+
+    #[test]
+    fn revoke_before_deadline_needs_attention_but_later_changes_preserve_receipts() {
+        for at in [15, 20, 25] {
+            let mut b = directory();
+            b.ok(
+                CONTROL,
+                json!({"op":"inbox_send","mode":"each","roles":[2],"summary":"test","until":20}),
+            );
+            b.ok(2, take());
+            let revoke = json!({"op":"inbox_role","role":2,"active":false});
+            b.apply(CONTROL, &revoke, at).unwrap();
+            b.apply(CONTROL, &revoke, 30).unwrap();
+            assert_eq!(b.view(CONTROL, 31)["messages"][0]["archived"], at >= 20);
+        }
+    }
+
+    #[test]
+    fn archive_excludes_notices_races_and_inconsistent_each_records() {
+        let mut b = directory();
+        b.ok(
+            CONTROL,
+            json!({"op":"inbox_send","mode":"notice","roles":[2],
+            "summary":"通告","until":20}),
+        );
+        b.ok(2, take());
+        assert_eq!(b.view(CONTROL, 20)["messages"][0]["archived"], false);
+        let mut b = reserved();
+        assert_eq!(b.view(CONTROL, 20)["messages"][0]["archived"], false);
+        let msg = &mut b.messages[0];
+        msg.delivery.mode = Mode::Each;
+        msg.delivery.task = None;
+        assert!(!msg.archived(20));
+        msg.reservations.clear();
+        msg.recipients[0].taken_at = Some(20);
+        assert!(!msg.archived(20));
+        msg.recipients.clear();
+        assert!(!msg.archived(20));
+    }
+
+    #[test]
     fn b1_overlap_departure_late_join_and_explicit_replacement() {
         let mut b = directory();
         let result = b.ok(CONTROL, json!({"op":"inbox_send","mode":"each",
@@ -562,8 +655,10 @@ mod tests {
         assert_eq!(b.ok(CONTROL, replace)["version"], 2);
         assert_eq!(b.inspect()["changes"][0]["previous"]["role"], 2);
         assert_eq!(b.inspect()["required"], 2);
+        assert_eq!(b.view(CONTROL, 20)["messages"][0]["archived"], false);
         assert_eq!(b.ok(3, take()), first);
         b.ok(4, take());
+        assert_eq!(b.view(CONTROL, 20)["messages"][0]["archived"], true);
         assert_eq!(
             b.view(4, 11)["messages"][0]["recipients"]
                 .as_array()
