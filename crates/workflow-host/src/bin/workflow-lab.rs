@@ -1,4 +1,6 @@
 //! Explicit, bounded exercises. No access to a running workflow or real provider.
+#[path = "workflow-lab/diagnostics.rs"]
+mod diagnostics;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -9,8 +11,9 @@ fn main() -> ExitCode {
         [phase] if phase == "s5c" => workflow_store::relocation::exercise(),
         [phase] if phase == "s5d" => workflow_store::cutover::exercise(),
         [phase] if phase == "s6a" => workflow_application::maintenance::exercise(),
+        [phase] if phase == "s6b" => diagnostics::exercise(),
         _ => {
-            eprintln!("usage: workflow-lab s5a|s5b|s5c|s5d|s6a");
+            eprintln!("usage: workflow-lab s5a|s5b|s5c|s5d|s6a|s6b");
             return ExitCode::from(2);
         }
     };

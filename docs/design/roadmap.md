@@ -17,6 +17,7 @@
 | [s5c](s5c-acceptance.md) | A1、D2–D5 | 合成三库和 Git 迁移、断点续传、独立签收与观察。无真实数据交权 |
 | [s5d](s5d-acceptance.md) | E1–E3、E5、I6 | SQLite 冻结交权、跨进程故障恢复与兼容回退。正式宿主未热切换 |
 | [s6a](s6a-acceptance.md) | J1–J6 | 五级策略、事件去重、资源争用与失联恢复。桌面占用由夹具模拟 |
+| [s6b](s6b-acceptance.md) | K1–K6 | 无头浏览器复现、真实下载语义比对与间歇故障归并 |
 
 ## 延期待办
 
