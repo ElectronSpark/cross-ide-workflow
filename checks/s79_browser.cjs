@@ -3,6 +3,10 @@ const assert=require('node:assert/strict');
 const {chromium}=require('playwright');
 
 const scenarios={
+  topology:require('./s79_topology_ui.cjs'),
+  trees:require('./s79_trees_ui.cjs'),
+  views:require('./s79_saved_views_ui.cjs'),
+  find:require('./s79_find_ui.cjs'),
   notices:require('./s79_notices_ui.cjs'),
   queue_links:require('./s79_queue_ui.cjs'),
   priority:require('./s79_priority_ui.cjs'),
@@ -223,12 +227,16 @@ async function main(){
     const ui=selector=>page.locator(selector), errors=[];
     let expected=null,count=0;
     page.on('pageerror',e=>errors.push(e.message));
-    page.setDefaultTimeout(['registration','notices'].includes(scenario)?45000:15000);
+    page.setDefaultTimeout(['registration','notices','views'].includes(scenario)?45000:15000);
     await page.route('**/*',route=>{
       const req=route.request(),url=new URL(req.url());
       if(url.origin===origin){
         if(req.method()==='GET'&&['/','/api/status','/favicon.ico'].includes(url.pathname))return route.continue();
         if(req.method()==='POST'&&url.pathname==='/api/pair')return route.continue();
+        if(req.method()==='POST'&&url.pathname==='/api/team'){
+          const data=req.postDataJSON();
+          if(['filter','view_query','relations','waits'].includes(data.area)&&!data.request&&!data.expected)return route.continue();
+        }
         if(req.method()==='POST'&&url.pathname==='/api/team'&&expected){
           const msg=req.postDataJSON();
           if(msg.area===expected.area&&msg.body.op===expected.op){
@@ -246,7 +254,7 @@ async function main(){
     console.log(await ui('#pairCode').textContent());
     const submit=async(area,op,want=200)=>{
       expected={area,op};
-      const [response]=await Promise.all([page.waitForResponse(origin+'/api/team'),ui('#teamSubmit').click()]);
+      const [response]=await Promise.all([page.waitForResponse(r=>r.url()===origin+'/api/team'&&r.request().postDataJSON().area===area),ui('#teamSubmit').click()]);
       assert.equal(response.status(),want);
       if(want===200) await ui('#teamDialog').waitFor({state:'hidden'});
       else return response.json();

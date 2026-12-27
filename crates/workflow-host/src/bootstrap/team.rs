@@ -3,7 +3,10 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use workflow_application::team::{Clause, coverage, decisions::Decisions, inbox::Inbox};
 mod delivery;
+pub(in crate::bootstrap) mod filter;
 mod registry;
+mod relations;
+mod saved_views;
 pub(super) use registry::{Reviewer, reviewer};
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub(super) struct Plan {
@@ -473,6 +476,21 @@ fn handle(
     read_only: bool,
 ) -> R<Value> {
     let cmd: Call = serde_json::from_slice(bytes).map_err(err)?;
+    if matches!(cmd.area.as_str(), "filter" | "relations" | "waits") {
+        filter::strict(bytes)?;
+        let envelope: Value = serde_json::from_slice(bytes).map_err(err)?;
+        if envelope.as_object().is_none_or(|fields| fields.len() != 2) || !cmd.body.is_object() {
+            return Err("查询只接受类型和查询条件".into());
+        }
+        let query = match cmd.area.as_str() {
+            "relations" => relations::query::<false>,
+            "waits" => relations::query::<true>,
+            _ => filter::query,
+        };
+        return db
+            .transact(|tx| query(tx, actor, epoch, pilot, read_only, &cmd.body))
+            .map_err(err)?;
+    }
     if cmd.area == "summary" {
         if actor == 1 || !cmd.request.is_empty() || cmd.expected != 0 {
             return Err("请用岗位身份查询".into());
@@ -516,6 +534,11 @@ fn handle(
     }
     if read_only {
         return Err("该凭据仅限收件计数".into());
+    }
+    if cmd.area == "view_query" {
+        return db
+            .transact(|tx| saved_views::query(tx, actor, epoch, pilot, bytes))
+            .map_err(err)?;
     }
     if cmd.area == "receipt" {
         if actor == 1
@@ -607,6 +630,8 @@ fn handle(
         command_center::check_call(bytes)?;
     } else if cmd.area == "resource_center" {
         resource_center::check_call(bytes)?;
+    } else if cmd.area == "saved_views" {
+        saved_views::check_call(bytes)?;
     }
     let key = format!("{actor}-{}", cmd.request);
     let digest = format!(
@@ -647,6 +672,7 @@ fn handle(
         } else {
             match cmd.area.as_str() {
                 "planning" => planning::apply(tx, &mut s, &cmd.body, epoch)?,
+                "saved_views" => saved_views::apply(tx, actor, epoch, pilot, &cmd.body)?,
                 "board" if delivery => delivery::apply(tx, &s, &cmd.body)?,
                 "board" if cmd.body["op"] == "close" => close(tx, &mut s, &cmd.body)?,
                 "board" => board(&mut s, &cmd.body),
@@ -679,6 +705,7 @@ fn handle(
                     | "design"
                     | "command_center"
                     | "resource_center"
+                    | "saved_views"
                     | "planning"
             ) {
                 // Advance the existing reader floor only with the first durable loss.

@@ -269,6 +269,36 @@ body:has(dialog[open]){overflow:hidden}
   .gateway-stats dd{font-size:18px}
 }
 @media(max-width:365px){.tabs{grid-template-columns:repeat(3,minmax(0,1fr))}}
+#finder input[type=checkbox]{width:17px;height:17px;accent-color:var(--accent)}
+#findCols{margin:12px 0}
+.find-rule{display:grid;grid-template-columns:1fr 1fr 2fr auto;gap:8px;align-items:center}
+#findRows .facts{display:flex;gap:4px 12px;flex-wrap:wrap}
+#findRows dd{margin-right:14px}
+@media(max-width:720px){.find-rule{grid-template-columns:repeat(2,minmax(0,1fr))}.find-rule input{grid-column:1/-1}}
+#relations .split{grid-template-columns:minmax(290px,41fr) minmax(0,59fr)}
+#relations .row button,#relations .between button{font-size:13px;min-height:34px;padding:5px 10px}
+#relations button[aria-pressed=true]{color:var(--accent);background:var(--tint);border-color:#a2d4c7}
+#relationTree{max-height:56vh;overflow:auto;padding:4px 0}
+#relationTree button{border-color:transparent;display:flex;width:100%;text-align:left;justify-content:flex-start;padding:6px 7px 6px min(calc(6px + var(--depth)*14px),26%);gap:7px;border-radius:6px;min-height:37px;font-size:13px}
+#relationTree [aria-selected=true]{background:var(--tint);color:var(--accent);box-shadow:inset 3px 0 var(--accent)}
+#relationTree [data-trail]{color:var(--accent)}
+#relationTree [data-fold]{flex:none;width:16px;color:var(--muted);text-align:center}
+#relationTree .tag{flex:none;padding:1px 5px}
+#relationTree :focus-visible{outline-offset:-3px}
+#relationPath{gap:5px;color:var(--muted)}
+#relationPath button{min-height:28px!important;border:0;padding:3px 4px!important;text-align:left}
+#relationTools{margin-top:4px}
+#relationGraph:empty{display:none}
+@media(max-width:720px){
+  #relations .split{grid-template-columns:minmax(0,1fr)}
+  #relationTree{max-height:37vh}
+}
+.wait-chain{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr) minmax(0,1.3fr);gap:22px;align-items:center}
+.wait-chain>div{min-width:0;position:relative}
+.wait-chain>div+div:before{content:"→";position:absolute;top:45%;left:-17px;color:var(--accent)}
+.wait-list .wait-chain{display:flex;flex-direction:column;align-items:stretch}
+.wait-list .wait-chain>div+div:before{content:"↓";left:0;top:-23px}
+@media(max-width:950px){.wait-chain{display:flex;flex-direction:column;align-items:stretch}.wait-chain>div+div:before{content:"↓";left:0;top:-23px}.wait-layout{display:none}}
 </style>
 </head>
 <body>
@@ -304,6 +334,12 @@ body:has(dialog[open]){overflow:hidden}
       </button>
       <button data-page="board" data-team-nav hidden>
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M8 8v7m4-7v4m4-4v9"/></svg>协作看板
+      </button>
+      <button data-page="finder" data-team-nav hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18L14 13v5l-4 2v-7z"/></svg>筛选与报表
+      </button>
+      <button data-page="relations" data-team-nav hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 8v4M5 16v-4h14v4"/><rect x="9" y="2" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="16" y="16" width="6" height="6" rx="1"/></svg>工单与资源树
       </button>
       <button data-page="inbox" data-team-nav hidden>
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="m3 7 9 6 9-6"/></svg>协作收件
@@ -522,6 +558,93 @@ body:has(dialog[open]){overflow:hidden}
       <div class="split pair">
         <section class="panel padded stack"><h2>目标覆盖</h2><div id="coverage" class="stack"></div></section>
         <section class="panel padded stack"><h2>工单关系</h2><div id="links" class="stack"></div></section>
+      </div>
+    </div>
+  </section>
+  <section id="finder" aria-labelledby="finderTitle" hidden>
+    <div class="heading between">
+      <div><h2 id="finderTitle">筛选与报表</h2><p>只查询当前可见的原件。分页与导出核对同一批结果。</p></div>
+      <button id="findClear">恢复默认条件</button>
+    </div>
+    <div class="stack">
+      <div id="findShortcuts" class="row" aria-label="常用查询"></div>
+      <div id="savedFilter" class="stack tight"></div>
+      <section class="panel padded stack" aria-label="结构化条件">
+        <div class="between">
+          <div class="row">
+            <label>查询对象<select id="findKind"></select></label>
+            <label>符合条件<select id="findJoin"><option value="all">全部</option><option value="any">任一</option><option value="none">均不符合</option></select></label>
+          </div>
+          <button id="findAdd">＋ 添加条件</button>
+        </div>
+        <div class="stack tight" id="findRules"></div>
+        <details id="findOptions" class="revision">
+          <summary>选择列与高级条件</summary>
+          <div id="findCols" class="row"></div>
+          <label class="row"><input type="checkbox" id="findAdvanced">使用嵌套条件</label>
+          <label id="findJsonLabel" hidden>条件树 JSON · 自动填入当前条件<textarea id="findJson" spellcheck="false"></textarea></label>
+          <p class="small">字段不适用时按未知值处理。取反不会命中缺少的字段。旧数字迭代不能证明已加入 Sprint。</p>
+        </details>
+        <div class="between">
+          <div class="row">
+            <label>排序<select id="findSort"></select></label>
+            <label>方向<select id="findDir"><option value="asc">升序</option><option value="desc">降序</option></select></label>
+            <label>分组<select id="findGroup"></select></label>
+            <label>每页<select id="findLimit"><option>10</option><option>25</option><option>50</option><option>100</option></select></label>
+          </div>
+          <button class="primary" id="findRun">查询</button>
+        </div>
+        <small id="findMore"></small>
+        <p class="notice warn" role="alert" id="findError" hidden></p>
+      </section>
+      <section class="panel padded stack" aria-label="查询结果">
+        <div class="between">
+          <h3 id="findSummary" aria-live="polite">设置条件后点击查询</h3>
+          <div class="row"><button id="findPrev" disabled>上一页</button><button id="findNext" disabled>下一页</button></div>
+        </div>
+        <p id="findMark" class="mono small"></p>
+        <div id="findCounts" class="row"></div>
+        <div id="findRows" class="stack tight"></div>
+      </section>
+    </div>
+  </section>
+  <section id="relations" aria-labelledby="relationTitle" hidden>
+    <div class="heading between">
+      <div><h2 id="relationTitle">工单与资源树</h2><p id="relationStatus" aria-live="polite"></p></div>
+      <div class="row">
+        <button id="relationJobs">工单树</button><button id="relationPools">资源树</button>
+        <button id="relationRefresh">重新查询</button>
+      </div>
+    </div>
+    <div class="split">
+      <section class="panel padded stack tight" aria-label="可见目录">
+        <input type="search" id="relationSearch" placeholder="搜索原号、标题、条款或别名" aria-label="搜索树节点">
+        <div class="between">
+          <small id="relationMatches" aria-live="polite"></small>
+          <div class="row"><button id="relationExpand">展开全部</button><button id="relationCollapse">折叠全部</button></div>
+        </div>
+        <div id="relationTree" role="tree" aria-label="原件目录"></div>
+        <details class="revision" id="relationTools">
+          <summary>本页临时分组</summary>
+          <div class="stack tight">
+            <small>只移动临时组或添加引用。原归属、授权和顺序保持不变，重新查询后清空。</small>
+            <label>新组名称<input id="relationGroupName" maxlength="40" autocomplete="off"></label>
+            <label>放入<select id="relationParent"></select></label>
+            <div class="row">
+              <button id="relationAddGroup">新建临时组</button><button id="relationMove">移动选中组</button>
+              <button id="relationAddRef">引用选中原件</button>
+            </div>
+            <small role="status" id="relationLocal"></small>
+          </div>
+        </details>
+      </section>
+      <div class="stack">
+        <section class="panel padded stack" aria-label="原件详情">
+          <div class="row" id="relationTotals"></div>
+          <div id="relationPath" class="row" aria-label="当前路径"></div>
+          <div id="relationDetail" class="stack tight"></div>
+        </section>
+        <section id="relationGraph" aria-label="上下游关系"></section>
       </div>
     </div>
   </section>
@@ -954,6 +1077,9 @@ function page(name,feedbackTopic) {
     else button.removeAttribute("aria-current");
     show(button.dataset.page,active);
   }
+  if(name==="finder") refreshSavedFilter();
+  else clearSavedFilter();
+  if(name==="relations"&&!relationView&&!relationBusy)loadRelations(relationQuery);
 }
 for (const button of all("[data-page],[data-go]")) {
   button.onclick = () => navigate(button.dataset.page || button.dataset.go);
@@ -1691,6 +1817,7 @@ function update(snapshot) {
   notice("network","");
   text("syncTime",new Date().toLocaleTimeString("zh-CN",{hour12:false}));
   const changed = JSON.stringify(before?.items) !== JSON.stringify(data.items);
+  checkRelationVersion(before,data);
   if (changed || !!before?.team?.resource_center !== !!data.team?.resource_center ||
       JSON.stringify(before?.team?.planning) !== JSON.stringify(data.team?.planning)) renderQueue();
   else {
@@ -1702,6 +1829,11 @@ function update(snapshot) {
   if (before?.mode !== data.mode || before?.version !== data.version || JSON.stringify(before?.backlog) !== JSON.stringify(data.backlog)) renderPlan(true);
   else if (changed || JSON.stringify(before?.team) !== JSON.stringify(data.team)) renderPlan();
   if (JSON.stringify(before) !== JSON.stringify(data)) renderHost();
+  if(finderOnline() && (before?.team?.version!==state.team.version || !$("savedFilter").childElementCount)) {
+    if(filterResult() && filterResult().version!==state.team.version)
+      invalidateFind("数据版本已变，请重新查询。");
+    refreshSavedFilter();
+  }
   connection();
 }
 let timer,reading,denied = false;
@@ -1773,7 +1905,10 @@ $("pairStart").onclick = async () => {
 $("pairCancel").onclick = () => finishPairing("配对已取消。重新配对会生成新的编号。");
 $("pairExport").onclick = () => $("download").click();
 function disconnected(reason) {
+  clearSavedFilter();
+  clearRelations("连接失效，重连后请重新查询。",true);
   online = false;
+  if(findPage||findId)invalidateFind("连接失效，重连后请重新查询");
   if (denied && ($("modal").open || $("teamDialog").open))
     reason += " 请先复制表单内容，取消后在本页重新配对。";
   notice("network",reason+(state ? " 下方是上次读取的状态，仅供核对。" : ""));
@@ -2222,7 +2357,7 @@ $("teamForm").onsubmit = async event => {
       const message = rejection(response.error);
       if (reply.status === 412 || (reply.status === 409 &&
           /版本.*(?:冲突|变化|不符|过期)|请求号冲突|修订不匹配|StaleVersion/.test(message))) {
-        if (area === "design" || area === "command_center" || area === "planning") {
+        if (area === "design" || area === "command_center" || area === "planning" || area === "saved_views") {
           edit.locked = true;
           notice("teamError","版本已变。请先复制本次内容，关闭后查看最新记录，勿直接重交。");
           return;
@@ -2264,7 +2399,7 @@ $("teamForm").onsubmit = async event => {
       result($("teamTitle").textContent+"已完成"+(id ? " · 编号 #"+id : "")+"。");
     }
   } catch {
-    if ((area === "design" || area === "command_center" || area === "planning") && edit) {
+    if ((area === "design" || area === "command_center" || area === "planning" || area === "saved_views") && edit) {
       edit.locked = true;
       notice("teamError","回执未确认。请先复制内容，关闭后核对原件，不要重交。操作号 "+data.request);
       return;
@@ -4953,6 +5088,779 @@ $("codexBudget").onclick = () => {
   compare();
 };
 $("observeSeat").onclick = () => configureSeat(undefined,true);
+// Keep only the current response. Any condition edit discards rows and cursors.
+const finderKinds={job:"工单",resource:"资源",plan:"项目清单",design:"设计",inbox:"收件",decision:"决定",knowledge:"知识"};
+const finderLabels={id:"原号",title:"标题",group:"目标号",version:"版本",suggested:"建议级别",base:"核定级别",effective:"有效级别",held:"挂起",phase:"阶段",state:"状态",eligible:"符合领取条件",selected:"当前核对项",iteration:"数字迭代",sprint:"Sprint",updated:"更新时间",source:"来源",progress:"进度",revision:"修订",time:"时间",name:"规范名",generation:"代次",mode:"模式",capacity:"容量",free:"空闲",available:"可用",until:"截止",expired:"过期",summary:"摘要",deadline:"截止",question:"问题",gate:"门槛",layer:"层次",scope:"范围",expires:"有效至",valid:"有效"};
+const finderOps={eq:"等于",ne:"不等于",in:"属于",not_in:"排除",exists:"有值",contains:"包含",gt:"大于",ge:"至少",lt:"小于",le:"至多",between:"区间（含两端）"};
+const findFields={
+  job:"id title group version suggested base effective held phase state eligible selected iteration sprint updated",
+  resource:"id name title generation state mode capacity held free available",plan:"id title phase source progress",
+  design:"id title source revision time",inbox:"id version mode phase summary until expired",
+  decision:"id revision deadline question gate",knowledge:"id layer scope summary expires valid"
+};
+const findDefaults={job:"id title state suggested base effective held",resource:"id name title generation capacity held free"};
+let findId=0,findPage=null,findQuery=null,findTrail=[],findIndex=0;
+function filterResult(){return findPage}
+function currentFilter(){return findQuery&&structuredClone(findQuery)}
+async function filterRequest(area,body){
+  if(!online||!state?.team)throw Error("请重连并核对访问资格。");
+  const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),30000);
+  const key=access;
+  try{
+    const response=await post("/api/team",{area,body},controller.signal);
+    const data=await response.json();
+    if(!online||key!==access||!state?.team)throw Error("连接已变更，请重查。");
+    if(!response.ok||!data.ok)throw Error(data.error||"读取失败，请重新查询。");
+    return data.result;
+  }finally{clearTimeout(timeout)}
+}
+const findLabel=f=>f==="held"&&$("findKind").value==="resource"?"占用":finderLabels[f]||f;
+function findType(field){
+  const kind=$("findKind").value;
+  if(field==="id"&&["plan","resource"].includes(kind)||field==="phase"&&kind==="plan"||field==="scope")return "text";
+  if(["time","updated","deadline","expires","until"].includes(field))return "time";
+  if(["eligible","selected","available","expired","valid"].includes(field)||field==="held"&&$("findKind").value==="job")return "bool";
+  if(["id","group","version","base","effective","iteration","revision","generation","held","capacity","free"].includes(field))return "number";
+  return ["title","name","summary","question","source"].includes(field)?"text":"enum";
+}
+function finderOptions(box,keys,label,value){
+  box.replaceChildren(...keys.map(k=>new Option(label(k),k)));
+  if(value!==undefined)box.value=String(value);
+}
+function invalidateFind(message="条件已更改，点击查询"){
+  findId++;
+  findPage=findQuery=null;
+  findTrail=[];
+  $("findPrev").disabled=$("findNext").disabled=true;
+  text("findSummary",message);
+  for(const id of ["findMark","findRows","findCounts","findError"])$(id).replaceChildren();
+  show("findError",false);
+  if(typeof renderSavedFilter==="function")renderSavedFilter();
+}
+function findRule(rule={}){
+  const row=group("find-rule"),field=el("select"),op=el("select");
+  field.setAttribute("aria-label","筛选字段");
+  op.setAttribute("aria-label","比较方式");
+  const fields=findFields[$("findKind").value].split(" ");
+  finderOptions(field,fields,findLabel,rule.field||fields[0]);
+  const remove=viewButton("移除",()=>{row.remove();invalidateFind()});
+  let value;
+  const editor=(v)=>{
+    value?.remove();
+    const multi=["between","in","not_in"].includes(op.value);
+    const bool=op.value==="exists"||!multi&&findType(field.value)==="bool";
+    const labels={job:{state:["queued","running","reviewing","acceptance","done","blocked","returned","uncertain"],
+      phase:["work","check","review"],suggested:["P0","P1","P2","P3","P4"],sprint:["unmapped","member","outside"]},
+      resource:{state:["online","offline"],mode:["logical","observed","controlled"]}};
+    const choices=!multi&&labels[$("findKind").value]?.[field.value];
+    value=el(bool||choices?"select":"input");
+    value.setAttribute("aria-label","比较值");
+    if(bool)finderOptions(value,["true","false"],k=>k==="true"?"是":"否");
+    else if(choices)finderOptions(value,choices,k=>states[k]?.[0]||({work:"制作",check:"自检",review:"独验",unmapped:"未映射",member:"已加入",outside:"未加入",online:"在线",offline:"离线"})[k]||k);
+    else {
+      value.placeholder=multi?"逗号分隔":({base:"0 至 4",effective:"0 至 4",suggested:"P0 至 P4",sprint:"如 unmapped",state:"如 queued、acceptance、done",phase:"如 work、check、review",id:"原号，如 #67"})[field.value]||
+        (findType(field.value)==="time"?"Unix 秒或带时区 ISO 时间":"输入比较值");
+    }
+    if(v!==undefined)value.value=Array.isArray(v)?v.join(","):String(v);
+    row.insertBefore(value,remove);
+  };
+  const options=(initial)=>{
+    const type=findType(field.value),ops=["eq","ne","in","not_in","exists"];
+    if(type==="text")ops.push("contains");
+    if(["time","number"].includes(type))ops.push("gt","ge","lt","le","between");
+    finderOptions(op,ops,k=>finderOps[k],initial?.op||"eq");editor(initial?.value);
+  };
+  row.append(field,op,remove);
+  options(rule);
+  field.onchange=()=>options();
+  op.onchange=()=>editor();
+  row.read=()=>{
+    const parse=v=>{
+      const type=op.value==="exists"?"bool":findType(field.value);
+      if(!v.trim())throw Error("请填写比较值，或移除空白条件。");
+      if(type==="bool"){
+        if(!["true","false"].includes(v))throw Error("布尔值请使用 true 或 false。");
+        return v==="true";
+      }
+      if(["number","time"].includes(type)){
+        if(field.value==="id")v=v.replace(/^#/,"");
+        if(type==="time"&&/T.*(Z|[+-]\d{2}:\d{2})$/.test(v)&&Number.isFinite(Date.parse(v)))return Math.floor(Date.parse(v)/1000);
+        if(!/^-?\d+$/.test(v)||!Number.isSafeInteger(Number(v)))throw Error("请核对数字或带时区的时间。");
+        return Number(v);
+      }
+      return v;
+    };
+    const v=["between","in","not_in"].includes(op.value)?value.value.split(/[,，]/).map(k=>parse(k.trim())):parse(value.value);
+    return {field:field.value,op:op.value,value:v};
+  };
+  $("findRules").append(row);
+}
+function findLogic(){
+  if($("findAdvanced").checked){
+    const json=JSON.parse($("findJson").value);
+    if(!json||typeof json!=="object"||Array.isArray(json))throw Error("需要完整的条件对象。");
+    return json;
+  }
+  const rules=[...$("findRules").children].map(r=>r.read()),join=$("findJoin").value;
+  return rules.length===0?undefined:join==="none"?{not:{any:rules}}:{[join]:rules};
+}
+function findBody(){
+  const kind=$("findKind").value,cols=[...all("#findCols input:checked")].map(c=>c.value);
+  const body={schema:1,kind,columns:cols,limit:+$("findLimit").value,
+    sort:[{field:$("findSort").value,desc:$("findDir").value==="desc"}]};
+  if(findMoreSort.length)body.sort.push(...findMoreSort);
+  const logic=findLogic();
+  if(logic)body.filter=logic;
+  if($("findGroup").value)body.group=$("findGroup").value;
+  return body;
+}
+let findMoreSort=[];
+function populateFind(spec){
+  const kind=spec.kind;
+  if(!Object.hasOwn(findFields,kind))throw Error("不支持的对象类型。");
+  $("findKind").value=kind;
+  const fields=findFields[kind].split(" ");
+  $("findRules").replaceChildren();
+  $("findCols").replaceChildren();
+  const columns=spec.columns||findDefaults[kind]?.split(" ")||fields;
+  for(const f of fields){
+    const c=el("input"),label=el("label",null,"row");
+    c.type="checkbox";c.value=f;c.checked=columns.includes(f);c.disabled=f==="id";
+    label.append(c,findLabel(f));$("findCols").append(label);
+  }
+  finderOptions($("findSort"),fields,findLabel,spec.sort?.[0]?.field||"id");
+  finderOptions($("findGroup"),["",...fields],f=>f?findLabel(f):"不分组",spec.group||"");
+  $("findDir").value=spec.sort?.[0]?.desc?"desc":"asc";
+  findMoreSort=spec.sort?.slice(1)||[];
+  text("findMore",findMoreSort.length?"次级排序 · "+findMoreSort.map(s=>findLabel(s.field)+(s.desc?" ↓":" ↑")).join("、"):"");
+  const size=String(spec.limit??10);
+  if(![...$("findLimit").options].some(o=>o.value===size))$("findLimit").append(new Option(size,size));
+  $("findLimit").value=size;
+  const logic=spec.filter, rules=logic?.all||logic?.any||logic?.not?.any;
+  const advanced=!!(logic&&(!rules||rules.some(r=>!r.field||Array.isArray(r.value)&&r.value.some(v=>/[,，]/.test(String(v))))));
+  $("findJoin").value=logic?.not?"none":logic?.any?"any":"all";
+  if(!advanced)for(const rule of rules||[])findRule(rule);
+  $("findAdvanced").checked=advanced;
+  $("findOptions").open=advanced;
+  $("findJson").value=JSON.stringify(logic||{},null,2);
+  findMode();
+}
+function findMode(){
+  const adv=$("findAdvanced").checked;
+  show("findJsonLabel",adv);show("findRules",!adv);
+  $("findJoin").disabled=adv;$("findAdd").disabled=adv;
+}
+function presentFind(data){
+  if(!Array.isArray(data.rows)||!Array.isArray(data.columns)||data.kind!==findQuery.kind||!data.watermark)throw Error("查询回件不完整。");
+  const value=(key,v)=>v==null?"未记录":v===true?"是":v===false?"否":
+    findType(key)==="time"?format(v):["effective","base"].includes(key)?"P"+v:
+    key==="state"&&Object.hasOwn(states,v)?states[v][0]:key==="sprint"&&v==="unmapped"?"未映射":String(v);
+  text("findSummary",data.total?"共 "+data.total+" 项 · 第 "+(findIndex+1)+" 页，共 "+Math.ceil(data.total/findQuery.limit)+" 页":"没有符合条件的记录");
+  text("findMark","水位 "+data.watermark.slice(0,12)+" · 版本 "+data.version+" · 仅本次可见结果");
+  if(findQuery.group)for(const g of data.groups)$("findCounts").append(badge(value(findQuery.group,g.value)+" · "+g.count));
+  $("findPrev").disabled=!findIndex;$("findNext").disabled=!data.next;
+  for(const row of data.rows){
+    const title=row.title||row.name||row.summary||row.question;
+    const head=group("between",el("strong","#"+row.id+(title?" · "+title:"")));
+    const extra=group("row");
+    if(data.kind==="job"){
+      const j=state.items.find(i=>i.id===row.id);
+      if(j)extra.append(viewButton("工单 #"+row.id,()=>jumpToOrder(j)));
+    }
+    if(data.kind==="resource"&&row.name&&row.generation!=null)extra.append(viewButton("资源详情",()=>{
+      const pool=state?.team?.resource_center?.pools.find(p=>p.name===row.id);
+      if(!pool||pool.name!==row.name||pool.generation!==row.generation){
+        invalidateFind("资源已变化，请重查");return;
+      }
+      navigate("resources",()=>{$("resourceQuery").value=row.name;resourcePick(row.name)});
+    }));
+    if(["job","resource"].includes(data.kind)&&typeof openRelations==="function"){
+      const query={...findQuery,watermark:data.watermark};
+      extra.append(viewButton("树中查看",()=>openRelations(query,row.id)));
+    }
+    head.append(extra);
+    const facts=fieldList(...data.columns.filter(c=>c!=="id"&&(!title||row[c]!==title)).map(c=>[findLabel(c),value(c,row[c])]));
+    const card=record(head,facts);
+    card.dataset.result=row.id;
+    $("findRows").append(card);
+  }
+  if(typeof renderSavedFilter==="function")renderSavedFilter();
+}
+async function findRun(spec,pageIndex){
+  const index=pageIndex??0;
+  const history=pageIndex===undefined?[]:findTrail.slice(0,index+1),mark=findPage?.watermark;
+  if(index>findIndex&&findPage)history[index]=findPage.next;
+  invalidateFind("查询中…");
+  const serial=findId;
+  try{
+    const query=spec||findBody(),body={...query};
+    if(mark&&spec&&pageIndex!==undefined){
+      body.watermark=mark;
+      if(history[index])body.cursor=history[index];
+    }
+    const data=await filterRequest("filter",body);
+    if(serial!==findId)return;
+    findTrail=history;findIndex=index;findPage=data;findQuery=query;
+    presentFind(data);
+    return data;
+  }catch(e){
+    if(serial!==findId)return;
+    invalidateFind("请重新查询");
+    notice("findError",e.message);
+  }
+}
+function restoreFilter(spec){
+  invalidateFind();
+  populateFind(spec);
+  return findRun(spec);
+}
+function finderPresets(){
+  const eq=(field,value)=>({field,op:"eq",value});
+  for(const [key,title,kind,conditions] of [
+    ["review","待核对","job",[{field:"state",op:"in",value:["acceptance","uncertain","blocked","returned"]}]],
+    ["ready","可领未办","job",[eq("state","queued"),eq("held",false),eq("eligible",true)]],
+    ["capacity","在线但无空位","resource",[eq("available",true),eq("free",0)]],
+    ["invalid","知识依据失效","knowledge",[eq("valid",false)]],
+    ["rank","建议 P0 · 核定 P2","job",[eq("suggested","P0"),eq("base",2)]]
+  ]){
+    const button=viewButton(title,()=>restoreFilter({schema:1,kind,filter:{all:conditions},
+      columns:findDefaults[kind]?.split(" ")||findFields[kind].split(" "),limit:10,sort:[{field:"id",desc:false}]}));
+    button.dataset.preset=key;
+    $("findShortcuts").append(button);
+  }
+}
+function setupFind(){
+  finderPresets();
+  finderOptions($("findKind"),Object.keys(finderKinds),k=>finderKinds[k],"job");
+  populateFind({kind:"job"});
+  $("findRun").onclick=()=>findRun();
+  $("findPrev").onclick=()=>findRun(findQuery,findIndex-1);
+  $("findNext").onclick=()=>findRun(findQuery,findIndex+1);
+  $("findClear").onclick=()=>{populateFind({kind:"job"});invalidateFind()};
+  $("findAdd").onclick=()=>{findRule();invalidateFind();$("findRules").lastChild.firstChild.focus()};
+  $("findAdvanced").onchange=()=>{
+    if($("findAdvanced").checked){
+      $("findAdvanced").checked=false;
+      try{
+        $("findJson").value=JSON.stringify(findLogic()||{all:[{field:"id",op:"exists",value:true}]},null,2);
+        $("findAdvanced").checked=true;
+      }catch(e){notice("findError",e.message)}
+    }
+    findMode();
+  };
+  $("findKind").onchange=()=>populateFind({kind:$("findKind").value});
+  $("finder").addEventListener("input",e=>{
+    if(!e.target.closest("#savedFilter"))invalidateFind();
+  });
+}
+// The view catalog contains definitions only. Never reuse report rows across queries.
+let viewCatalog = null, viewLoad = 0, viewAction = 0, openedView = null, viewError = "";
+const viewRef = item => ({id:item.id,version:item.version});
+const finderOnline = () => online && !!state?.team && !$("finder").hidden;
+function clearSavedFilter() {
+  viewLoad++;
+  viewAction++;
+  viewCatalog = openedView = null;
+  viewError = "";
+  $("savedFilter").replaceChildren();
+}
+async function refreshSavedFilter() {
+  if(!finderOnline()) return clearSavedFilter();
+  const id=++viewLoad;
+  viewCatalog=null;
+  viewError="";
+  renderSavedFilter();
+  try {
+    const result=await filterRequest("view_query",{op:"list"});
+    if(id!==viewLoad || !finderOnline())return;
+    if(result.version!==state.team.version)throw Error("数据版本已变，请刷新视图列表。");
+    viewCatalog=result;
+  } catch(error) {
+    if(id!==viewLoad || !finderOnline())return;
+    viewError=error.message;
+  }
+  renderSavedFilter();
+}
+async function openSavedFilter(item) {
+  const id=++viewAction;
+  openedView=null;
+  invalidateFind("正在核对视图…");
+  const prior=findId;
+  try {
+    const opened=await filterRequest("view_query",{op:"open",...viewRef(item)});
+    if(id!==viewAction || !finderOnline() || prior!==findId)return;
+    const page=await restoreFilter(opened.spec);
+    if(id!==viewAction || !finderOnline() || !page || filterResult()!==page)return;
+    if(page.watermark!==opened.page.watermark)throw Error("视图水位已变，请重新打开。");
+    openedView={...viewRef(item),query:JSON.stringify(opened.spec),watermark:page.watermark};
+    renderSavedFilter();
+  } catch(error) {
+    if(id!==viewAction || !finderOnline())return;
+    invalidateFind("请重新查询");
+    notice("findError",error.message);
+  }
+}
+async function exportFilter(format) {
+  const page=filterResult(),spec=currentFilter();
+  if(!page || !spec || !finderOnline())return;
+  const id=++viewAction;
+  const fixed=openedView && openedView.query===JSON.stringify(spec) && openedView.watermark===page.watermark;
+  const body={op:"export",format,watermark:page.watermark,...(fixed?viewRef(openedView):{spec})};
+  try {
+    const file=await filterRequest("view_query",body);
+    if(id!==viewAction || !finderOnline() || filterResult()!==page)return;
+    if(file.version!==state.team.version || file.watermark!==page.watermark || file.total!==page.total ||
+       file.format!==format || JSON.stringify(file.columns)!==JSON.stringify(page.columns))
+      throw Error("本次结果已变化，请重新查询。");
+    const type=format==="csv"?"text/csv":"application/json";
+    const href=URL.createObjectURL(new Blob([file.content],{type:type+";charset=utf-8"}));
+    const link=el("a");
+    link.href=href;
+    link.download="workflow-"+page.kind+"-v"+page.version+"."+format;
+    link.click();
+    setTimeout(()=>URL.revokeObjectURL(href),30000);
+    result("已生成 "+page.total+" 行 "+format.toUpperCase()+" 报表，版本 "+page.version+"。");
+  } catch(error) {
+    if(id!==viewAction || !finderOnline() || filterResult()!==page)return;
+    invalidateFind("报表未生成，请重新查询");
+    notice("findError",error.message);
+  }
+}
+function saveFilter(item) {
+  const spec=currentFilter(),page=filterResult();
+  if(!spec || !page || page.version!==state.team.version)return result("数据已变，请重新查询。","warn");
+  const fixed={op:item?"replace":"save",spec,watermark:page.watermark,...(item?viewRef(item):{})};
+  teamForm("saved_views",item?"更新视图":"保存视图",
+    finderKinds[spec.kind]+" · 本次命中 "+page.total+" 项。仅保存条件、列与排列方式，每次打开按当前权限重查。"+
+    (item?"更新后旧版本及共享立即失效。":""),
+    fixed,[field("name","视图名称","text",{limit:60,value:item?.name})],item?"确认更新":"保存");
+}
+function renderSavedFilter() {
+  if(!finderOnline())return clearSavedFilter();
+  const panel=$("savedFilter"),page=filterResult();
+  const menu=toolsRow();
+  menu.append(viewButton("刷新视图",refreshSavedFilter));
+  if(page && page.version===state.team.version) {
+    menu.append(viewButton("保存视图",()=>saveFilter(null)));
+    for(const format of ["json","csv"])
+      menu.append(viewButton("导出 "+format.toUpperCase(),()=>exportFilter(format)));
+  }
+  const box=group("panel padded stack tight",group("between",el("h3","我的视图"),menu));
+  if(page && page.version===state.team.version)
+    box.append(el("small","导出当前权限下全部 "+page.total+" 条。CSV 首行记录条件、水位和列，第二行是列名。"));
+  else if(page)box.append(el("small","数据版本已变，重新查询后可保存或导出。"));
+  if(viewError)box.append(el("p",viewError,"notice warn"));
+  const list=el("details",null,"revision");
+  list.id="viewList";
+  list.open=$("viewList")?.open??true;
+  if(viewCatalog?.version===state.team.version) {
+    const items=viewCatalog.items;
+    if(items.length) {
+      list.append(el("summary","已保存 "+items.length+" 个视图"));
+      for(const item of items) {
+        const actions=toolsRow();
+        const open=viewButton("打开",()=>openSavedFilter(item));
+        actions.append(open);
+        if(item.owned && page && page.version===state.team.version)actions.append(viewButton("更新",()=>saveFilter(item)));
+        if(item.shareable)actions.append(viewButton("共享",()=>teamForm("saved_views","共享视图",
+          item.name+" · 版本 "+item.version+"。只共享筛选条件与列。接收者仅能查询其本岗可见的当前记录。",
+          {op:"share",...viewRef(item)},[actor("recipient","接收岗位号")],"确认共享")));
+        const title=group("row",el("strong",item.name),badge(finderKinds[item.kind]),el("small","#"+item.id+" · 版本 "+item.version));
+        const row=record(group("between",title,actions));
+        row.dataset.view=item.id;
+        for(const recipient of item.recipients||[]) {
+          const label="岗位 "+recipient.actor+(recipient.active?" · 已共享":" · 资格已失效");
+          const revoke=viewButton("撤销共享",()=>teamForm("saved_views","撤销共享",
+            item.name+" · "+label+"。撤销后该岗位不能再通过此视图查询或导出。",
+            {op:"revoke",...viewRef(item),recipient:recipient.actor},[],"确认撤销"));
+          row.append(group("row",el("small",label),revoke));
+        }
+        list.append(row);
+      }
+      box.append(list);
+    } else box.append(el("small","还没有保存的视图。先运行一次查询，即可保存条件。"));
+  }
+  panel.replaceChildren(box);
+}
+setupFind();
+
+// The directory owns only browser state. All business links come from the read-only projection.
+let relationView=null,relationSeq=0,relationBusy=false,relationQuery={schema:1,kind:"job",limit:10};
+const relationKinds={project:"工程",milestone:"清单",goal:"目标",clause:"条款",legacy:"条款",job:"工单",
+  directory:"目录",pool:"池",resource:"资源",reference:"引用",folder:"临时组"};
+function clearRelations(message,reset=false){
+  relationSeq++;relationView=null;relationBusy=false;
+  if(reset)relationQuery={schema:1,kind:"job",limit:10};
+  for(const id of ["relationTree","relationPath","relationDetail","relationTotals","relationGraph","relationParent",
+    "relationLocal","relationMatches"])$(id).replaceChildren();
+  for(const id of ["relationSearch","relationGroupName"])$(id).value="";
+  for(const id of ["relationExpand","relationCollapse","relationMove","relationAddRef","relationAddGroup"])$(id).disabled=true;
+  text("relationStatus",message);
+}
+function checkRelationVersion(before,after){
+  if(!relationView&&!relationBusy)return;
+  if(!after.team||before?.team?.gateway?.epoch!==after.team.gateway?.epoch){
+    clearRelations("读取资格已变，请重新查询。",true);return;
+  }
+  if(!relationView)return;
+  const resources=s=>s?.team?.resource_center;
+  const resourceChange=relationView.data.kind==="resource"&&["pools","grants","leases"].some(k=>
+    JSON.stringify(resources(before)?.[k])!==JSON.stringify(resources(after)?.[k]));
+  if(resourceChange||relationView.data.version!==after.team.version)
+    clearRelations("原件已更新，请重新查询。");
+}
+function openRelations(query,id){
+  const work=loadRelations(query,id);
+  if($("relations").hidden)navigate("relations");
+  return work;
+}
+async function loadRelations(spec,id){
+  clearRelations("正在核对可见原件…");
+  relationBusy=true;
+  const token=relationSeq,query={limit:10,...spec};
+  delete query.cursor;delete query.focus;
+  relationQuery={...query};delete relationQuery.watermark;
+  for(const [button,kind] of [["relationJobs","job"],["relationPools","resource"]])
+    $(button).setAttribute("aria-pressed",String(query.kind===kind));
+  try{
+    const data=await filterRequest("relations",id===undefined?query:{...query,focus:id});
+    if(token!==relationSeq)return;
+    if(data.kind!==query.kind||data.version!==state?.team?.version||!data.watermark||
+       !Array.isArray(data.tree?.nodes)||!Array.isArray(data.tree.path))
+      throw Error("查询版本已变，请重新查询。");
+    const {nodes,path,summary}=data.tree;
+    text("relationStatus",data.total+" 项"+(query.filter?" · 已筛选":"")+" · 版本 "+data.version+
+      " · 水位 "+data.watermark.slice(0,12));
+    if(!nodes.length){
+      text("relationDetail","没有符合条件的原件。");return;
+    }
+    const byKey=new Map(nodes.map(n=>[n.key,n]));
+    relationView={data,query:{...query,watermark:data.watermark},byKey,selected:path.at(-1),
+      expanded:new Set(path),root:path[0],serial:0};
+    if(!byKey.has(relationView.selected))throw Error("原件路径已失效，请重新查询。");
+    const totals=$("relationTotals");
+    if(data.kind==="job"){
+      if(summary.expected)totals.append(badge("本版条款 "+summary.covered+" / "+summary.expected,
+        summary.expected===summary.covered?"good":"warn"));
+      if(summary.legacy)totals.append(badge("旧单签收 "+summary.signed+" / "+summary.legacy));
+    }else{
+      for(const [unit,c] of Object.entries(summary.units))totals.append(badge(unit+" · 总量 "+c.capacity+
+        " · 占用 "+c.held+" · 可用 "+c.free+(c.unknown?" · 待核 "+c.unknown:"")));
+      if(!totals.childElementCount)totals.append(el("small","单位待核，未计入容量。"));
+    }
+    $("relationAddGroup").disabled=false;
+    relationParents();
+    drawRelations();
+    $("relationTree").querySelector('[aria-selected="true"]')?.scrollIntoView({block:"nearest"});
+  }catch(e){
+    if(token===relationSeq)clearRelations(e.message);
+  }finally{if(token===relationSeq)relationBusy=false}
+}
+function relationTrail(key){
+  const path=[],seen=new Set(),{byKey,root}=relationView;
+  while(key){
+    const node=byKey.get(key);
+    if(!node||seen.has(key))return [];
+    path.push(node);seen.add(key);key=node.parent;
+  }
+  return path.at(-1)?.key===root?path.reverse():[];
+}
+function selectRelation(key,focus=false){
+  const v=relationView,trail=relationTrail(key);
+  if(!trail.length)return;
+  v.selected=key;
+  for(const n of trail.slice(0,-1))v.expanded.add(n.key);
+  $("relationSearch").value="";
+  drawRelations();
+  const row=$("relationTree").querySelector('[aria-selected="true"]');
+  row?.scrollIntoView({block:"nearest"});
+  if(focus)row?.focus();
+}
+function drawRelations(focusKey){
+  const v=relationView;
+  if(!v)return;
+  const box=$("relationTree"),term=$("relationSearch").value.trim().toLowerCase();
+  const children=new Map(),visible=new Set(),matches=[];
+  const exact=ticketNumber(term);
+  for(const n of v.byKey.values()){
+    if(!children.has(n.parent))children.set(n.parent,[]);
+    children.get(n.parent).push(n);
+    if(term&&(exact===null?[n.label,n.criterion,n.check].some(t=>t?.toLowerCase().includes(term)):n.kind==="job"&&n.id===exact)){
+      matches.push(n.key);
+      for(const parent of relationTrail(n.key))visible.add(parent.key);
+    }
+  }
+  if(term&&!matches.includes(v.selected))v.selected=matches[0];
+  if(!term&&!v.selected)v.selected=v.root;
+  const trail=relationTrail(v.selected),path=new Set(trail.map(n=>n.key));
+  const rows=[],stack=[[v.byKey.get(v.root),0]];
+  while(stack.length){
+    const [node,depth]=stack.pop(),key=node.key;
+    if(term&&!visible.has(key))continue;
+    const next=children.get(key)||[],branch=next.some(n=>!term||visible.has(n.key));
+    const open=branch&&(term!==""||v.expanded.has(key));
+    const row=el("button"),marker=el("span",branch?(open?"▾":"▸"):node.target?"↗":"·");
+    marker.dataset.fold="";marker.setAttribute("aria-hidden","true");
+    row.append(marker,badge(relationKinds[node.kind]),el("span",node.label));
+    row.dataset.node=key;
+    row.style.setProperty("--depth",depth);
+    row.setAttribute("role","treeitem");
+    row.setAttribute("aria-level",String(depth+1));
+    row.setAttribute("aria-selected",String(v.selected===key));
+    row.tabIndex=v.selected===key?0:-1;
+    if(path.has(key))row.dataset.trail="";
+    if(branch)row.setAttribute("aria-expanded",String(open));
+    const toggle=()=>{
+      if(term)return;
+      if(open)v.expanded.delete(key);else v.expanded.add(key);
+      v.selected=key;drawRelations(key);
+    };
+    row.onclick=()=>{
+      if(node.target){selectRelation(node.target,true);return}
+      if(branch&&!term){toggle();return}
+      v.selected=key;drawRelations(key);
+    };
+    row.onkeydown=e=>{
+      if(!["ArrowUp","ArrowDown","ArrowRight","ArrowLeft","Home","End"].includes(e.key))return;
+      e.preventDefault();
+      if(e.key==="ArrowRight"&&branch&&!open||e.key==="ArrowLeft"&&open&&!term){toggle();return}
+      const adjacent=e.key==="ArrowUp"?row.previousElementSibling:
+        e.key==="ArrowDown"||e.key==="ArrowRight"&&open?row.nextElementSibling:
+        e.key==="Home"?box.firstElementChild:e.key==="End"?box.lastElementChild:null;
+      const target=e.key==="ArrowLeft"?node.parent:adjacent?.dataset.node;
+      if(target){v.selected=target;drawRelations(target)}
+    };
+    rows.push(row);
+    if(open)for(let i=next.length-1;i>=0;i--)stack.push([next[i],depth+1]);
+  }
+  text("relationMatches",term?"匹配 "+matches.length+" 项":"显示 "+rows.length+" 个节点");
+  box.replaceChildren(...rows);
+  rows.find(row=>row.dataset.node===focusKey)?.focus();
+  $("relationExpand").disabled=$("relationCollapse").disabled=!!term;
+  const crumbs=$("relationPath");crumbs.replaceChildren();
+  for(const n of trail){
+    if(crumbs.childElementCount)crumbs.append(el("span","›"));
+    crumbs.append(viewButton(n.label,()=>selectRelation(n.key,true)));
+  }
+  relationDetail(trail.at(-1));
+}
+function relationDetail(n){
+  const detail=$("relationDetail"),graph=$("relationGraph"),v=relationView;
+  detail.replaceChildren();graph.replaceChildren();
+  $("relationMove").disabled=n?.kind!=="folder";
+  $("relationAddRef").disabled=!n||n.kind!==v.data.kind;
+  if(!n){detail.append(el("small","没有匹配节点。"));return}
+  detail.append(group("row",badge(relationKinds[n.kind]),el("h3",n.label)));
+  if(n.target){
+    detail.append(viewButton("定位原件",()=>selectRelation(n.target,true)));
+    return;
+  }
+  if(n.kind==="folder")detail.append(el("small","临时分组只保留本次查询中的引用。"));
+  if(n.kind==="goal")detail.append(badge(n.conflict?"证据冲突":n.closed?"已关闭":"未关闭",n.conflict?"warn":""));
+  if(n.kind==="legacy")detail.append(el("p",n.conflict?"条款关联异常，请核查原件。":
+    (n.signed?"已签收":"未签收")+" · 旧单只记录宿主签收。"));
+  const stage={pending:"待核定",required:"缺凭据",recorded:"已留证",not_applicable:"不适用"};
+  if(n.kind==="clause")detail.append(
+    badge(!n.current?"历史版本":!n.created?"未建单":n.covered?"已覆盖":"待核对",n.covered?"good":"warn"),
+    el("p",n.criterion),fieldList(["验收号",n.check],["签收",n.signed?"已签收":"未签收"],
+       ["联合原件",n.joint?"已核对":"待核对"],["集成",stage[n.integration]],["实测",stage[n.verification]],["发布",stage[n.release]]));
+  if(n.kind!==v.data.kind)return;
+  const buttons=group("row");
+  if(n.kind==="job"){
+    const clause=v.byKey.get(n.parent);
+    const statuses=[["候选",n.candidate?"已有":"未交"],["复核",n.review?"有意见":"待复核"],
+      ["签收",n.signed?"已签收":"未签收"]];
+    if(clause.kind==="clause")statuses.push(["集成",stage[clause.integration]],["实测",stage[clause.verification]],["发布",stage[clause.release]]);
+    detail.append(group("row",badge(n.cancelled?"已取消":n.held?"暂挂":states[n.state]?.[0]||n.state),
+      el("small","目标 #"+n.group+" · 第 "+n.version+" 版")),fieldList(...statuses));
+    if(clause.kind==="legacy")detail.append(el("small",clause.conflict?"原条款待核查。":"旧单签收不代表实际集成或发布。"));
+    buttons.append(viewButton("原工单 #"+n.id,()=>{
+      const job=state.items.find(j=>j.id===n.id);
+      if(!job||job.plan.version!==n.version)return clearRelations("原单已变，请重新查询。");
+      jumpToOrder(job);
+    }));
+  }else{
+    const unit=n.unit||"单位待核",amount=value=>value==null?"未知":value+" "+unit;
+    detail.append(group("row",badge(n.available?"在线":"不可用",n.available?"good":"warn"),el("small","第 "+n.version+" 代")),
+      fieldList(["总量",amount(n.capacity)],["已占用",amount(n.held)],["可用",amount(n.free)],
+        ["关联需求",n.demand.map(id=>"#"+id).join("、")||"无"],["预约","租约已计入占用，无独立预约"]));
+    for(const h of n.holders)detail.append(el("p","持有工单 #"+h.job+" · 操作 "+h.run+" · "+amount(h.units)+
+      (h.exclusive?" · 独占":"")+" · 许可 #"+h.grant+" · 截止 "+format(h.until)));
+    detail.append(el("strong","有效许可 "+n.grants.length));
+    for(const g of n.grants)detail.append(el("small","#"+g.id+" · 工单 "+g.jobs.map(id=>"#"+id).join("、")+
+      " · "+g.phases.map(resourcePhase).join("、")+" · "+g.actions.join("、")+" · "+amount(g.units)+" · 截止 "+format(g.until)));
+    buttons.append(viewButton("资源详情",()=>{
+      const pool=state.team.resource_center.pools.find(p=>p.name===n.id);
+      if(!pool||pool.generation!==n.version)return clearRelations("资源已变，请重新查询。");
+      navigate("resources",()=>{$("resourceQuery").value=n.id;resourcePick(n.id)});
+    }));
+  }
+  buttons.append(viewButton("平表中查看",()=>{
+    const spec={schema:1,kind:n.kind,limit:10,filter:{all:[{field:"id",op:"eq",value:n.id}]}};
+    navigate("finder",async()=>{
+      const response=await restoreFilter(spec);
+      if(!response)return;
+      if(response.watermark!==v.data.watermark||response.rows.length!==1||response.rows[0].id!==n.id){
+        invalidateFind("原件已更新，请重新查询。");return;
+      }
+      $("findRows").scrollIntoView({block:"nearest"});
+    });
+  }));
+  detail.append(buttons);
+  if(typeof renderRelationGraph==="function"){
+    const box=group("stack tight");graph.append(box);
+    renderRelationGraph({...v.query},n.id,box);
+  }
+}
+function relationParents(){
+  const v=relationView,select=$("relationParent"),prev=select.value;
+  const options=[new Option("顶层",v.root)];
+  for(const n of v.byKey.values())if(n.kind==="folder")options.push(new Option(n.label,n.key));
+  select.replaceChildren(...options);
+  if(prev&&v.byKey.has(prev))select.value=prev;
+}
+// Display groups are not parent assignments. Neither the fetched tree nor the plan is modified.
+function relationGroup(action){
+  const v=relationView;
+  if(!v)return;
+  const parent=$("relationParent").value,selected=v.byKey.get(v.selected);
+  const chain=relationTrail(parent),msg=t=>text("relationLocal",t);
+  if(!chain.length||chain.slice(1).some(n=>n.kind!=="folder"))return msg("只能归入本页临时组或顶层。");
+  let key;
+  if(action==="move"){
+    if(selected?.kind!=="folder")return msg("原件归属不可在此修改。");
+    if(chain.some(n=>n.key===selected.key))return msg("不能移入自身或下级分组。");
+    if(selected.parent===parent)return msg("分组位置未变化。");
+    key=selected.key;selected.parent=parent;
+  }else{
+    if(v.serial>=100)return msg("临时组与引用已达 100 项。");
+    const label=$("relationGroupName").value.trim();
+    if(action==="add"){
+      if(!label||label.length>40)return msg("请填写 1 至 40 字的名称。");
+      if([...v.byKey.values()].some(n=>n.kind==="folder"&&n.label===label))return msg("已有同名临时组。");
+      key="local:"+(++v.serial);
+      v.byKey.set(key,{key,parent,label,kind:"folder"});
+      $("relationGroupName").value="";
+      relationParents();
+    }else{
+      if(selected?.kind!==v.data.kind||parent===v.root)return msg("请选择原件和临时组。");
+      if([...v.byKey.values()].some(n=>n.parent===parent&&n.target===selected.key))return msg("该组已有此引用。");
+      key="local:"+(++v.serial);
+      v.byKey.set(key,{key,parent,label:selected.label,kind:"reference",target:selected.key});
+    }
+  }
+  selectRelation(key);msg("已更新本页分组。");
+}
+$("relationAddGroup").onclick=()=>relationGroup("add");
+$("relationMove").onclick=()=>relationGroup("move");
+$("relationAddRef").onclick=()=>relationGroup("reference");
+$("relationJobs").onclick=()=>loadRelations({schema:1,kind:"job"});
+$("relationPools").onclick=()=>loadRelations({schema:1,kind:"resource"});
+$("relationRefresh").onclick=()=>loadRelations(relationQuery);
+$("relationSearch").oninput=()=>drawRelations();
+$("relationCollapse").onclick=()=>{
+  const v=relationView;
+  v.expanded.clear();v.selected=v.root;drawRelations();
+};
+$("relationExpand").onclick=()=>{
+  const v=relationView;
+  v.expanded=new Set(v.byKey.keys());drawRelations();
+};
+
+// A relation snapshot is read on demand. Selection and layout never alter a lease.
+function renderRelationGraph(query,id,box){
+  let busy=false,vertical=false;
+  const launch=viewButton("查看等待关系",async()=>{
+    if(busy)return;
+    busy=true;launch.disabled=true;
+    try{
+      const data=await filterRequest("waits",{...query,focus:id});
+      if(!box.isConnected)return;
+      if(data.kind!==query.kind||query.watermark&&query.watermark!==data.watermark||!data.waits)
+        throw Error("范围已变化，请重查。");
+      display(data.waits);
+    }catch(e){
+      if(box.isConnected)box.replaceChildren(el("p",e.message,"notice warn"),launch);
+    }finally{busy=false;launch.disabled=false}
+  });
+  launch.dataset.waitOpen=String(id);
+  box.append(launch);
+  function display(w){
+    const graph=group("stack");
+    graph.dataset.waitFocus=String(id);
+    const link=(kind,key,label,within=true)=>{
+      const target=within&&kind===query.kind?query:{schema:1,kind};
+      const button=viewButton(label||"#"+key,()=>openRelations(target,key));
+      button.dataset.waitObject=kind+":"+key;
+      return button;
+    };
+    const index=new Map(w.jobs.map(r=>[r.id,r]));
+    const job=key=>link("job",key,null,index.get(key)?.matched===true);
+    const pool=key=>link("resource",key,key,query.kind==="resource"&&key===id);
+    function refs(name,values,empty="无"){
+      const line=group("row",el("strong",name));
+      if(!values.length)line.append(el("span",empty,"small"));
+      for(const key of values)line.append(job(key));
+      return line;
+    }
+    const toggle=viewButton("切换为列表",()=>{
+      vertical=!vertical;
+      graph.classList.toggle("wait-list",vertical);
+      toggle.textContent=vertical?"切换为分栏":"切换为列表";
+      toggle.setAttribute("aria-pressed",String(vertical));
+    });
+    toggle.className="wait-layout";
+    graph.append(group("between",el("h3","等待与影响"),toggle),
+      el("small","箭头从等待者指向所需条件和持有者。点选关联对象可查原件，筛选范围外的可见原件会单独查询。"),
+      refs("上游",w.upstream),refs("下游",w.downstream));
+    const roots=group("stack tight");
+    for(const r of w.roots)roots.append(group("row",job(r.id),el("span",r.reason||"核对原单")));
+    if(roots.childElementCount)graph.append(group("fragment stack",el("h3","待解除的条件"),roots));
+    if(w.closed.length)graph.append(group("notice warn stack",refs("封闭等待候选",w.closed),
+      el("small","请复核备用容量、在途操作与归还条件。此处不会释放或重派。")));
+    else graph.append(el("p","当前范围未证实封闭等待。","small"));
+    const labels={ready:"可用",busy:"容量不足",permission:"缺使用许可",offline:"离线",unregistered:"未登记",
+      held:"已持有",skipped:"本次跳过",alias_conflict:"别名冲突",incompatible:"单位或容量不符",
+      expired:"过期",conflict:"冲突",unknown:"待核对"};
+    const ordered=[...w.jobs].sort((a,b)=>Number(b.id===id)-Number(a.id===id));
+    for(const r of ordered){
+      const head=group("row",job(r.id),badge(states[r.state]?.[0]||r.state),el("strong",r.reason));
+      if(!r.matched&&query.kind==="job")head.append(badge("关联原号"));
+      const line=record(head,el("small",[r.owner,r.action].filter(Boolean).join(" · ")));
+      line.dataset.waiter=r.id;
+      if(r.permission_missing)head.append(badge("缺资源许可","warn"));
+      if(r.channel_missing)head.append(badge("通道待核","warn"));
+      if(r.stopped)head.append(badge("停派","warn"));
+      if(r.after?.length)line.append(refs("前置",r.after));
+      if(r.queue_barrier&&r.queue_barrier!==r.id)line.append(refs("排在前面",[r.queue_barrier]));
+      for(const need of r.needs||[]){
+        line.append(el("small","已选 "+need.picked+" / 需要 "+need.required+" · "+({all:"全部",any:"任选",optional:"可选",n:"选足数量"}[need.kind]||need.kind)));
+        for(const part of need.candidates){
+          const holders=group("stack tight",el("small","持有者"));
+          holders.append(part.holders?.length?group("row",...part.holders.map(job)):el("span","无可核对持有者"));
+          const center=group("stack tight",el("small","资源 · "+(labels[part.status]||part.status)),
+            part.pool&&!["unregistered","alias_conflict"].includes(part.status)?pool(part.pool):el("span","待核对"),
+            el("small","需 "+(part.units??"—")+" "+(part.unit||"")+" · 空闲 "+(part.free??"—")+" / "+(part.capacity??"—")+" · 代次 "+(part.generation??"—")));
+          line.append(group("wait-chain",group("stack tight",el("small","等待者"),job(r.id)),center,holders));
+        }
+      }
+      for(const held of w.edges.filter(e=>e.kind==="held"&&e.job===r.id)){
+        const row=group("row",el("span","持有 · 操作 "+held.run,"small"));
+        if(held.pool)row.append(pool(held.pool));line.append(row);
+      }
+      graph.append(line);
+    }
+    if(!ordered.length)graph.append(el("p","没有相关的等待工单。","small"));
+    const impact=group("fragment stack",el("h3","归还后的复查范围"),
+      refs("需重新验证",w.redo,"当前没有已证实失效的分支"),refs("独立结果保留",w.preserved,"暂无已核对的独立结果"));
+    for(const item of w.redo_steps||[])impact.append(group("row",job(item.job),el("span","操作 "+item.run+" · "+item.stage+" · 依据 #"+item.proof)));
+    for(const change of w.changes)impact.append(group("row",job(change.job),pool(change.pool),
+      el("span","操作 "+change.run+" · 代次 "+change.before+" → "+change.after)));
+    graph.append(impact);
+    box.replaceChildren(graph);
+  }
+}
+
 function renderTeam() {
   const model = state.team;
   renderPlanning(model?.planning);
@@ -4967,7 +5875,8 @@ function renderTeam() {
     if (!$("gateway").hidden) page("work");
   }
   if (!model) {
-    if (["board","inbox","decisions"].some(id => !$(id).hidden)) page("work");
+    if(findPage)invalidateFind("请重新核验读取资格");
+    if (["board","inbox","decisions","finder","relations"].some(id => !$(id).hidden)) page("work");
     return;
   }
   renderBoard();

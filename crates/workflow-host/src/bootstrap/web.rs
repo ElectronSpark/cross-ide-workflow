@@ -487,8 +487,12 @@ fn receive(mut req: Request, access: &Access, queue: &mpsc::Sender<Call>) {
 
 fn wakes_scheduler(route: &Route) -> bool {
     match route {
-        Route::Team(_, bytes) => !serde_json::from_slice::<Value>(bytes)
-            .is_ok_and(|v| v["area"] == "command_center" && v["body"]["op"] == "read"),
+        Route::Team(_, bytes) => !serde_json::from_slice::<Value>(bytes).is_ok_and(|v| {
+            matches!(
+                v["area"].as_str(),
+                Some("filter" | "view_query" | "saved_views" | "relations" | "waits")
+            ) || (v["area"] == "command_center" && v["body"]["op"] == "read")
+        }),
         Route::Command(_) | Route::Seat(_) => true,
         _ => false,
     }
@@ -640,6 +644,10 @@ mod tests {
             )
         };
         assert!(!wakes_scheduler(&call("read")));
+        for area in ["filter", "view_query", "saved_views", "relations", "waits"] {
+            let data = json!({"area":area}).to_string().into_bytes();
+            assert!(!wakes_scheduler(&Route::Team(None, data)));
+        }
         assert!(wakes_scheduler(&call("ballot")));
         assert!(wakes_scheduler(&call("activate")));
         assert!(wakes_scheduler(&Route::Command(vec![])));

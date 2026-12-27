@@ -15,6 +15,7 @@ mod codex;
 mod command_center;
 mod design;
 mod engine;
+mod filter_client;
 mod gateway;
 mod planning;
 mod portfolio;
@@ -25,7 +26,7 @@ mod team;
 mod web;
 
 const PROJECT: &str = "workflow-35";
-const BUILD: &str = "5.34.0";
+const BUILD: &str = "5.35.0";
 const ORDER_FLOOR: &[u8] = b"1+order";
 // Resource layout 1 with a reader requirement. A 5.25 reader would silently
 // discard a seat withdrawal and could permit an obsolete decision to pass.
@@ -177,6 +178,10 @@ fn reader_features(tx: &dyn Tx, trust: bool, delivery: bool, stages: bool) -> Re
             return Err(Error::InvalidData);
         }
         features.push("rank-v1");
+    }
+    if tx.get("office", "saved_views_tip")?.is_some() || tx.get("office", "saved_views")?.is_some()
+    {
+        features.push("views-v1");
     }
     Ok(if features.is_empty() {
         Value::Null
@@ -427,13 +432,16 @@ pub fn run(a: Vec<String>) -> R<()> {
         println!("{PRODUCT} {BUILD}");
         if matches!(a[0].as_str(), "-h" | "--help") {
             println!(
-                "workflow init DIR pilot|selfhost ROOT BASELINE PORT CODEX\nworkflow start|status|backup DIR\nworkflow restore DIR REV"
+                "workflow init DIR pilot|selfhost ROOT BASELINE PORT CODEX\nworkflow start|status|backup DIR\nworkflow restore DIR REV\nworkflow filter DIR|--seat < query.json"
             );
         }
         return Ok(());
     }
     if a.len() < 2 {
         return Err(format!("{PRODUCT} · workflow --help"));
+    }
+    if a[0] == "filter" && a.len() == 2 {
+        return filter_client::run(&a[1]);
     }
     let home = Path::new(&a[1]);
     if !home.is_absolute() {
