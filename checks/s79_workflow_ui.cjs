@@ -1,0 +1,47 @@
+'use strict';
+const assert=require('node:assert/strict');
+module.exports=async({ui,page,submit})=>{
+  page.setDefaultTimeout(40000);
+  const click=id=>ui('#wf'+id).click();
+  const ok=async(op,reason)=>{
+    if(reason)await ui('#team-reason').fill('Synthetic: '+reason);
+    await submit('workflow',op);
+  };
+  const compare=async()=>{
+    await click("Compare");
+    await ui('#wfComparison').getByText('校验通过',{exact:true}).waitFor();
+  };
+  const version=n=>ui('#wfInfo').getByText(new RegExp('模板 #1 · v'+n+' ·')).waitFor();
+  await ui('[data-page=workflows]').click();
+  await click('Simple');
+  await ui('#wfName').fill('内测流程');
+  await compare();
+  await click('Publish');
+  await ok('publish','version 1');
+  await version(1);
+  await ui('#wfJob').fill('1');
+  await click('Check');
+  await ui('#wfBinding').getByRole('button',{name:'批准绑定'}).click();
+  await ok('approve','original approval');
+  const approval=ui('[data-workflow-approval="1"]');
+  await approval.getByRole('button',{name:'绑定工单 #1'}).click();
+  await ok('bind');
+  const instance=ui('[data-instance="1"]');
+  await instance.getByText('模板 #1 · v1',{exact:true}).waitFor();
+  await click('Fork');
+  await ui('#wfName').fill('内测流程改版');
+  await compare();
+  assert.match(await ui('#wfComparison').innerText(),/影响范围.*1/);
+  await click('Publish');
+  await ok('publish','version 2');
+  await version(2);
+  assert.match(await instance.innerText(),/模板 #1 · v1/);
+  await click('Withdraw');
+  await ok('withdraw','withdraw latest');
+  await ui('#wfInfo').getByText('已撤回').waitFor();
+  await ui('#wfVersions').selectOption('1');
+  await approval.getByRole('button',{name:'撤销批准'}).click();
+  await ok('revoke','recheck');
+  await ui('[data-workflow-approval="1"]').getByText('已撤销').waitFor();
+  assert.match(await instance.innerText(),/模板 #1 · v1/);
+};

@@ -61,6 +61,9 @@ fn candidates(s: &Office, epoch: &str) -> Vec<Value> {
                 .expect("array")
                 .push(json!([s.order_version(), j.plan.brief]));
         }
+        if let Some(binding) = &j.workflow {
+            stamp.as_array_mut().expect("array").push(json!(binding));
+        }
         let key = format!("{:x}", Sha256::digest(stamp.to_string()));
         rows.push(json!({"key":key,"job":j.id,"group":j.group,"phase":j.phase,"kind":kind,"run":j.run,
             "title":j.title,"attempt":j.attempt,"reason":reason,"affected":affected,

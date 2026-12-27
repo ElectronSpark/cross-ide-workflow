@@ -3,6 +3,9 @@ const assert=require('node:assert/strict');
 const {chromium}=require('playwright');
 
 const scenarios={
+  sprint:require('./s79_sprint_ui.cjs'),
+  editor:require('./s79_editor_ui.cjs'),
+  flows:require('./s79_workflow_ui.cjs'),
   topology:require('./s79_topology_ui.cjs'),
   trees:require('./s79_trees_ui.cjs'),
   views:require('./s79_saved_views_ui.cjs'),
@@ -235,7 +238,7 @@ async function main(){
         if(req.method()==='POST'&&url.pathname==='/api/pair')return route.continue();
         if(req.method()==='POST'&&url.pathname==='/api/team'){
           const data=req.postDataJSON();
-          if(['filter','view_query','relations','waits'].includes(data.area)&&!data.request&&!data.expected)return route.continue();
+          if(['filter','view_query','relations','waits','workflow_query'].includes(data.area)&&!data.request&&!data.expected)return route.continue();
         }
         if(req.method()==='POST'&&url.pathname==='/api/team'&&expected){
           const msg=req.postDataJSON();

@@ -14,6 +14,7 @@ pub mod resources;
 pub mod routes;
 pub mod team;
 pub use workflow_domain as domain;
+pub use workflow_domain::workflow;
 
 use domain::review::{BranchId, ContextId, Evidence, ReviewBinding};
 use domain::scheduling::Priority;

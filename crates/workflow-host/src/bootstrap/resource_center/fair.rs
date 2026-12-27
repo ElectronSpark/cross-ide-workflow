@@ -219,7 +219,9 @@ impl Center {
             .collect()
     }
     pub(super) fn eligible(&self, s: &Office, j: &Job, epoch: &str, at: u64) -> bool {
-        !self.priority_blocked(j.id, at)
+        self.workflow.reason(j, at).is_none()
+            && self.sprint_reason(j, epoch, at).is_none()
+            && !self.priority_blocked(j.id, at)
             && self.predecessors(s, j.id).is_empty()
             && ((self.links.is_empty() && !self.leases.iter().any(|l| l.state == "held"))
                 || !self.cycle(s).contains(&j.id))

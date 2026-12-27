@@ -97,6 +97,7 @@ fn schema(kind: &str, actor: u64, read_only: bool) -> Option<Vec<Field>> {
             f("selected", "bool"),
             f("iteration", "number"),
             en("sprint", &["unmapped", "member", "outside"]),
+            f("sprint_id", "number"),
             f("updated", "time"),
         ],
         "plan" => vec![
@@ -268,7 +269,10 @@ pub(super) fn load(tx: &dyn Tx, scope: &Scope<'_>, kind: &str) -> Result<Option<
                 attach_advice(&mut view)?;
                 let center = &view["resource_center"];
                 let queue = center["queue"].as_array().ok_or(Error::InvalidData)?;
+                let membership = sprint::membership(tx)?;
                 for j in &s.items {
+                    let (scope, sprint_id) =
+                        membership.get(&j.id).copied().unwrap_or(("unmapped", None));
                     let q = queue
                         .iter()
                         .find(|r| r["job"] == j.id)
@@ -277,7 +281,8 @@ pub(super) fn load(tx: &dyn Tx, scope: &Scope<'_>, kind: &str) -> Result<Option<
                         &json!({"id":j.id,"title":j.title,"group":j.group,"version":j.plan.version,
                         "suggested":center["suggestions"][j.id.to_string()],"base":q["base"],"effective":q["effective"],
                         "held":j.plan.held,"state":j.state,"phase":j.phase,"eligible":q["eligible"]==true,
-                        "selected":q["selected"]==true,"iteration":j.plan.iteration,"sprint":"unmapped","updated":j.updated}),
+                        "selected":q["selected"]==true,"iteration":j.plan.iteration,"sprint":scope,
+                        "sprint_id":sprint_id,"updated":j.updated}),
                     );
                 }
             }

@@ -22,11 +22,13 @@ mod portfolio;
 pub mod recovery;
 mod resource_center;
 mod scheduler;
+mod sprint;
 mod team;
 mod web;
+mod workflow;
 
 const PROJECT: &str = "workflow-35";
-const BUILD: &str = "5.35.0";
+const BUILD: &str = "5.36.0";
 const ORDER_FLOOR: &[u8] = b"1+order";
 // Resource layout 1 with a reader requirement. A 5.25 reader would silently
 // discard a seat withdrawal and could permit an obsolete decision to pass.
@@ -116,6 +118,8 @@ struct Job {
     run: u64,
     phase: String,
     checks: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workflow: Option<workflow::Binding>,
     binding: Option<workflow_application::domain::review::ReviewBinding>,
     prior: Vec<Value>,
 }
@@ -183,6 +187,12 @@ fn reader_features(tx: &dyn Tx, trust: bool, delivery: bool, stages: bool) -> Re
     {
         features.push("views-v1");
     }
+    if tx.get("office", "workflows_tip")?.is_some() || tx.get("office", "workflows")?.is_some() {
+        features.push("workflow-v1");
+    }
+    if tx.get("office", "sprints_tip")?.is_some() || tx.get("office", "sprints")?.is_some() {
+        features.push("sprint-v1");
+    }
     Ok(if features.is_empty() {
         Value::Null
     } else {
@@ -229,6 +239,7 @@ impl Office {
         Ok(state)
     }
     fn put(&mut self, tx: &mut dyn Tx) -> Result<(), Error> {
+        sprint::refresh(tx, self, now())?;
         self.revision = self
             .revision
             .checked_add(1)

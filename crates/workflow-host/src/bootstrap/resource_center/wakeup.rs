@@ -113,7 +113,10 @@ pub(in crate::bootstrap) fn drain(db: &SqliteLedger, epoch: &str) -> R<()> {
                 c.event("superseded", &json!({"pool":name,"generation":generation}));
             }
         }
-        let s = Office::get(tx)?;
+        let mut s = Office::get(tx)?;
+        if sprint::refresh(tx, &s, at)? {
+            s.put(tx)?;
+        }
         c.tick(&s, epoch, at);
         let cursor = json!({"event":c.events.len(),"revision":s.revision,"serial":s.serial,
             "job":c.choose(&s,epoch).map(|i|s.items[i].id)});
@@ -130,6 +133,7 @@ pub(in crate::bootstrap) fn delay(db: &SqliteLedger, fallback: Option<u64>) -> R
         let c = Center::load(tx)?;
         let at = now();
         let mut times = c.resumes.values().map(|(_, t)| *t).collect::<Vec<_>>();
+        times.extend(c.sprint.deadlines());
         if times.iter().any(|t| *t <= at) {
             return Ok(Some(0));
         }

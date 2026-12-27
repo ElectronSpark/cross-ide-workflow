@@ -169,6 +169,8 @@ fn dispatch_checked(tx: &mut dyn Tx, idx: usize, gate: Option<&str>) -> E<Reques
     {
         return Err(Error::Pending);
     }
+    super::workflow::admit(tx, &s, &j)?;
+    super::sprint::admit(tx, &j)?;
     if j.phase == "work" {
         lease(&contexts::for_job(tx, &s, j.id)?, &s, &mut j)?;
         j.attempt += 1;
@@ -842,6 +844,14 @@ pub(super) fn command(home: &Path, cfg: &Config, db: &SqliteLedger, bytes: &[u8]
                 s = Office::get(tx)?;
             }
             "accept" | "return" | "retry" | "split" => {
+                if matches!(d.op.as_str(), "accept" | "retry") {
+                    let job = s
+                        .items
+                        .iter()
+                        .find(|j| j.id == d.id)
+                        .ok_or(Error::UnknownTask)?;
+                    super::workflow::admit(tx, &s, job)?;
+                }
                 let app = contexts::for_job(tx, &s, d.id)?;
                 user_action(&app, &mut s, &d)?;
                 if d.op == "accept" {

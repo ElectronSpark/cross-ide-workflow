@@ -115,6 +115,14 @@ fn hint(
         json!({"kind":kind,"stage":stage,"reason":reason,"owner":owner,"action":action,
             "text":text,"request":r["id"],"key":r["key"]})
     };
+    if row["reason"] == "工作流待核" {
+        return show(
+            "blocked",
+            "工作流待核",
+            "指挥者",
+            row["next"].as_str().unwrap_or("核对流程版本及核准"),
+        );
+    }
     match j.state.as_str() {
         "done" => {
             let goal = board["goals"]
@@ -225,7 +233,10 @@ fn hint(
     }
     // Answering a channel question cannot settle a dependency or grant pool usage.
     let reason = row["reason"].as_str().unwrap_or("条件待核");
-    if row["scope_conflict"].is_object() || row["queue_barrier"].is_u64() {
+    if row["scope_conflict"].is_object()
+        || row["queue_barrier"].is_u64()
+        || row["sprint_blocked"] == true
+    {
         return show(
             "waiting",
             reason,

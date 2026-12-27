@@ -63,6 +63,10 @@ fn usage_band(total: u64, used: u64, available: bool) -> &'static str {
 }
 
 impl Center {
+    pub(super) fn sprint_reason(&self, j: &Job, epoch: &str, at: u64) -> Option<&'static str> {
+        self.sprint
+            .reason(j, at, || self.assess(j, &j.phase, epoch, at))
+    }
     pub(super) fn usage(&self, p: &Pool, at: u64) -> Value {
         let mut row = json!(p);
         let held = self.held(&p.name);
@@ -85,6 +89,12 @@ impl Center {
         epoch: &str,
         at: u64,
     ) -> (&'static str, &'static str, &'static str) {
+        if ((j.state == "queued" && !s.paused && !j.plan.held && !j.plan.cancelled)
+            || j.state == "acceptance")
+            && let Some(reason) = self.workflow.reason(j, at)
+        {
+            return ("工作流待核", "指挥者", reason);
+        }
         match j.state.as_str() {
             "uncertain" => return ("原操作未决", "指挥者", "核对原票、回件及占用，禁止补派"),
             "running" | "reviewing" => return ("在途", "执行岗", "等待原号交回"),
@@ -94,6 +104,9 @@ impl Center {
         }
         if s.paused || j.plan.held || j.plan.cancelled {
             return ("已停派", "指挥者", "核对停令和工单状态");
+        }
+        if let Some(reason) = self.sprint_reason(j, epoch, at) {
+            return (reason, "主控", "核对 Sprint 范围、边界及跨期许可");
         }
         if self.priority_blocked(j.id, at) {
             return (
@@ -160,6 +173,9 @@ impl Center {
             row["reason"] = json!(reason);
             row["owner"] = json!(owner);
             row["next"] = json!(next);
+            if j.state == "queued" && self.sprint_reason(j, epoch, at).is_some() {
+                row["sprint_blocked"] = json!(true);
+            }
             let chosen = selected.is_some_and(|p| p.id == j.id);
             row["selected"] = json!(chosen);
             row["eligible"] = json!(reason == "已具备条件" && self.eligible(s, j, epoch, at));

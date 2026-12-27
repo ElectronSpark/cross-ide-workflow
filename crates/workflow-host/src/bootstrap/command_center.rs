@@ -26,7 +26,14 @@ pub(super) fn before_dispatch(tx: &mut dyn Tx, epoch: &str) -> Result<bool, Erro
     permits::before_dispatch(tx, epoch)
 }
 mod routing;
-pub(super) fn operation(tx: &mut dyn Tx, j: &Job, event: &str, facts: Value) -> Result<(), Error> {
+pub(super) fn operation(
+    tx: &mut dyn Tx,
+    j: &Job,
+    event: &str,
+    mut facts: Value,
+) -> Result<(), Error> {
+    workflow::annotate(tx, j, event, &mut facts)?;
+    sprint::annotate(tx, j, event, &mut facts)?;
     audit::append(tx, j, event, facts)
 }
 

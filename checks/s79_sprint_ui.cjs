@@ -1,0 +1,72 @@
+'use strict';
+const assert=require('node:assert/strict');
+
+// Three isolated, unapproved jobs. No endpoint in this scenario grants dispatch.
+module.exports=async({ui,page,submit})=>{
+  page.setDefaultTimeout(35000);
+  await ui('nav [data-page=sprints]').click();
+  const detail=ui('#sprintDetail');
+  const action=op=>ui('[data-sprint-action="'+op+'"]').click();
+  const fill=(field,text)=>ui('#team-'+field).fill(text);
+  const send=async(op,version)=>{
+    if(op!=='draft'){
+      await fill('reason','synthetic '+op);
+      await ui('#team-approved').selectOption('true');
+    }
+    await submit('sprint',op);
+    if(version)await ui('#sprintDetail[data-sprint-version="'+version+'"]').waitFor();
+  };
+  await action('classify');
+  await fill('jobs','3');
+  await ui('#team-line').selectOption('continuous');
+  await send('classify');
+  await ui('#sprintLines').getByText('连续线',{exact:true}).waitFor();
+  await action('draft');
+  await fill('name','Local rehearsal');
+  await fill('owner','Trial owner');
+  await fill('goal','Check the active clauses');
+  await fill('jobs','1');
+  await fill('references','3');
+  await fill('zone','+05:30');
+  await ui('#teamSubmit').click();
+  assert.match(await ui('#teamError').innerText(),/至少选择/);
+  const deadline=new Date(Date.now()+86400000).toISOString().slice(0,16);
+  await fill('deadline',deadline);
+  await fill('budget','3');
+  await ui('#team-target').selectOption('true');
+  await send('draft',1);
+  assert.match(await detail.innerText(),/混合/);
+  assert((await detail.innerText()).includes(deadline.replace('T',' ')+':00 UTC+05:30'));
+  await action('freeze');await send('freeze',2);
+  await action('start');await send('start',3);
+  await action('amend');await fill('add','2');await fill('remove','1');await send('amend',4);
+  const summary=await detail.innerText();
+  assert.match(summary,/起始范围\s*#1/);
+  assert.match(summary,/当前范围\s*#2/);
+  assert.match(summary,/已结 0 · 预扣 0/);
+  await detail.getByRole('button',{name:'核对本期成员'}).click();
+  await ui('#findRows [data-result="2"]').waitFor();
+  assert.equal(await ui('#findRows [data-result]').count(),1);
+  assert.match(await ui('#findRows').innerText(),/已加入/);
+  await ui('nav [data-page=sprints]').click();
+  await action('pause');await send('pause',5);
+  await action('resume');await send('resume',6);
+  await action('stop');await send('stop',7);
+  await action('close');
+  assert.equal(await ui('#team-backlog').inputValue(),'2');
+  await fill('carry','2');
+  await fill('reason','review');
+  await ui('#team-approved').selectOption('true');
+  await ui('#teamSubmit').click();
+  assert.match(await ui('#teamError').innerText(),/恰好分配/);
+  await fill('backlog','');
+  await send('close',8);
+  assert.match(await detail.innerText(),/已封存/);
+  assert.match(await detail.innerText(),/提议结转\s*#2/);
+  assert.equal(await detail.locator('[data-sprint-action]').count(),0);
+  await ui('#sprintSearch').fill('#2');
+  assert.match(await ui('#sprintLines').innerText(),/待结转/);
+  assert.doesNotMatch(await ui('#sprintLines').innerText(),/#3\b/);
+  await detail.getByText('核准和范围变更',{exact:true}).click();
+  assert.match(await detail.innerText(),/synthetic amend/);
+};

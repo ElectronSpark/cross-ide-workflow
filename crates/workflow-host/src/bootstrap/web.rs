@@ -490,7 +490,15 @@ fn wakes_scheduler(route: &Route) -> bool {
         Route::Team(_, bytes) => !serde_json::from_slice::<Value>(bytes).is_ok_and(|v| {
             matches!(
                 v["area"].as_str(),
-                Some("filter" | "view_query" | "saved_views" | "relations" | "waits")
+                Some(
+                    "filter"
+                        | "view_query"
+                        | "saved_views"
+                        | "relations"
+                        | "waits"
+                        | "workflow_query"
+                        | "workflow"
+                )
             ) || (v["area"] == "command_center" && v["body"]["op"] == "read")
         }),
         Route::Command(_) | Route::Seat(_) => true,

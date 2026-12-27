@@ -344,6 +344,7 @@ pub(super) fn view(db: &SqliteLedger, s: &Office, epoch: &str, cfg: &Config) -> 
         v["planning"]=planning::view(s,epoch);
         v["design"]=design::view(tx,s)?;
         v["board"]=project(tx,s,&v["design"])?;
+          v["sprint"]=sprint::view(tx,s,&v["board"])?;
         v["portfolio"]=portfolio::view(tx,s,&v["board"],&v["design"],&cfg.mode)?;
         v["resource_center"]=resource_center::view(tx,s,epoch)?;
         attach_advice(&mut v)?;
@@ -535,6 +536,14 @@ fn handle(
     if read_only {
         return Err("该凭据仅限收件计数".into());
     }
+    if cmd.area == "workflow_query" {
+        if actor != 1 {
+            return Err("非主控岗位".into());
+        }
+        return db
+            .transact(|tx| workflow::query(tx, epoch, bytes))
+            .map_err(err)?;
+    }
     if cmd.area == "view_query" {
         return db
             .transact(|tx| saved_views::query(tx, actor, epoch, pilot, bytes))
@@ -606,6 +615,8 @@ fn handle(
                 | "routes"
                 | "portfolio"
                 | "design"
+                | "workflow"
+                | "sprint"
                 | "command_center"
                 | "resource_center"
         )
@@ -632,6 +643,10 @@ fn handle(
         resource_center::check_call(bytes)?;
     } else if cmd.area == "saved_views" {
         saved_views::check_call(bytes)?;
+    } else if cmd.area == "workflow" {
+        workflow::check_call(bytes)?;
+    } else if cmd.area == "sprint" {
+        sprint::check_call(bytes)?;
     }
     let key = format!("{actor}-{}", cmd.request);
     let digest = format!(
@@ -673,6 +688,8 @@ fn handle(
             match cmd.area.as_str() {
                 "planning" => planning::apply(tx, &mut s, &cmd.body, epoch)?,
                 "saved_views" => saved_views::apply(tx, actor, epoch, pilot, &cmd.body)?,
+                "workflow" => workflow::apply(tx, &mut s, epoch, &cmd.body)?,
+                "sprint" => sprint::apply(tx, &s, &cmd.body, actor, &cmd.request)?,
                 "board" if delivery => delivery::apply(tx, &s, &cmd.body)?,
                 "board" if cmd.body["op"] == "close" => close(tx, &mut s, &cmd.body)?,
                 "board" => board(&mut s, &cmd.body),
@@ -706,6 +723,8 @@ fn handle(
                     | "command_center"
                     | "resource_center"
                     | "saved_views"
+                    | "workflow"
+                    | "sprint"
                     | "planning"
             ) {
                 // Advance the existing reader floor only with the first durable loss.

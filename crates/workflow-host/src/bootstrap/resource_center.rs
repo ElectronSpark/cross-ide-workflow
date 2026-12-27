@@ -73,6 +73,10 @@ impl Pool {
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 struct Center {
+    #[serde(skip)]
+    workflow: workflow::Gates,
+    #[serde(skip)]
+    sprint: sprint::Gates,
     pools: BTreeMap<String, Pool>,
     events: Vec<Value>,
     cursor: Value,
@@ -226,7 +230,7 @@ fn validate(pool: &Pool, pilot: bool) -> R<()> {
 
 impl Center {
     fn load(tx: &dyn Tx) -> Result<Self, Error> {
-        let center: Self = tx
+        let mut center: Self = tx
             .get("office", KEY)?
             .map(|data| serde_json::from_slice(&data).map_err(|_| Error::InvalidData))
             .transpose()
@@ -239,6 +243,8 @@ impl Center {
         {
             return Err(Error::InvalidData);
         }
+        center.workflow = workflow::Gates::load(tx)?;
+        center.sprint = sprint::gates(tx)?;
         Ok(center)
     }
     fn save(&self, tx: &mut dyn Tx) -> Result<(), Error> {
