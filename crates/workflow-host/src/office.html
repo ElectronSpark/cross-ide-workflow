@@ -425,6 +425,7 @@ body:has(dialog[open]){overflow:hidden}
           <div id="commandTurns" class="stack"></div>
         </article>
       </div>
+      <section class="panel padded stack" id="noticePanel" aria-label="通知与补读" hidden></section>
       <div id="approvalCenter" class="stack" hidden></div>
     </div>
   </section>
@@ -1607,12 +1608,14 @@ $("teamForm").onsubmit = async event => {
       }
       return;
     }
-    if (edit?.ballot || edit?.permit) edit.locked = true;
+    if (edit?.ballot || edit?.permit || (area === "command_center" && body.op === "read")) edit.locked = true;
     $("teamDialog").close();
     if (ag) result(body.op === "ag_enable" ? "Antigravity 接入已启用。请复制提示词，在受信工程中核验本机接口。" : "已撤销 Antigravity 接入。");
     else if (seat && ["issue","observe"].includes(body.op)) revealSeat(body.actor,response.seat,body.op === "observe");
     else if (area === "command_center" && body.op === "ballot")
       result("已记录 "+body.answers.length+" 题答复。未勾选项保持原状。批准不会自动启用派发，请逐项核对原件。");
+    else if (area === "command_center" && body.op === "read")
+      result("已确认 "+body.ids.length+" 条通知。新到的通知仍为未读。");
     else if (area === "command_center" && Object.hasOwn(permitActions,body.op))
       result(permitActions[body.op]+"已记录。请核对当前通道、原工单和实际预扣情况。");
     else if (conversation) {
@@ -1802,6 +1805,7 @@ function permitScope() {
     if (job.state !== "done" && !unfinished.has(job.group)) unfinished.set(job.group,job);
   }
   const groups = [], keys = [], answers = [];
+  let changedRefs = false;
   let limit = live ? codex.remaining : 30;
   let until = live ? codex.until : now+86400;
   for (const group of live ? codex.groups : unfinished.keys()) {
@@ -1813,6 +1817,10 @@ function permitScope() {
       const answer = model.answers.findLast(a => a.key === request.key && a.choice !== "explain");
       if (answer?.choice !== "approve" || !(answer.until > now) || !(answer.limit > 0) ||
           (answer.epoch != null && answer.epoch !== gateway.epoch)) break;
+      if (JSON.stringify(request.references || []) !== JSON.stringify(answer.references || [])) {
+        changedRefs = true;
+        break;
+      }
       keys.push(request.key);
       answers.push(answer.id);
       limit = Math.min(limit,answer.limit);
@@ -1824,7 +1832,7 @@ function permitScope() {
   const reason = live ? "有效余量不能重复核准。只能收窄原有范围、次数和期限，或撤销后续授权。" :
     ranges.length ? "可按队首顺序启用。多个目标共用最小次数上限和最早截止时间。" :
     "队首暂无可启用的批准。请核对未完目标、申请、最近裁定、期限和复核前置。";
-  return {op,ranges,reason};
+  return {op,ranges,reason:changedRefs ? "批准后复核前置已变化，请重新核对并答复对应申请。该目标及后续目标暂不可启用。" : reason};
 }
 function updatePermitControls() {
   const {op,ranges,reason} = permitScope();
@@ -2078,8 +2086,69 @@ function renderCommandExtras(model) {
     updatePermitControls();
   }
 }
+function renderNotices(model) {
+  const panel = $("noticePanel");
+  panel.hidden = !Array.isArray(model?.notices);
+  if (panel.hidden) {
+    panel.replaceChildren();
+    return;
+  }
+  const version = state.team.version;
+  const kinds = {request:"申请",answer:"答复",permit:"派发授权",progress:"工单进度"};
+  const orders = new Map(state.items.map(order => [order.id,order]));
+  const unread = model.notices.filter(item => !item.read).reverse();
+  const past = model.notices.filter(item => item.read).reverse();
+  function confirmRead(numbers) {
+    if (!numbers.length || state.team?.version !== version)
+      return result("通知已变化，请核对最新列表。","warn");
+    teamForm("command_center","标记通知为已读",
+      "仅确认本次列出的 "+numbers.length+" 条通知，版本 "+version+"。同一主体的其他已配对客户端也会更新已读状态。不会答复、签收或派发。\n通知编号　"+ids(numbers),
+      {op:"read",ids:numbers},[],"确认已读");
+  }
+  function noticeRow(item) {
+    const kind = Object.hasOwn(kinds,item.kind) ? kinds[item.kind] : "通知";
+    const row = record(group("between",group("row",badge(kind,item.read ? "" : "info"),
+      el("strong","通知 #"+item.id)),el("time",format(item.time))),el("p",item.text,"prose"));
+    row.dataset.notice = item.id;
+    row.dataset.read = String(item.read);
+    const refs = ["来源 "+item.source];
+    if (item.group != null) refs.push("目标 #"+item.group);
+    if (item.job != null) refs.push("工单 #"+item.job);
+    const tools = toolsRow();
+    const order = orders.get(item.job);
+    if (order) {
+      const open = el("button","查看原工单 #"+order.id);
+      open.onclick = () => jumpToOrder(order);
+      tools.append(open);
+    }
+    if (!item.read) {
+      const mark = teamButton("标记已读",() => confirmRead([item.id]));
+      mark.dataset.noticeRead = item.id;
+      tools.append(mark);
+    }
+    row.append(group("between",el("small",refs.join(" · ")),tools));
+    return row;
+  }
+  const count = badge(String(model.unread),"info");
+  count.id = "noticeUnread";
+  const numbers = unread.map(item => item.id);
+  const markAll = teamButton("将本次未读全部标为已读",() => confirmRead(numbers));
+  markAll.id = "noticeRead";
+  markAll.hidden = !numbers.length;
+  const history = el("details",null,"revision");
+  history.id = "noticeHistory";
+  history.open = !!$("noticeHistory")?.open;
+  history.append(el("summary","已读历史 · "+past.length+" 条"));
+  if (past.length) history.append(group("fragment stack",...past.map(noticeRow)));
+  else history.append(el("p","暂无已读通知。","small"));
+  panel.replaceChildren(
+    group("between",group("row",el("h2","通知与补读"),el("span","未读"),count),markAll),
+    el("p","重连后自动补读离线期间的通知。查看不会标记已读。已读状态由同一主体的已配对客户端共享。","small"),
+    ...(unread.length ? unread.map(noticeRow) : [el("p","暂无未读通知。","small")]),history);
+}
 function renderCommandCenter(model) {
   show("commandTab",!!model);
+  renderNotices(model);
   const queryBox = $("commandQuery"), select = $("commandJob");
   show("commandEmpty",!!model && !state.items.length);
   show("commandDesk",!!model && state.items.length > 0);

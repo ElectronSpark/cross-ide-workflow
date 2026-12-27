@@ -40,7 +40,7 @@ function noDispatch(state, pilot) {
 async function fits(page) {
   const overflow = await page.evaluate(() => {
     const elements = document.querySelectorAll(
-      'html, #commandCenter, #approvalActive, [data-request], #teamDialog[open], #teamFields, [data-ballot]');
+      'html, #commandCenter, #approvalActive, [data-request], #teamDialog[open], #teamFields, [data-ballot], #noticePanel, [data-notice]');
     return [...elements].filter(e => e.clientWidth && e.scrollWidth > e.clientWidth + 1)
       .map(e => [e.id || e.tagName, e.clientWidth, e.scrollWidth]);
   });
@@ -62,6 +62,9 @@ async function client(browser, origin, post, width, faults) {
       if (r.method() === 'POST' && url.pathname === '/api/pair') return route.continue();
       if (r.method() === 'POST' && url.pathname === '/api/team') {
         const { area, body } = r.postDataJSON();
+        if (area === 'command_center' && body.op === 'read' && Array.isArray(body.ids) &&
+            body.ids.length && body.ids.every(id => Number.isSafeInteger(id) && id > 0))
+          return route.continue();
         if (area === 'command_center' && body.op === 'ballot' &&
             body.answers.every(a => ['reject', 'defer', 'explain'].includes(a.choice))) {
           if (context.waitForDesktop) await context.waitForDesktop;
@@ -99,6 +102,87 @@ async function select(page, id, choice, reason) {
   await page.locator('#team-reason-' + id).fill(reason);
   assert(await page.locator('#team-limit-' + id).isDisabled());
   assert(await page.locator('#team-minutes-' + id).isDisabled());
+}
+
+async function noticeState(page, model) {
+  await page.locator('#noticePanel').waitFor();
+  await page.waitForFunction(n => document.getElementById('noticeUnread')?.textContent.trim() === String(n),
+    model.unread);
+  const rows = await page.locator('#noticePanel [data-notice]').evaluateAll(nodes =>
+    nodes.map(e => [Number(e.dataset.notice), e.dataset.read]));
+  const byId = (a, b) => a[0] - b[0];
+  assert.deepEqual(rows.sort(byId), model.notices.map(n => [n.id, String(n.read)]).sort(byId));
+  assert.equal(await page.locator('#noticeRead').isVisible(), model.unread > 0);
+}
+
+async function acknowledge(page, endpoint, notices) {
+  await page.locator('#noticeRead').click();
+  const [reply] = await Promise.all([
+    page.waitForResponse(endpoint), page.locator('#teamSubmit').click(),
+  ]);
+  assert.equal(reply.status(), 200);
+  const {body} = reply.request().postDataJSON();
+  assert.equal(body.op, 'read');
+  assert.deepEqual(body.ids.sort((a, b) => a - b), notices.map(n => n.id).sort((a, b) => a - b));
+  assert.equal((await reply.json()).result.marked, notices.length);
+  await page.locator('#teamDialog').waitFor({state:'hidden'});
+}
+
+async function offlineNotices(desktop, phone, endpoint, call, first) {
+  const model = async () => (await call('status')).team.command_center;
+  const initial = await model();
+  assert.equal(initial.notices.filter(n => n.kind === 'request').length, 2);
+  assert.equal(initial.notices.filter(n => n.kind === 'answer').length, 2);
+  assert.equal(initial.unread, initial.notices.length);
+  await noticeState(desktop, initial);
+  await noticeState(phone, initial);
+
+  await phone.context().setOffline(true);
+  await phone.locator('#refresh').click();
+  await phone.locator('#network').waitFor();
+  await acknowledge(desktop, endpoint, initial.notices);
+  const cleared = await model();
+  assert.equal(cleared.unread, 0);
+  assert(cleared.notices.every(n => n.read));
+  await noticeState(desktop, cleared);
+
+  // Only an explanation is added while the narrow client has no connection.
+  await desktop.locator('#approvalBallot').click();
+  await select(desktop, first, 'explain', '断线期间补充依据，原裁定保持不变');
+  const [reply] = await Promise.all([
+    desktop.waitForResponse(endpoint), desktop.locator('#teamSubmit').click(),
+  ]);
+  assert.equal(reply.status(), 200);
+  await desktop.locator('#teamDialog').waitFor({state:'hidden'});
+  const updated = await model();
+  const fresh = updated.notices.filter(n => !n.read);
+  assert.equal(updated.unread, 1);
+  assert.equal(updated.notices.length, initial.notices.length + 1);
+  assert.equal(fresh.length, 1);
+  assert.equal(fresh[0].kind, 'answer');
+  assert.equal(fresh[0].source, updated.answers.at(-1).id);
+  assert(!initial.notices.some(n => n.id === fresh[0].id));
+  await noticeState(desktop, updated);
+  assert.equal(await phone.locator('#noticeUnread').textContent(), String(initial.unread));
+  assert.equal(await phone.locator('[data-notice="' + fresh[0].id + '"]').count(), 0);
+
+  await phone.context().setOffline(false);
+  await phone.locator('#refresh').click();
+  await phone.locator('#network').waitFor({state:'hidden'});
+  await noticeState(phone, updated);
+  assert.match(await phone.locator('[data-notice="' + fresh[0].id + '"]').innerText(), /补充说明/);
+  assert.equal((await model()).unread, 1);
+  await fits(phone);
+  await acknowledge(phone, endpoint, fresh);
+  const settled = await model();
+  assert.equal(settled.unread, 0);
+  assert.equal(settled.notices.length, updated.notices.length);
+  assert(settled.notices.every(n => n.read));
+  await noticeState(phone, settled);
+  await noticeState(desktop, settled);
+  await phone.locator('#noticeHistory summary').click();
+  assert.equal(await phone.locator('#noticeHistory [data-read="true"]:visible').count(), settled.notices.length);
+  await fits(phone);
 }
 
 async function exercise(browser, origin, post, ids) {
@@ -142,6 +226,7 @@ async function exercise(browser, origin, post, ids) {
   assert.match(await phone.locator('#approvalActive').innerText(), /本轮不执行甲项/);
   assert.match(await phone.locator('#approvalActive').innerText(), /乙项待补齐依据/);
   await fits(phone);
+  await offlineNotices(desktop, phone, endpoint, post, first);
   assert.deepEqual(faults, []);
 }
 
@@ -196,7 +281,7 @@ async function main() {
     const after = await call('status');
     noDispatch(after, pilot);
     assert.deepEqual(after.team.command_center.answers.map(a => [a.request, a.choice]),
-      [[rows[0].id, 'reject'], [rows[1].id, 'defer']]);
+      [[rows[0].id, 'reject'], [rows[1].id, 'defer'], [rows[0].id, 'explain']]);
   } finally {
     try {
       await browser?.close();
@@ -218,7 +303,7 @@ async function main() {
       }
     }
   }
-  console.log('S76 UI passed. Two paired clients, mixed answers, stale HTTP 409, 360px, zero dispatches.');
+  console.log('S76 UI passed. Mixed answers, stale HTTP 409, offline catch-up, shared read state, 360px, zero dispatches.');
 }
 
 main().catch(error => {

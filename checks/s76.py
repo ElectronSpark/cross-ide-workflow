@@ -72,6 +72,15 @@ def check(p):
     assert [r['choice'] for r in center(p)['answers']]==[r['choice'] for r in answers]
     assert not p.status()['team']['gateway']['codex']['used']
     print('D: four different answers, fifth unchanged, atomic failure, conflict and replay')
+    notices=center(p)['notices']
+    assert len(notices)==9 and center(p)['unread']==9
+    post(p,'read',409,4,ids=[1])
+    post(p,'read',409,ids=[1,10])
+    read=request(p,'command_center','read',ids=[1,1,2])
+    assert p.call('team',read)['result']['marked']==2
+    version=p.status()['team']['version']
+    assert post(p,'read',ids=[1,2])['unchanged']
+    assert p.status()['team']['version']==version and center(p)['unread']==7
     old=center(p)['turns']
     p.action('stop')
     assert p.p.wait(15)==0
@@ -80,6 +89,11 @@ def check(p):
     current=[r for r in center(p)['requests'] if r['active']]
     assert len(current)==5 and not {r['key'] for r in rows}.intersection(r['key'] for r in current)
     post(p,'ballot',409,answers=answers)
+    assert p.call('team',read)['result']=={'replay':True}
+    assert center(p)['unread']==12 and center(p)['notices'][0]['read']
+    post(p,'read',ids=[n['id'] for n in notices])
+    assert center(p)['unread']==5
+    print('F: offline backlog, duplicate reads, restart, stale selection, no extra dispatch')
     print('B: stable requests, pause, separate scopes, no dispatch, restart invalidates old applications')
     print('A: rights, scoped history, read-only answer, replay, command, analysis, restart')
     p.action('stop')

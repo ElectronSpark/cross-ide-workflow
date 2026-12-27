@@ -2,6 +2,7 @@
 use super::*;
 mod ballot;
 mod needs;
+mod notices;
 mod permits;
 pub(super) fn before_dispatch(tx: &mut dyn Tx, epoch: &str) -> Result<bool, Error> {
     permits::before_dispatch(tx, epoch)
@@ -45,6 +46,10 @@ struct Center {
     answers: Vec<Value>,
     #[serde(default)]
     permits: Vec<Value>,
+    #[serde(default)]
+    notices: Vec<Value>,
+    #[serde(default)]
+    seen: Vec<u64>,
     #[serde(flatten)]
     extra: std::collections::BTreeMap<String, Value>,
 }
@@ -91,6 +96,9 @@ pub(super) fn check_call(bytes: &[u8]) -> R<()> {
             until: u64,
             evidence: String,
         },
+        Read {
+            ids: Vec<u64>,
+        },
         Withdraw {
             evidence: String,
         },
@@ -122,9 +130,10 @@ fn load(tx: &dyn Tx) -> Result<Center, Error> {
 
 pub(super) fn view(tx: &dyn Tx, _s: &Office, _epoch: &str) -> Result<Value, Error> {
     let center = load(tx)?;
+    let (notices, unread) = notices::project(&center);
     let (requests, bundles) = routing::project(&center, &team::decisions(tx)?);
     Ok(
-        json!({"turns":center.turns,"requests":requests,"bundles":bundles,"answers":center.answers,"permits":center.permits}),
+        json!({"turns":center.turns,"requests":requests,"bundles":bundles,"answers":center.answers,"permits":center.permits,"notices":notices,"unread":unread}),
     )
 }
 
@@ -132,7 +141,8 @@ pub(super) fn observe(db: &SqliteLedger, epoch: &str) -> R<()> {
     db.transact(|tx| {
         let mut s = Office::get(tx)?;
         let mut c = load(tx)?;
-        if needs::refresh(&mut c, &s, epoch) {
+        let changed = needs::refresh(&mut c, &s, epoch);
+        if notices::sync(&mut c, &s) || changed {
             tx.put(
                 "office",
                 "command_center",
@@ -265,11 +275,13 @@ pub(super) fn apply(
         Some("activate" | "narrow" | "withdraw" | "codex_budget" | "codex_stop") => {
             permits::change(&mut c, s, &team::decisions(tx)?, b, epoch)
         }
+        Some("read") => notices::confirm(&mut c, b),
         Some("ballot") => ballot::record(&mut c, &team::decisions(tx)?, b, epoch),
         Some("reference") => routing::bind(&mut c, &team::decisions(tx)?, b),
         _ => converse(&mut c, s, b, epoch),
     };
-    if reply.is_ok() {
+    if reply.as_ref().is_ok_and(|v| v["unchanged"] != true) {
+        notices::sync(&mut c, s);
         save(tx, &c)?;
     }
     Ok(reply)
