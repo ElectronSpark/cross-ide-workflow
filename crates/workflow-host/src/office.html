@@ -1691,7 +1691,60 @@ function commandTurn(turn,orders) {
   }
   return row;
 }
-function renderCommandExtras(model) {}
+function renderCommandExtras(model) {
+  const center = $("approvalCenter");
+  const requests = model.requests;
+  center.hidden = !Array.isArray(requests);
+  if (center.hidden) {
+    center.replaceChildren();
+    return;
+  }
+  const kinds = {
+    dispatch:["派发核准","主控在「入口与通道」核对目标、订阅、次数与期限。核准前继续等待，停令和前置条件仍有效。"],
+    reconcile:["原操作待核","请沿原工单核对在途、预扣和回件。查清前保留占用，不能在此放行或补派。"],
+    external:["原平台确认","请在原平台或账号入口完成确认，再沿原单核对结果。工作台不能代为放行。"],
+    revise:["修订与补证","请在原工单核对阻塞或退回依据，补齐证据后再判断能否重试。"]
+  };
+  const phases = {work:"制作",check:"自检",review:"独验"};
+  const orders = new Map(state.items.map(item => [item.id,item]));
+  function requestRow(request) {
+    const [kind,next] = Object.hasOwn(kinds,request.kind) ? kinds[request.kind] :
+      ["待核对","请沿原工单核对处理条件。"];
+    const phase = Object.hasOwn(phases,request.phase) ? phases[request.phase] : request.phase;
+    const row = record(
+      group("between",group("row",el("strong","申请 #"+request.id+" · "+kind),
+        request.active ? badge("阻塞中","warn") : badge("历史 · 非当前申请")),
+        el("time",format(request.created))),
+      el("h3",request.title),
+      fieldList(["来源","目标 #"+request.group+" · 工单 #"+request.job],
+        ["原操作",phase+" · 第 "+request.attempt+" 次 · "+(request.run ? "#"+request.run : "尚无操作号")],
+        ["原因",request.reason],["影响工单",ids(request.affected)],
+        ["下一步",request.active ? next : "仅供追溯。当前条件请查原单，历史记录不代表已获准。"],
+        ["申请摘要",request.key]));
+    row.dataset.request = request.id;
+    const order = orders.get(request.job);
+    if (order) {
+      const open = el("button","查看原工单 #"+order.id);
+      open.onclick = () => jumpToOrder(order);
+      row.append(toolsRow(open));
+    } else row.append(el("p","未找到原工单，请先核对原号。","small"));
+    return row;
+  }
+  const active = requests.filter(request => request.active);
+  const past = requests.filter(request => !request.active).reverse();
+  const pending = group("panel padded stack",
+    group("between",el("h2","当前申请"),badge(active.length ? active.length+" 项阻塞" : "暂无申请",active.length ? "warn" : "")));
+  pending.id = "approvalActive";
+  if (active.length) pending.append(...active.map(requestRow));
+  else pending.append(el("p","当前没有申请造成的阻塞。是否可以续领仍以原工单和通道状态为准。","small"));
+  const history = el("details",null,"panel padded revision");
+  history.id = "approvalHistory";
+  history.open = !!$("approvalHistory")?.open;
+  history.append(el("summary","历史申请 · "+past.length+" 项"));
+  if (past.length) history.append(group("fragment stack",...past.map(requestRow)));
+  else history.append(el("p","暂无历史申请。","small"));
+  center.replaceChildren(pending,history);
+}
 function renderCommandCenter(model) {
   show("commandTab",!!model);
   const queryBox = $("commandQuery"), select = $("commandJob");

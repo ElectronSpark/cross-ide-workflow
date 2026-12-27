@@ -1,5 +1,6 @@
 //! Ticket-scoped conversation. Only an explicit conversion may enqueue work.
 use super::*;
+mod needs;
 
 fn query_kind(text: &str) -> &'static str {
     if ["阻塞", "为什么", "卡", "权限", "授权"]
@@ -30,6 +31,8 @@ fn query_kind(text: &str) -> &'static str {
 #[derive(Default, Serialize, Deserialize)]
 struct Center {
     turns: Vec<Value>,
+    #[serde(default)]
+    requests: Vec<Value>,
     #[serde(flatten)]
     extra: std::collections::BTreeMap<String, Value>,
 }
@@ -43,7 +46,24 @@ fn load(tx: &dyn Tx) -> Result<Center, Error> {
 
 pub(super) fn view(tx: &dyn Tx, _s: &Office, _epoch: &str) -> Result<Value, Error> {
     let center = load(tx)?;
-    Ok(json!({"turns":center.turns}))
+    Ok(json!({"turns":center.turns,"requests":center.requests}))
+}
+
+pub(super) fn observe(db: &SqliteLedger, epoch: &str) -> R<()> {
+    db.transact(|tx| {
+        let mut s = Office::get(tx)?;
+        let mut c = load(tx)?;
+        if needs::refresh(&mut c, &s, epoch) {
+            tx.put(
+                "office",
+                "command_center",
+                serde_json::to_vec(&c).map_err(|_| Error::InvalidData)?,
+            )?;
+            s.put(tx)?;
+        }
+        Ok(())
+    })
+    .map_err(err)
 }
 
 fn field(b: &Value, key: &str, limit: usize) -> R<String> {

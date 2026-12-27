@@ -20,6 +20,9 @@ def check(p):
     assert not center(p)['turns']
     assert len(p.status()['team']['portfolio']['rows'])>=21
     p.action('new',title='test brand',detail='rename ONLY')
+    first,=center(p)['requests']
+    assert first['active'] and first['kind']=='dispatch' and first['affected']==[1]
+    assert center(p)['requests']==[first] and not p.status()['team']['gateway']['codex']['used']
     p.issue(4)
     assert 'command_center' not in p.view(4)
     post(p,'ask',409,4,job=1,text='progress')
@@ -32,6 +35,7 @@ def check(p):
     assert 'rename ONLY' in center(p)['turns'][-1]['answer']
     assert len(p.status()['items'])==1
     p.action('pause')
+    assert not any(r['active'] for r in center(p)['requests'])
     post(p,'task',409,job=1,text='run',title='new')
     p.action('resume')
     post(p,'analysis',job=1,text='compare')
@@ -41,11 +45,14 @@ def check(p):
     post(p,'task',job=1,text='fresh goal',title='goal')
     assert len(p.status()['items'])==3 and center(p)['turns'][-1]['linked']==3
     assert not p.status()['team']['gateway']['codex']['used']
+    rows=center(p)['requests']
+    assert len(rows)==3 and rows[0]==first and len({r['key'] for r in rows})==3
     old=center(p)['turns']
     p.action('stop')
     assert p.p.wait(15)==0
     p.start()
-    assert center(p)['turns']==old
+    assert center(p)['turns']==old and center(p)['requests']==rows
+    print('B: stable requests, pause, separate scopes, no dispatch, reopened without duplication')
     print('A: rights, scoped history, read-only answer, replay, command, analysis, restart')
     p.action('stop')
     assert p.p.wait(15)==0

@@ -155,6 +155,7 @@ pub(super) fn drive(
         return Ok(None);
     }
     engine::pump_epoch(home, cfg, db, epoch)?;
+    command_center::observe(db, epoch)?;
     let s = Office::snapshot(db)?;
     let j = s.items.iter().find(|j| j.state != "done");
     let ready = j.is_some_and(|job| s.native.ready_for(epoch, job.group));
