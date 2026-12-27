@@ -123,10 +123,20 @@ async function measure(p, zoom = 1, covered = false) {
   await settled(p);
   return p.locator('.label').evaluate((el, tolerance) => {
     const r = el.getBoundingClientRect();
-    const visible = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === el;
-    const clipped = el.scrollWidth > el.clientWidth + tolerance || el.scrollHeight > el.clientHeight + tolerance
-      || r.left < -tolerance || r.right > innerWidth + tolerance || r.bottom > innerHeight + tolerance;
-    return { clipped, covered: !visible, pass: visible && !clipped };
+    const empty = r.width <= 0 || r.height <= 0;
+    const outside = r.top < 0 || r.left < 0 || r.right > innerWidth || r.bottom > innerHeight;
+    const clipped = empty || outside || el.scrollWidth > el.clientWidth + tolerance ||
+      el.scrollHeight > el.clientHeight + tolerance;
+    // Sample corners, edges and interior. Hit testing cannot guarantee pixel-level visibility.
+    const axis = (start, length) => {
+      const inset = Math.min(0.5, length / 2);
+      return [inset, length / 4, length / 2, length * 3 / 4, length - inset].map(n => start + n);
+    };
+    const xs = axis(r.left, r.width), ys = axis(r.top, r.height);
+    const hit = (x, y) => el.contains(document.elementFromPoint(x, y));
+    const center = !empty && hit(xs[2], ys[2]);
+    const covered = !empty && !outside && xs.some(x => ys.some(y => !hit(x, y)));
+    return { clipped, covered, empty, outside, center, top: r.top, pass: !clipped && !covered };
   }, plan.tolerance);
 }
 
@@ -236,13 +246,64 @@ async function windows(cross) {
 }
 
 async function visual() {
+  const bounds = [];
+  for (const viewport of [narrow, wide]) {
+    for (const zoom of plan.zoom) bounds.push(await boundaryCases(viewport, zoom));
+  }
   const probe = await repairProof(plan.zoom);
   stage = 'K2';
   const normal = await windows(false), mixed = await windows(true);
   return { zoom: plan.zoom, widths: [narrow.width, wide.width], clipped: probe.red.filter(v => !v).length,
-    covered: probe.controls.filter(v => !v).length, normal, mixed };
+    covered: probe.controls.filter(v => !v).length, normal, mixed, bounds };
 }
 
+async function boundaryCases(viewport, zoom) {
+  return fresh(layoutHTML(good), async page => {
+    const sample = async fault => {
+      await page.evaluate(({ fault, zoom }) => {
+        document.documentElement.style.zoom = zoom;
+        const label = document.querySelector('.label');
+        label.style.removeProperty('transform');
+        document.querySelector('#obstacle')?.remove();
+        const r = label.getBoundingClientRect();
+        if (fault === 'flush' || fault === 'above') {
+          const dy = -r.top / zoom - (fault === 'above' ? 4 : 0);
+          label.style.transform = 'translateY(' + dy + 'px)';
+        } else if (fault === 'zeroWidth' || fault === 'zeroHeight') {
+          label.style.transform = fault === 'zeroWidth' ? 'scaleX(0)' : 'scaleY(0)';
+        } else {
+          // Only the midpoint of one edge is covered. The center and corners stay clear.
+          const x = fault === 'left' ? r.left / zoom : fault === 'right' ? r.right / zoom - 8 :
+            (r.left + r.width / 2) / zoom - 4;
+          const y = fault === 'top' ? r.top / zoom : fault === 'bottom' ? r.bottom / zoom - 8 :
+            (r.top + r.height / 2) / zoom - 4;
+          const box = document.createElement('div');
+          box.id = 'obstacle';
+          box.style.cssText = 'position:fixed;background:black;z-index:9;width:8px;height:8px';
+          box.style.left = x + 'px';
+          box.style.top = y + 'px';
+          document.body.append(box);
+        }
+      }, { fault, zoom });
+      return measure(page, zoom);
+    };
+    const flush = await sample('flush');
+    const above = await sample('above');
+    const zeroWidth = await sample('zeroWidth');
+    const zeroHeight = await sample('zeroHeight');
+    const edges = {};
+    for (const side of ['left', 'right', 'top', 'bottom']) {
+      const result = await sample(side);
+      edges[side] = result.center && result.covered && !result.clipped && !result.pass;
+    }
+    ensure(flush.pass && flush.top === 0, 'flush-top');
+    ensure(above.center && above.top < 0 && above.outside && !above.pass, 'above-viewport');
+    ensure(zeroWidth.empty && !zeroWidth.pass && zeroHeight.empty && !zeroHeight.pass, 'empty-box');
+    ensure(Object.values(edges).every(Boolean), 'edge-obstacle');
+    return { width: viewport.width, zoom, flush: flush.pass, above: !above.pass,
+      zeroWidth: !zeroWidth.pass, zeroHeight: !zeroHeight.pass, edges };
+  }, { viewport });
+}
 
 const picker = html('<button>Refresh</button><button>Filter</button><button>Back</button>' +
     '<output>selected</output>', function () {
@@ -469,7 +530,7 @@ async function incidents() {
 
 async function diagnose() {
   const checks = {}, evidence = {};
-  const matrix = { K4: exportsCheck, K5: privacy, K1: actions, K2: visual, K3: explore, K6: incidents };
+  const matrix = { K1: actions, K2: visual, K3: explore, K4: exportsCheck, K5: privacy, K6: incidents };
   for (const [name, run] of Object.entries(matrix)) {
     stage = name;
     evidence[name] = await run();
