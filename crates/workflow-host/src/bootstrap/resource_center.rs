@@ -1,5 +1,6 @@
 //! Resource declarations. Real execution still requires the bound gateway and its seat.
 use super::*;
+mod grants;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn valid_pool(name: &str) -> bool {
@@ -38,6 +39,7 @@ impl Pool {
 struct Center {
     pools: BTreeMap<String, Pool>,
     events: Vec<Value>,
+    grants: Vec<grants::Grant>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
 }
@@ -45,6 +47,13 @@ struct Center {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Change {
+    Grant {
+        scope: grants::Scope,
+    },
+    Revoke {
+        id: u64,
+        reason: String,
+    },
     Register {
         name: String,
         #[serde(default)]
@@ -138,8 +147,10 @@ impl Center {
         self.pools.insert(name.clone(), p);
         Ok(json!({"pool":name,"generation":1}))
     }
-    fn edit(&mut self, change: Change, _s: &Office, pilot: bool) -> R<Value> {
+    fn edit(&mut self, change: Change, s: &Office, pilot: bool, epoch: &str) -> R<Value> {
         match change {
+            Change::Grant { scope } => self.grant(s, scope, epoch),
+            Change::Revoke { id, reason } => self.revoke(id, reason),
             Change::Register {
                 name,
                 aliases,
@@ -206,7 +217,7 @@ impl Center {
         let head = s.items.iter().find(|j| j.state != "done").map(|j| j.group);
         let gate = s.native.view(epoch, s.paused, head);
         json!({"project":PROJECT,"seat":{"name":SEAT,"capacity":1,"pending":gate["pending"]},
-          "pools":pools,"events":self.events,"version":self.events.len()})
+          "pools":pools,"grants":self.grant_rows(epoch,at),"events":self.events,"version":self.events.len()})
     }
 }
 
@@ -219,10 +230,11 @@ pub(super) fn apply(
     s: &Office,
     b: &Value,
     pilot: bool,
+    epoch: &str,
 ) -> Result<R<Value>, Error> {
     let mut c = Center::load(tx)?;
     let change = serde_json::from_value(b.clone()).map_err(|_| Error::InvalidData)?;
-    let result = c.edit(change, s, pilot);
+    let result = c.edit(change, s, pilot, epoch);
     if let Ok(detail) = &result {
         c.event(b["op"].as_str().ok_or(Error::InvalidData)?, detail);
         c.save(tx)?;

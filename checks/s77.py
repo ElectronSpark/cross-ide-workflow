@@ -51,6 +51,32 @@ def catalog(p):
     print('A: canonical identity, role, stale version, collisions, duplicate, cold open')
 
 
+def grant(p, name, jobs, want=200, **extras):
+    spec=dict(pool=name,generation=1,jobs=jobs,phases=['work'],actions=['use'],units=1,
+              until=int(time.time())+600,delegate=False,evidence='isolated mandate')
+    return send(p,'grant',want,scope={**spec,**extras})
+
+
+def delegation(p):
+    p.action('new',title='A',detail='S7-A1')
+    p.action('new',title='B',detail='S7-A2')
+    send(p,'register',**pool('builder',3,aliases=['compile']))
+    at=int(time.time())+800
+    grant(p,'builder',[1,2],units=3,until=at,delegate=True)
+    grant(p,'compile',[1],parent=1,units=2)
+    for change in [dict(units=2),dict(actions=['write']),dict(until=at+1),dict(generation=2)]:
+        grant(p,'builder',[2],409,parent=1,**change)
+    grant(p,'builder',[2],parent=1)
+    assert [g['remaining'] for g in model(p)['grants']]==[0,2,1]
+    send(p,'revoke',id=1,reason='stop')
+    assert not any(g['valid'] for g in model(p)['grants'])
+    grant(p,'builder',[1])
+    p.action('stop')
+    assert p.p.wait(15)==0
+    p.start()
+    assert not any(g['valid'] for g in model(p)['grants']) and not calls(p)
+    print('B: shared parent budget, no widening, cascading revoke and no carryover')
+
 # scenarios
 
 
@@ -58,5 +84,5 @@ if __name__=='__main__':
     exe,fixture=(Path(s).resolve(strict=True) for s in sys.argv[1:])
     if not __debug__ or exe==fixture or MARKER.encode('ascii') not in fixture.read_bytes():
         raise SystemExit('Requires checks/s7_fixture.rs and assertions')
-    for example in [catalog]:
+    for example in [catalog,delegation]:
         trial(exe,fixture,sha256(exe.read_bytes()).hexdigest(),example)

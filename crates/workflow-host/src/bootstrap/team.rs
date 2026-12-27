@@ -502,7 +502,7 @@ fn handle(
                 "portfolio" => portfolio::apply(tx, &s, &cmd.body)?,
                 "design" => design::apply(tx, &mut s, &cmd.body)?,
                 "command_center" => command_center::apply(tx, &mut s, &cmd.body, epoch)?,
-                "resource_center" => resource_center::apply(tx, &s, &cmd.body, pilot)?,
+                "resource_center" => resource_center::apply(tx, &s, &cmd.body, pilot, epoch)?,
                 "gateway" => command_center::apply(tx, &mut s, &cmd.body, epoch)?,
                 "routes" if pilot => t.routes.apply(actor, &cmd.body, now(), epoch, s.paused),
                 "inbox" => t.inbox.apply(actor, &cmd.body, now()),
