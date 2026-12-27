@@ -1,6 +1,7 @@
 //! 离线装配点。冷启动与业务事件可触发接续，没有常驻服务、真实身份或定时器。
 pub mod driver;
 pub mod integration;
+pub mod remediation;
 use workflow_adapters::{Endpoint, Ide};
 use workflow_application::domain::{review::ContextId, work::ActorId};
 use workflow_application::{Caller, Error, Project, Service};

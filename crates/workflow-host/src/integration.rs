@@ -1,5 +1,5 @@
 //! S5b exercise. All input, approvals and worktrees belong to a disposable fixture.
-mod git;
+pub(crate) mod git;
 mod release;
 use git::Repository;
 use std::collections::{BTreeMap, BTreeSet};

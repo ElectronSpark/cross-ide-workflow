@@ -18,6 +18,9 @@
 | [s5d](s5d-acceptance.md) | E1–E3、E5、I6 | SQLite 冻结交权、跨进程故障恢复与兼容回退。正式宿主未热切换 |
 | [s6a](s6a-acceptance.md) | J1–J6 | 五级策略、事件去重、资源争用与失联恢复。桌面占用由夹具模拟 |
 | [s6b](s6b-acceptance.md) | K1–K6 | 无头浏览器复现、真实下载语义比对与间歇故障归并 |
+| [s6c](s6c-acceptance.md) | L1–L6 | 无头 CSS 回归与临时 Git 合入、复发、回退。导出语义变更保留待批 |
+
+[跨阶段复核和实际派单](lab-checks.md) · [实际评审页的宽窄视口导出验证](gui-export.md)
 
 ## 延期待办
 

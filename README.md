@@ -6,6 +6,8 @@ A local Rust and SQLite workbench for AI agent handoffs, independent review and 
 
 ## 隔离演练
 
+`workflow-lab` 支持 `s5a` 到 `s5d` 和 `s6a` 到 `s6c`。例如运行 `s5a` 可以观察两个工程竞争同一席位，以及断线恢复后怎样核销重复回执。Git 演练需要本机 Git。最后两个阶段还需 Node.js、可由 Node 解析的 Playwright 和本机浏览器，已完整验证 Chrome。参阅[实际结果与开放边界](docs/design/lab-checks.md)。
+
 在仓库根目录执行下方命令。实验入口只使用合成数据或一次性目录，失败返回非零状态。各阶段的开放范围和未验项见[路线图](docs/design/roadmap.md)。
 
 ~~~powershell

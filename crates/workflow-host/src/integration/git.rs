@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
 
-pub(super) struct Repository {
+pub(crate) struct Repository {
     root: TempDir,
     next: usize,
     pending: Option<Operation>,
@@ -46,7 +46,7 @@ fn private_temp(parent: &Path) -> Check<()> {
 }
 
 impl Repository {
-    pub(super) fn new(branch: &str) -> Check<Self> {
+    pub(crate) fn new(branch: &str) -> Check<Self> {
         let temp = std::env::temp_dir();
         private_temp(&temp)?;
         let root = tempfile::Builder::new()
@@ -142,12 +142,22 @@ impl Repository {
             .map_err(|err| err.to_string())
     }
 
-    pub(super) fn run(&self, args: &[&str]) -> Check<String> {
+    pub(crate) fn run(&self, args: &[&str]) -> Check<String> {
         self.git(&self.source(), args)
     }
 
-    pub(super) fn oid(&self, name: &str) -> Check<String> {
+    pub(crate) fn oid(&self, name: &str) -> Check<String> {
         self.run(&["rev-parse", "--verify", name])
+    }
+
+    pub(crate) fn blob(&self, commit: &str, name: &str) -> Check<Vec<u8>> {
+        let blob = self.invoke(
+            &self.source(),
+            &["cat-file", "blob", &format!("{commit}:{name}")],
+            None,
+        )?;
+        require(blob.status.success(), "cannot read frozen blob")?;
+        Ok(blob.stdout)
     }
 
     fn checkout(&mut self, base: &str) -> Check<PathBuf> {
@@ -157,7 +167,11 @@ impl Repository {
         Ok(self.root.path().join(format!("tree-{}", self.next)))
     }
 
-    pub(super) fn edit(&mut self, base: &str, name: &str, text: &str) -> Check<(PathBuf, String)> {
+    pub(crate) fn edit(&mut self, base: &str, name: &str, text: &str) -> Check<(PathBuf, String)> {
+        require(
+            matches!(name, "left" | "right" | "adjacent" | "later" | "label.css"),
+            "unexpected path",
+        )?;
         let dir = self.checkout(base)?;
         fs::write(dir.join(name), text).map_err(io)?;
         self.git(&dir, &["add", "--", name])?;
@@ -166,7 +180,7 @@ impl Repository {
         Ok((dir, commit))
     }
 
-    pub(super) fn unchanged(&self, dir: &Path, commit: &str) -> Check<()> {
+    pub(crate) fn unchanged(&self, dir: &Path, commit: &str) -> Check<()> {
         require(
             self.git(dir, &["rev-parse", "HEAD"])? == commit
                 && self
@@ -178,7 +192,7 @@ impl Repository {
         // trailing newlines, against the frozen commit and never follow a worktree link.
         for name in self.run(&["ls-tree", "-r", "--name-only", commit])?.lines() {
             require(
-                matches!(name, "left" | "right" | "adjacent" | "later"),
+                matches!(name, "left" | "right" | "adjacent" | "later" | "label.css"),
                 "unexpected path",
             )?;
             let path = dir.join(name);
@@ -189,14 +203,8 @@ impl Repository {
                 use std::os::windows::fs::MetadataExt;
                 require(metadata.file_attributes() & 0x400 == 0, "workspace drift")?;
             }
-            let blob = self.invoke(
-                &self.source(),
-                &["cat-file", "blob", &format!("{commit}:{name}")],
-                None,
-            )?;
-            require(blob.status.success(), "cannot read frozen blob")?;
             require(
-                fs::read(path).map_err(io)? == blob.stdout,
+                fs::read(path).map_err(io)? == self.blob(commit, name)?,
                 "workspace drift",
             )?;
         }
@@ -213,7 +221,7 @@ impl Repository {
         Ok(read("left")? + read("right")?)
     }
 
-    pub(super) fn reverse(&mut self, head: &str, integrated: &str) -> Check<String> {
+    pub(crate) fn reverse(&mut self, head: &str, integrated: &str) -> Check<String> {
         self.run(&["merge-base", "--is-ancestor", integrated, head])?;
         let dir = self.checkout(head)?;
         self.git(&dir, &["revert", "--no-edit", integrated])?;
@@ -226,24 +234,9 @@ impl Repository {
         require(self.pending.is_none(), "reconcile first")?;
         require(!self.marker_exists(op.id)?, "already issued")?;
         let record = serde_json::to_string(op).map_err(|e| e.to_string())?;
-        let blob = Self::read(
-            self.invoke(
-                &self.source(),
-                &["hash-object", "-w", "--stdin"],
-                Some(&record),
-            )?,
-            "hash-object",
-        )?;
-        let tx = format!(
-            "start\nupdate {} {} {}\ncreate refs/workflow/receipts/{} {}\nprepare\ncommit\n",
-            op.goal.branch, op.after, op.before, op.id, blob
-        );
         self.pending = Some(op.clone());
-        let out = self.invoke(
-            &self.source(),
-            &["update-ref", "--stdin", "--no-deref"],
-            Some(&tx),
-        )?;
+        let out =
+            self.update_with_receipt(op.goal.branch, &op.before, &op.after, op.id, &record)?;
         if out.status.success() {
             return Ok(());
         }
@@ -257,7 +250,44 @@ impl Repository {
         ))
     }
 
-    pub(super) fn marker_exists(&self, id: u32) -> Check<bool> {
+    pub(crate) fn update_with_receipt(
+        &self,
+        branch: &str,
+        before: &str,
+        after: &str,
+        id: u32,
+        record: &str,
+    ) -> Check<Output> {
+        require(
+            branch.starts_with("refs/heads/")
+                && branch
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_/".contains(&b))
+                && [before, after].iter().all(|id| {
+                    matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
+                }),
+            "invalid reference transaction",
+        )?;
+        let blob = Self::read(
+            self.invoke(
+                &self.source(),
+                &["hash-object", "-w", "--stdin"],
+                Some(record),
+            )?,
+            "hash-object",
+        )?;
+        let tx = format!(
+            "start\nupdate {} {} {}\ncreate refs/workflow/receipts/{} {}\nprepare\ncommit\n",
+            branch, after, before, id, blob
+        );
+        self.invoke(
+            &self.source(),
+            &["update-ref", "--stdin", "--no-deref"],
+            Some(&tx),
+        )
+    }
+
+    pub(crate) fn marker_exists(&self, id: u32) -> Check<bool> {
         let name = format!("refs/workflow/receipts/{id}");
         let result = self.invoke(
             &self.source(),
