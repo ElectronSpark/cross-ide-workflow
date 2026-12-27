@@ -6,8 +6,9 @@ fn main() -> ExitCode {
     let run = match args.as_slice() {
         [phase] if phase == "s5a" => workflow_application::resources::exercise(),
         [phase] if phase == "s5b" => workflow_host::integration::exercise(),
+        [phase] if phase == "s5c" => workflow_store::relocation::exercise(),
         _ => {
-            eprintln!("usage: workflow-lab s5a|s5b");
+            eprintln!("usage: workflow-lab s5a|s5b|s5c");
             return ExitCode::from(2);
         }
     };

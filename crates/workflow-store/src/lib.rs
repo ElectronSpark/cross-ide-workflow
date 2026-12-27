@@ -7,3 +7,4 @@ mod sql;
 pub use disk::{Fault, SqliteLedger};
 pub use journal::Head;
 pub mod legacy;
+pub mod relocation;
