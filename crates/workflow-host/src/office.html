@@ -478,7 +478,7 @@ body:has(dialog[open]){overflow:hidden}
           </div>
         </section>
         <section class="panel padded stack" aria-labelledby="surfacesTitle">
-          <div class="between"><h2 id="surfacesTitle">本机入口</h2><span class="tag">S4b</span></div>
+          <div class="between"><h2 id="surfacesTitle">本机入口</h2><span class="tag">本机通道</span></div>
           <div class="stack" id="surfaces"></div>
           <div class="stack tight fragment">
             <h3>岗位只读接入</h3>
@@ -563,7 +563,7 @@ body:has(dialog[open]){overflow:hidden}
   </section>
 </main>
 <footer class="wrap between">
-  <span id="scope">本机单项目 · S4b</span>
+  <span id="scope">本机单项目</span>
   <span id="build" class="mono"></span>
 </footer>
 <dialog id="teamDialog" aria-labelledby="teamTitle" aria-describedby="teamIntro">
@@ -848,7 +848,7 @@ $("planSearch").oninput = () => renderPlan();
 function renderHost() {
   text("project","本机单项目 · "+state.project);
   $("project").title = state.project;
-  text("scope","本机单项目 · "+mode(state.mode)+(state.team?.gateway ? " · S4b" : state.team ? " · S4a" : " · S3.5"));
+  text("scope","本机单项目 · "+mode(state.mode)+(state.executor_seat ? " · 单执行席" : ""));
   text("build",state.version+" · "+state.build);
   notice("issue",state.issue ? "服务提示　"+state.issue : "");
   notice("pauseNotice",state.paused ? "项目已暂停派发。恢复后，排队的工单将按执行条件继续。" : "");
@@ -862,12 +862,20 @@ function renderHost() {
     ["版本",state.version],["构建",state.build],["进程号",state.pid],["启动时间",format(state.runtime)],
     ["项目目录",state.root],["基线",state.baseline],
     ["记录版本",String(state.revision)],["最近备份",state.last_backup || "暂无"]);
+  const seat = state.executor_seat;
+  if (seat) {
+    const disposition = {free:"空闲",held:"在途",uncertain:"原号待核",legacy:"旧版在途",conflict:"记录冲突，暂停操作"};
+    const label = (disposition[seat.state] || "待核") + " · " + seat.occupied + " / " + seat.capacity;
+    info.append(...fieldList(["Codex 逻辑席",label],["操作号",seat.run ?? "无"],
+      ["最近票号",seat.fence ?? "尚未签发"]).children);
+  }
   $("hostFacts").replaceChildren(...info.children);
   const logs = state.history.map(entry => group("record",el("time",format(entry.time)),el("p",entry.message)));
   $("history").replaceChildren(...(logs.length ? logs : [el("p","暂无操作记录","small")]));
 }
 function hasPendingWork() {
-  return state?.busy || state?.items.some(row => row.state === "uncertain");
+  return state?.busy || Boolean(state?.executor_seat?.occupied) ||
+    state?.team?.gateway?.codex?.pending != null || state?.items.some(row => row.state === "uncertain");
 }
 function connection() {
   const label = stopped ? "已停止" : restarting ? "重启中" : !online ? "未连接" :

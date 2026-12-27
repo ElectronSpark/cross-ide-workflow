@@ -13,6 +13,9 @@ use workflow_application::{
     },
     flow::{Lane, Preflight, Revision, Waiting},
 };
+mod seat;
+pub(super) use seat::executor_seat;
+
 struct Borrow<'a>(RefCell<&'a mut dyn Tx>);
 impl Ledger for Borrow<'_> {
     fn transact<T>(&self, op: impl FnOnce(&mut dyn Tx) -> Result<T, Error>) -> Result<T, Error> {
@@ -162,6 +165,7 @@ fn dispatch_checked(tx: &mut dyn Tx, idx: usize, gate: Option<&str>) -> E<Reques
     }
     j.run = next(&mut s).0;
     if let Some(epoch) = gate {
+        seat::reserve(tx, &s, &j)?;
         s.native.reserve(j.run, epoch)?;
     }
     let request = make_request(&j)?;
@@ -226,10 +230,9 @@ fn receive_classified(
     if !matches!(j.state.as_str(), "running" | "reviewing" | "uncertain") || j.run != f.run {
         return Err(Error::StaleVersion);
     }
-    s.native.settle(
-        j.run,
-        f.fault.is_empty() && !f.thread.is_empty() && !f.text.trim().is_empty(),
-    )?;
+    let valid = f.fault.is_empty() && !f.thread.is_empty() && !f.text.trim().is_empty();
+    seat::release(tx, &s, j.run, valid)?;
+    s.native.settle(j.run, valid)?;
     let task = TaskId(j.task);
     let app = Service::new(Borrow(RefCell::new(tx)));
     j.error.clear();

@@ -392,6 +392,7 @@ impl Runtime {
         let mut value = serde_json::to_value(&state).map_err(err)?;
         value.as_object_mut().ok_or("投影失败")?.remove("native");
         value["team"] = super::team::view(db, &state, &hash(token)[..24], cfg)?;
+        value["executor_seat"] = super::engine::executor_seat(db)?;
         value["token"] = json!(token);
         value["mode"] = json!(cfg.mode);
         value["project"] = json!(PROJECT);
@@ -849,6 +850,8 @@ mod tests {
         };
         let output = runtime.status(&cfg, &db, "token").unwrap();
         assert_eq!(output["busy"], true);
+        assert_eq!(output["executor_seat"]["state"], "conflict");
+        assert_eq!(output["executor_seat"]["occupied"], 1);
         assert_eq!(output["token"], "token");
         assert_eq!(output["last_backup"], old);
         assert_eq!(output["items"][0]["state"], "reviewing");

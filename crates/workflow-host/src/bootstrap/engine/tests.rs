@@ -97,7 +97,9 @@ fn send(db: &SqliteLedger, c: &Config, id: u64, op: &str, item: u64, n: u64) -> 
     command(Path::new("."),c,db,&serde_json::to_vec(&json!({"op":op,"request":format!("{id:036}"),"id":item,"attempt":n,"run":run,"title":"验证","detail":"约束\n- 甲\n- 乙","reason":"核对了具体依据"})).unwrap())
 }
 fn launch(db: &SqliteLedger, i: usize) -> Request {
-    db.transact(|tx| dispatch(tx, i)).unwrap()
+    grant_calls(db, "test");
+    db.transact(|tx| dispatch_checked(tx, i, Some("test")))
+        .unwrap()
 }
 fn finish(db: &SqliteLedger, i: usize, r: &Request, text: &str, thread: &str) {
     db.transact(|tx| {
@@ -255,4 +257,153 @@ fn distinct_repro_is_not_a_fifth_occurrence_of_another_failure() {
     assert_eq!(case_label("A | B | C\n补充甲"), case_label("a|b|c\n补充乙"));
     assert_ne!(case_label("a|b|c"), case_label("a|b|d"));
     assert_ne!(case_label("A"), case_label("B"));
+}
+
+fn grant_calls(db: &SqliteLedger, epoch: &str) {
+    db.transact(|tx| {
+        let mut s = Office::get(tx)?;
+        let channel = s.native.view(epoch, s.paused);
+        s.native
+            .apply(
+                &json!({
+                    "op":"codex_budget","version":channel["version"],"limit":4,
+                    "until":now()+600,"evidence":"离线夹具"
+                }),
+                epoch,
+                now(),
+            )
+            .unwrap();
+        s.put(tx)
+    })
+    .unwrap();
+}
+
+#[test]
+fn seat_is_atomic_with_budget_and_each_real_dispatch_phase() {
+    let (_temp, c, db) = setup();
+    send(&db, &c, 1, "new", 0, 0).unwrap();
+    let before = db.head().unwrap();
+    let free = executor_seat(&db).unwrap();
+    assert_eq!(free["state"], "free");
+    assert!(free["fence"].is_null());
+    assert!(
+        db.transact(|tx| dispatch_checked(tx, 0, Some("one")))
+            .is_err()
+    );
+    assert_eq!(db.head().unwrap(), before);
+    grant_calls(&db, "one");
+    let dispatch = |i| db.transact(|tx| dispatch_checked(tx, i, Some("one")));
+    let work = dispatch(0).unwrap();
+    let held = executor_seat(&db).unwrap();
+    assert_eq!(held["state"], "held");
+    assert_eq!(held["run"], work.run);
+    assert_eq!(held["fence"], 1);
+    assert!(dispatch(0).is_err());
+    assert!(dispatch(1).is_err());
+    assert!(
+        db.transact(|tx| workflow_application::resources::check_handover(tx))
+            .is_err()
+    );
+    finish(&db, 0, &work, "候选", "worker");
+    let check = dispatch(0).unwrap();
+    assert_eq!(executor_seat(&db).unwrap()["fence"], 2);
+    finish(&db, 0, &check, "CLEAN", "blind");
+    let review = dispatch(0).unwrap();
+    assert_eq!(executor_seat(&db).unwrap()["fence"], 3);
+    finish(&db, 0, &review, "PASS\n依据", "blind");
+    send(&db, &c, 2, "accept", 1, 1).unwrap();
+    let next = dispatch(1).unwrap();
+    assert_eq!(executor_seat(&db).unwrap()["fence"], 4);
+    let failure = ResultFile {
+        run: next.run,
+        fault: "失败".into(),
+        text: String::new(),
+        thread: String::new(),
+    };
+    db.transact(|tx| receive(tx, 1, &failure)).unwrap();
+    let after = db.head().unwrap();
+    assert!(db.transact(|tx| receive(tx, 1, &failure)).is_err());
+    assert_eq!(executor_seat(&db).unwrap()["state"], "free");
+    assert_eq!(db.head().unwrap(), after);
+    db.transact(|tx| workflow_application::resources::check_handover(tx))
+        .unwrap();
+}
+
+#[test]
+fn stale_epoch_keeps_seat_until_original_receipt_even_when_paused() {
+    let (temp, c, db) = setup();
+    let home = temp.path().join("pilot");
+    send(&db, &c, 1, "new", 0, 0).unwrap();
+    grant_calls(&db, "old");
+    let request = db
+        .transact(|tx| dispatch_checked(tx, 0, Some("old")))
+        .unwrap();
+    let dir = home.join("runs").join(request.run.to_string());
+    fs::create_dir(&dir).unwrap();
+    let receipt = json!({"run":request.run,"text":"候选","thread":"worker","fault":""});
+    save(
+        &dir.join("result.json"),
+        &serde_json::to_vec(&receipt).unwrap(),
+    )
+    .unwrap();
+    drop(db);
+    let db = open(&home).unwrap();
+    pump_epoch(&home, &c, &db, "new").unwrap();
+    let held = executor_seat(&db).unwrap();
+    assert_eq!(held["state"], "uncertain");
+    assert_eq!(held["run"], request.run);
+    let head = db.head().unwrap();
+    pump_epoch(&home, &c, &db, "new").unwrap();
+    assert_eq!(db.head().unwrap(), head);
+    send(&db, &c, 2, "pause", 0, 0).unwrap();
+    let recover = serde_json::to_vec(&json!({
+        "op":"recover","request":"c".repeat(36),"id":1,"attempt":1,
+        "run":request.run,"reason":"已核对"
+    }))
+    .unwrap();
+    command(&home, &c, &db, &recover).unwrap();
+    let after = db.head().unwrap();
+    command(&home, &c, &db, &recover).unwrap();
+    assert_eq!(db.head().unwrap(), after);
+    let free = executor_seat(&db).unwrap();
+    assert_eq!(free["state"], "free");
+    assert_eq!(free["fence"], 1);
+    assert_eq!(Office::snapshot(&db).unwrap().items[0].phase, "check");
+}
+
+#[test]
+fn legacy_run_can_settle_but_orphaned_new_seat_blocks_dispatch() {
+    let (temp, c, db) = setup();
+    send(&db, &c, 1, "new", 0, 0).unwrap();
+    grant_calls(&db, "one");
+    let old = db.transact(|tx| dispatch(tx, 0)).unwrap();
+    assert_eq!(executor_seat(&db).unwrap()["state"], "conflict");
+    db.transact(|tx| {
+        let mut s = Office::get(tx)?;
+        s.native.reserve(old.run, "one")?;
+        s.put(tx)
+    })
+    .unwrap();
+    assert_eq!(executor_seat(&db).unwrap()["state"], "legacy");
+    finish(&db, 0, &old, "候选", "worker");
+    let check = db
+        .transact(|tx| dispatch_checked(tx, 0, Some("one")))
+        .unwrap();
+    assert_eq!(executor_seat(&db).unwrap()["fence"], 1);
+    // 旧程序收取了新程序的在途操作，但不认识逻辑席，不能据此推定席位已释放。
+    db.transact(|tx| {
+        let mut s = Office::get(tx)?;
+        s.native.settle(check.run, true)?;
+        s.items[0].state = "queued".into();
+        s.put(tx)
+    })
+    .unwrap();
+    let before = db.head().unwrap();
+    assert_eq!(executor_seat(&db).unwrap()["state"], "conflict");
+    assert!(
+        db.transact(|tx| dispatch_checked(tx, 0, Some("one")))
+            .is_err()
+    );
+    backup(&db, &temp.path().join("pilot")).unwrap();
+    assert_eq!(db.head().unwrap(), before);
 }

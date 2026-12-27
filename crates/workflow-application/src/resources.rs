@@ -13,6 +13,51 @@ use std::collections::{BTreeMap, BTreeSet};
 
 type Result<T> = std::result::Result<T, String>;
 
+/// 只读核对单席逻辑池。旧库没有仲裁记录时不初始化或改变水位。
+/// 已有记录的池须有授票历史，未释放的票必须是该池的最后一张。
+pub fn logical_seat(
+    tx: &dyn crate::Tx,
+    pool: &str,
+) -> std::result::Result<Option<(Ticket, Phase)>, crate::Error> {
+    use crate::Error::InvalidData;
+    let Some(state) = crate::read::<Arbiter>(tx, "resources", "arbiter")? else {
+        return Ok(None);
+    };
+    if state.issuer != tx.lineage()
+        || state
+            .pools
+            .get(pool)
+            .is_none_or(|p| p.mode != Mode::Logical || p.capacity != 1)
+    {
+        return Err(InvalidData);
+    }
+    let mut latest: Option<(Ticket, Phase)> = None;
+    let mut active = None;
+    for (&id, job) in state.jobs.iter().filter(|(_, j)| j.demand(pool).is_some()) {
+        let Some(ticket) = job.ticket else {
+            if job.holds() {
+                return Err(InvalidData);
+            }
+            continue;
+        };
+        if ticket.issuer != state.issuer
+            || ticket.job != id
+            || ticket.fence > state.fence
+            || (job.holds() && active.replace(ticket).is_some())
+        {
+            return Err(InvalidData);
+        }
+        if latest.is_none_or(|(t, _)| t.fence < ticket.fence) {
+            latest = Some((ticket, job.phase));
+        }
+    }
+    let last = latest.ok_or(InvalidData)?;
+    if active.is_some_and(|ticket| ticket != last.0) {
+        return Err(InvalidData);
+    }
+    Ok(Some(last))
+}
+
 /// A frozen projection is insufficient while reservation, release, or billing is unresolved.
 pub fn check_handover(tx: &dyn crate::Tx) -> std::result::Result<(), crate::Error> {
     let Some(state) = crate::read::<Arbiter>(tx, "resources", "arbiter")? else {

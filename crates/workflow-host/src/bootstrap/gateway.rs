@@ -13,6 +13,10 @@ pub(super) struct Budget {
     evidence: String,
 }
 impl Budget {
+    pub(super) fn pending(&self) -> Option<u64> {
+        self.pending
+    }
+
     fn reason(&self, epoch: &str, at: u64) -> &'static str {
         if self.pending.is_some() {
             "等待原操作回件或核对"

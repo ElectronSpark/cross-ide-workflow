@@ -40,7 +40,7 @@ python -I -B -X utf8 checks/s4_web.py "$env:CARGO_TARGET_DIR/debug/workflow.exe"
 
 ## 多 AI 代理与跨 IDE 协作框架
 
-**S4 · 本机协作与入口**　[S4a 协作与看板](docs/design/s4a-acceptance.md) · [S4b 本机入口与通道](docs/design/s4b-acceptance.md) · [工作台入口与配对](docs/design/bootstrap.md) · [工作台源码](crates/workflow-host/src/office.html)。正式宿主沿用 S4b。复制仓库不会启动服务，导入清单没有派发权。运行数据、访问凭据、模型会话均保存在仓外。机器相关的本地入口路径仅写入忽略目录。
+**S4 · 本机协作与入口**　[S4a 协作与看板](docs/design/s4a-acceptance.md) · [S4b 本机入口与通道](docs/design/s4b-acceptance.md) · [工作台入口与配对](docs/design/bootstrap.md) · [工作台源码](crates/workflow-host/src/office.html)。[5.0 自托管升级与验收](docs/design/selfhost-rollout.md)在 S4b 基础上增加了单项目 Codex 逻辑执行席。复制仓库不会启动服务，导入清单没有派发权。运行数据、访问凭据、模型会话均保存在仓外。机器相关的本地入口路径仅写入忽略目录。
 
 **[Antigravity 一句话接入](docs/design/antigravity.md)**　在已绑定的本工程根目录创建项目，输入「请按根目录 GEMINI.md 接入协作工作台，核验本岗全部接口并报告状态，暂不领取任务。」正式工作台的“入口与通道”可复制这句话、查看最近核验或撤销本岗接入。
 
