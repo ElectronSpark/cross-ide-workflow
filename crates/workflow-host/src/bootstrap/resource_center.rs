@@ -2,6 +2,9 @@
 use super::*;
 mod admission;
 pub(super) use admission::{ready, release, reserve};
+mod discovery;
+mod maintenance;
+pub(super) use maintenance::assigned;
 mod fair;
 mod grants;
 mod graph;
@@ -49,6 +52,8 @@ struct Center {
     pools: BTreeMap<String, Pool>,
     events: Vec<Value>,
     cursor: Value,
+    proposals: Vec<discovery::Proposal>,
+    incidents: Vec<maintenance::Incident>,
     links: BTreeMap<u64, Vec<u64>>,
     priority: BTreeMap<u64, u8>,
     clocks: BTreeMap<u64, fair::Clock>,
@@ -64,6 +69,33 @@ struct Center {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Change {
+    Discover {
+        name: String,
+        capacity: u64,
+        unit: String,
+        revision: u64,
+        evidence: String,
+    },
+    Adopt {
+        id: u64,
+        reason: String,
+    },
+    Fault {
+        pool: String,
+        generation: u64,
+        cause: String,
+        evidence: String,
+    },
+    Repair {
+        id: u64,
+        verifier: u64,
+        evidence: String,
+    },
+    VerifyRepair {
+        id: u64,
+        passed: bool,
+        evidence: String,
+    },
     Rank {
         job: u64,
         priority: u8,
@@ -194,6 +226,26 @@ impl Center {
     }
     fn edit(&mut self, change: Change, s: &Office, pilot: bool, epoch: &str) -> R<Value> {
         match change {
+            Change::Discover {
+                name,
+                capacity,
+                unit,
+                revision,
+                evidence,
+            } => self.discover(name, capacity, unit, revision, evidence),
+            Change::Adopt { id, reason } => self.adopt(id, reason),
+            Change::Fault {
+                pool,
+                generation,
+                cause,
+                evidence,
+            } => self.fault(s, epoch, pool, generation, cause, evidence),
+            Change::Repair {
+                id,
+                verifier,
+                evidence,
+            } => self.repair(id, verifier, evidence, epoch),
+            Change::VerifyRepair { .. } => Err("限本轮指派的独立复验岗位".into()),
             Change::Rank {
                 job,
                 priority,
@@ -247,6 +299,9 @@ impl Center {
                 until,
                 evidence,
             } => {
+                if self.faulty(&pool) {
+                    return Err("须完成全部独立复验".into());
+                }
                 self.resumes.remove(&pool);
                 let held = self.held(&pool);
                 let p = self.pools.get_mut(&pool).ok_or("请用规范池名")?;
@@ -288,7 +343,7 @@ impl Center {
         let head = self.choose(s, epoch).map(|i| s.items[i].group);
         let gate = s.native.view(epoch, s.paused, head);
         json!({"project":PROJECT,"seat":{"name":SEAT,"capacity":1,"pending":gate["pending"]},
-          "queue":self.queue(s,at),"cycle":self.cycle(s),"consumed":self.cursor["event"],"resumes":self.resumes,"recovery":self.recovery(s,epoch,at),"leases":self.leases,"budget":{"remaining":gate["remaining"],"used":gate["used"],"until":gate["until"]},"pools":pools,"dependencies":self.dependencies(s,epoch,at),"grants":self.grant_rows(epoch,at),"events":self.events,"version":self.events.len()})
+          "incidents":self.incidents,"proposals":self.proposals,"queue":self.queue(s,at),"cycle":self.cycle(s),"consumed":self.cursor["event"],"resumes":self.resumes,"recovery":self.recovery(s,epoch,at),"leases":self.leases,"budget":{"remaining":gate["remaining"],"used":gate["used"],"until":gate["until"]},"pools":pools,"dependencies":self.dependencies(s,epoch,at),"grants":self.grant_rows(epoch,at),"events":self.events,"version":self.events.len()})
     }
 }
 
@@ -302,11 +357,22 @@ pub(super) fn apply(
     b: &Value,
     pilot: bool,
     epoch: &str,
+    actor: u64,
 ) -> Result<R<Value>, Error> {
     let mut c = Center::load(tx)?;
     let change = serde_json::from_value(b.clone()).map_err(|_| Error::InvalidData)?;
-    let result = c.edit(change, s, pilot, epoch);
-    if let Ok(detail) = &result {
+    let result = match change {
+        Change::VerifyRepair {
+            id,
+            passed,
+            evidence,
+        } if actor != 1 => c.verify(id, passed, evidence, actor, epoch),
+        change if actor == 1 => c.edit(change, s, pilot, epoch),
+        _ => Err("仅限指定岗位".into()),
+    };
+    if let Ok(detail) = &result
+        && detail["unchanged"] != true
+    {
         c.event(b["op"].as_str().ok_or(Error::InvalidData)?, detail);
         c.save(tx)?;
     }

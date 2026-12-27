@@ -70,7 +70,8 @@ impl Center {
     }
     pub(super) fn eligible(&self, s: &Office, j: &Job, epoch: &str, at: u64) -> bool {
         self.predecessors(s, j.id).is_empty()
-            && (self.links.is_empty() || !self.cycle(s).contains(&j.id))
+            && ((self.links.is_empty() && !self.leases.iter().any(|l| l.state == "held"))
+                || !self.cycle(s).contains(&j.id))
             && self.assess(j, &j.phase, epoch, at)["ready"] == true
     }
     pub(super) fn tick(&mut self, s: &Office, epoch: &str, at: u64) {
@@ -134,7 +135,7 @@ impl Center {
             let c = self.clocks.get(&j.id);
             // No change of owner inside a ready blind check / review pair.
             let rank = ranks[&j.id];
-            let band = if j.phase != "work" || rank == 0 {
+            let band = if j.phase != "work" || self.base(j.id) == 0 {
                 0
             } else if c.is_some_and(|t| t.passed >= 3) {
                 1

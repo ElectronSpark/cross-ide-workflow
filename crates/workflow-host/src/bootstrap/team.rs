@@ -423,7 +423,12 @@ fn handle(
                 if actor == antigravity::ACTOR && !t.inbox.active(actor) {
                     return Ok(Err("请核对本岗启用状态".into()));
                 }
-                Ok(Ok(t.view(&Office::get(tx)?, actor)))
+                let mut data = t.view(&Office::get(tx)?, actor);
+                let jobs = resource_center::assigned(tx, actor, epoch)?;
+                if !jobs.is_empty() {
+                    data["repair_checks"] = json!(jobs);
+                }
+                Ok(Ok(data))
             })
             .map_err(err)?;
     }
@@ -440,6 +445,7 @@ fn handle(
         return Err("协作请求格式无效".into());
     }
     if actor != 1
+        && !(cmd.area == "resource_center" && cmd.body["op"] == "verify_repair")
         && matches!(
             cmd.area.as_str(),
             "board"
@@ -502,7 +508,9 @@ fn handle(
                 "portfolio" => portfolio::apply(tx, &s, &cmd.body)?,
                 "design" => design::apply(tx, &mut s, &cmd.body)?,
                 "command_center" => command_center::apply(tx, &mut s, &cmd.body, epoch)?,
-                "resource_center" => resource_center::apply(tx, &s, &cmd.body, pilot, epoch)?,
+                "resource_center" => {
+                    resource_center::apply(tx, &s, &cmd.body, pilot, epoch, actor)?
+                }
                 "gateway" => command_center::apply(tx, &mut s, &cmd.body, epoch)?,
                 "routes" if pilot => t.routes.apply(actor, &cmd.body, now(), epoch, s.paused),
                 "inbox" => t.inbox.apply(actor, &cmd.body, now()),
@@ -511,7 +519,10 @@ fn handle(
             }
         };
         if reply.as_ref().is_ok_and(|value| {
-            !matches!(cmd.area.as_str(), "design" | "command_center") || value["unchanged"] != true
+            !matches!(
+                cmd.area.as_str(),
+                "design" | "command_center" | "resource_center"
+            ) || value["unchanged"] != true
         }) {
             if !matches!(
                 cmd.area.as_str(),

@@ -54,7 +54,8 @@ impl Center {
         evidence(&reason)?;
         let p = self.pools.get(&pool).ok_or("请用规范池名")?;
         let time = now();
-        if p.mode != "logical"
+        if self.faulty(&pool)
+            || p.mode != "logical"
             || p.online
             || p.generation != generation
             || at <= time
