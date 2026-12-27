@@ -71,6 +71,7 @@ pub(super) fn progress(tx: &mut dyn Tx, j: &Job) -> Result<(), Error> {
 pub(super) fn view(
     db: &SqliteLedger,
     s: &Office,
+    epoch: &str,
     gate: &Value,
     seat: &Value,
     fault: bool,
@@ -85,8 +86,22 @@ pub(super) fn view(
         fault,
     );
     let age = j.map_or(0, |j| now().saturating_sub(j.updated));
-    let (delay, alarm) = next_wake(code, age);
-    let (label, role, action) = advice(code, alarm);
+    let (mut delay, alarm) = next_wake(code, age);
+    let until = if code == "uncertain" {
+        engine::watch_until(db, epoch)?
+    } else {
+        None
+    };
+    let (label, role, action) = if until.is_some() {
+        delay = Some(2000);
+        (
+            "限时核对迟到回件",
+            "调度器",
+            "每 2 秒只查原操作，120 秒内核对一次有效回件，禁止补发",
+        )
+    } else {
+        advice(code, alarm)
+    };
     let progress = if let Some(j) = j {
         db.transact(|tx| tx.get("schedule", &format!("progress-{}", j.id)))
             .map_err(err)?
@@ -96,7 +111,7 @@ pub(super) fn view(
         None
     };
     Ok(
-        json!({"state":code,"label":label,"role":role,"action":action,"alarm":alarm,"delay_ms":delay,
+        json!({"state":code,"label":label,"role":role,"action":action,"alarm":alarm,"delay_ms":delay,"watch_until":until,
         "item":j.map(|j|j.id),"run":j.map(|j|j.run),"owner":j.map(|j|&j.owner),"progress":progress,
         "waiting":todo.count(),"key":j.map(|j|format!("{}-{}-{}-{}-{code}",j.id,j.attempt,j.run,j.phase))}),
     )
@@ -142,7 +157,11 @@ pub(super) fn drive(
     engine::pump_epoch(home, cfg, db, epoch)?;
     let s = Office::snapshot(db)?;
     let j = s.items.iter().find(|j| j.state != "done");
-    let code = classify(j, s.paused, s.native.ready(epoch), false, false);
+    let ready = j.is_some_and(|job| s.native.ready_for(epoch, job.group));
+    let code = classify(j, s.paused, ready, false, false);
+    if code == "uncertain" && engine::watch_until(db, epoch)?.is_some() {
+        return Ok(Some(Duration::from_secs(2)));
+    }
     let (delay, alarm) = next_wake(code, j.map_or(0, |j| now().saturating_sub(j.updated)));
     if alarm && matches!(code, "running" | "reviewing") {
         record_stall(db, now())?

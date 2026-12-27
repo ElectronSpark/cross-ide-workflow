@@ -222,7 +222,8 @@ pub(super) fn view(db: &SqliteLedger, s: &Office, epoch: &str, cfg: &Config) -> 
         let team=Team::load(tx)?;
         let mut v=team.view(s,1);
         v["portfolio"]=portfolio::view(tx,s,&v["board"])?;
-        v["gateway"]=json!({"epoch":epoch,"codex":s.native.view(epoch,s.paused),
+        let head = s.items.iter().find(|j| j.state != "done").map(|j| j.group);
+        v["gateway"]=json!({"epoch":epoch,"codex":s.native.view(epoch,s.paused,head),
             "routes":team.routes.view_at(now(),epoch,s.paused),
             "surfaces":[
                 {"name":"Codex CLI","status":if cfg.mode=="selfhost"{"固定入口"}else{"试验环境"},"detail":format!("受限新进程 · 独验按原号接续 · 绑定摘要 {}",cfg.codex_digest.chars().take(12).collect::<String>())},
@@ -439,6 +440,9 @@ fn handle(
     {
         return Err("非主控岗位".into());
     }
+    if cmd.area == "gateway" {
+        gateway::check_call(bytes)?;
+    }
     let key = format!("{actor}-{}", cmd.request);
     let digest = format!(
         "{:x}",
@@ -479,7 +483,17 @@ fn handle(
             match cmd.area.as_str() {
                 "board" => board(&mut s, &cmd.body),
                 "portfolio" => portfolio::apply(tx, &s, &cmd.body)?,
-                "gateway" => s.native.apply(&cmd.body, epoch, now()),
+                "gateway" => {
+                    // 组首签收后，后续未完成项依然属于原组。
+                    let mut unfinished: Vec<_> = s
+                        .items
+                        .iter()
+                        .filter(|j| j.state != "done")
+                        .map(|j| j.group)
+                        .collect();
+                    unfinished.dedup();
+                    s.native.apply(&cmd.body, epoch, now(), &unfinished)
+                }
                 "routes" if pilot => t.routes.apply(actor, &cmd.body, now(), epoch, s.paused),
                 "inbox" => t.inbox.apply(actor, &cmd.body, now()),
                 "decisions" => t.decisions.apply(actor, &cmd.body, now()),

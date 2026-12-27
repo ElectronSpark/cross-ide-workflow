@@ -65,6 +65,11 @@ pub(in crate::bootstrap) fn executor_seat(db: &SqliteLedger) -> R<Value> {
     .map_err(err)
 }
 
+pub(super) fn owns(tx: &dyn Tx, office: &Office, run: u64) -> E<bool> {
+    let seat = inspect(tx, office)?;
+    Ok(seat.run == Some(run) && matches!(seat.state, "held" | "uncertain") && seat.last.is_some())
+}
+
 pub(super) fn reserve(tx: &mut dyn Tx, office: &Office, job: &Job) -> E<()> {
     let seat = inspect(tx, office)?;
     if seat.run.is_some() {

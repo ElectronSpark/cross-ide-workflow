@@ -266,10 +266,201 @@ fn distinct_repro_is_not_a_fifth_occurrence_of_another_failure() {
     assert_ne!(case_label("A"), case_label("B"));
 }
 
+fn expire_operation(db: &SqliteLedger) {
+    db.transact(|tx| {
+        let mut s = Office::get(tx)?;
+        s.items[0].updated = 1;
+        s.put(tx)
+    })
+    .unwrap();
+}
+
+fn simulated_worker(home: &Path, req: &Request) -> PathBuf {
+    let dir = home.join("runs").join(req.run.to_string());
+    fs::create_dir(&dir).unwrap();
+    save(&dir.join("input.json"), &serde_json::to_vec(req).unwrap()).unwrap();
+    save(&dir.join("started"), b"137\n").unwrap();
+    dir
+}
+
+fn late_reply(run: u64) -> Vec<u8> {
+    serde_json::to_vec(&json!({"run":run,"text":"late","thread":"00000000-0000-4000-8000-000000000aaa","fault":""})).unwrap()
+}
+
+#[test]
+fn sealed_retry_needs_consent_and_charges_a_distinct_original_exactly_once() {
+    let (temp, c, db) = setup();
+    let home = temp.path().join("pilot");
+    send(&db, &c, 1, "new", 0, 0).unwrap();
+    db.transact(|tx| {
+        let mut s = Office::get(tx)?;
+        s.native
+            .apply(
+                &json!({"op":"codex_budget","version":0,"limit":4,"until":now()+600,
+            "evidence":"offline retry","groups":[1],"retry_unstarted":true}),
+                "test",
+                now(),
+                &[1],
+            )
+            .unwrap();
+        s.put(tx)
+    })
+    .unwrap();
+    let dispatch = || db.transact(|tx| dispatch_checked(tx, 0, Some("test")));
+    let r = dispatch().unwrap();
+    expire_operation(&db);
+    let before = Office::snapshot(&db).unwrap();
+    let new = recovery::reconcile(&home, &db, 0, "test", &before.items[0], false)
+        .unwrap()
+        .unwrap();
+    let s = Office::snapshot(&db).unwrap();
+    let gate = s.native.view("test", false, Some(1));
+    assert_eq!(s.items[0].state, "running");
+    assert_eq!(gate["retry_left"], 0);
+    assert_eq!(gate["remaining"], 2);
+    assert_eq!(gate["pending"], new.run);
+    assert_eq!(executor_seat(&db).unwrap()["state"], "held");
+    assert!(codex::launch(&home, &c, &r).is_err());
+    assert!(dispatch().is_err());
+    assert!(recovery::reconcile(&home, &db, 0, "test", &before.items[0], false).is_err());
+    assert_eq!(s, Office::snapshot(&db).unwrap());
+    assert_ne!(r.run, new.run);
+    assert_eq!(executor_seat(&db).unwrap()["fence"], 2);
+    assert_eq!(Office::snapshot(&db).unwrap().items[0].attempt, 2);
+    expire_operation(&db);
+    pump(&home, &c, &db).unwrap();
+    let s = Office::snapshot(&db).unwrap();
+    assert_eq!(s.items[0].state, "blocked");
+    assert_eq!(s.native.view("test", false, Some(1))["used"], 2);
+    assert!(dispatch().is_err());
+    pump(&home, &c, &db).unwrap();
+    assert_eq!(s, Office::snapshot(&db).unwrap());
+}
+
+#[test]
+fn invalid_preflight_identity_is_never_automatically_or_manually_bound() {
+    let (temp, c, db) = setup();
+    let home = temp.path().join("pilot");
+    send(&db, &c, 1, "new", 0, 0).unwrap();
+    let work = launch(&db, 0);
+    finish(&db, 0, &work, "candidate", "author");
+    let check = launch(&db, 0);
+    let dir = simulated_worker(&home, &check);
+    let corrupted = json!({"run":check.run,"text":"CLEAN","thread":"bad","fault":""});
+    save(
+        &dir.join("result.json"),
+        &serde_json::to_vec(&corrupted).unwrap(),
+    )
+    .unwrap();
+    pump(&home, &c, &db).unwrap();
+    let head = db.head().unwrap();
+    let recover = json!({"op":"recover","request":"c".repeat(36),"id":1,"attempt":1,
+        "run":check.run,"reason":"模拟错误身份"});
+    assert!(command(&home, &c, &db, &serde_json::to_vec(&recover).unwrap()).is_err());
+    assert_eq!(head, db.head().unwrap());
+    let s = Office::snapshot(&db).unwrap();
+    assert!(s.items[0].reviewer.is_empty());
+    assert_eq!(s.items[0].state, "uncertain");
+    assert_eq!(s.native.pending(), Some(check.run));
+}
+
+#[test]
+fn late_original_collected_once_even_while_paused() {
+    let (temp, c, db) = setup();
+    let home = temp.path().join("pilot");
+    send(&db, &c, 1, "new", 0, 0).unwrap();
+    let r = launch(&db, 0);
+    let dir = simulated_worker(&home, &r);
+    expire_operation(&db);
+    let drive = || super::super::scheduler::drive(&home, &c, &db, "test").unwrap();
+    let wait = Some(std::time::Duration::from_secs(2));
+    assert_eq!(drive(), wait);
+    assert_eq!(executor_seat(&db).unwrap()["state"], "uncertain");
+    assert_eq!(watch_until(&db, "new").unwrap(), None);
+    let head = db.head().unwrap();
+    assert_eq!(drive(), wait);
+    assert_eq!(head, db.head().unwrap());
+    send(&db, &c, 2, "pause", 0, 0).unwrap();
+    save(&dir.join("result.json"), &late_reply(r.run)).unwrap();
+    assert_eq!(drive(), None);
+    let s = Office::snapshot(&db).unwrap();
+    assert!(s.paused);
+    assert_eq!(s.items[0].candidate, "late");
+    assert_eq!(s.items[0].phase, "check");
+    assert_eq!(s.native.pending(), None);
+    assert_eq!(executor_seat(&db).unwrap()["state"], "free");
+    assert_eq!(drive(), None);
+    assert_eq!(s, Office::snapshot(&db).unwrap());
+    send(&db, &c, 3, "resume", 0, 0).unwrap();
+    let next = db
+        .transact(|tx| dispatch_checked(tx, 0, Some("test")))
+        .unwrap();
+    assert_ne!(next.run, r.run);
+    assert_eq!(executor_seat(&db).unwrap()["fence"], 2);
+}
+
+#[test]
+fn malformed_or_unbound_late_data_cannot_be_replaced_to_trigger_recovery() {
+    for bad in [
+        "malformed",
+        "wrong-run",
+        "changed-request",
+        "changed-worker",
+        "expired",
+        "wrong-format",
+    ] {
+        let (temp, c, db) = setup();
+        let home = temp.path().join("pilot");
+        send(&db, &c, 1, "new", 0, 0).unwrap();
+        let r = launch(&db, 0);
+        let dir = simulated_worker(&home, &r);
+        expire_operation(&db);
+        pump(&home, &c, &db).unwrap();
+        let file = dir.join("result.json");
+        save(&file, &late_reply(r.run)).unwrap();
+        match bad {
+            "malformed" => fs::write(&file, b"{").unwrap(),
+            "wrong-run" => fs::write(&file, late_reply(r.run + 1)).unwrap(),
+            "changed-request" => fs::write(dir.join("input.json"), b"{}").unwrap(),
+            "changed-worker" => fs::write(dir.join("started"), b"111").unwrap(),
+            "wrong-format" => fs::write(
+                &file,
+                serde_json::to_vec(
+                    &json!({"run":r.run,"text":"candidate","thread":"bad","fault":""}),
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+            _ => db
+                .transact(|tx| {
+                    tx.put(
+                        "schedule",
+                        &format!("late-1-1-{}", r.run),
+                        b"[1,137]".to_vec(),
+                    )
+                })
+                .unwrap(),
+        }
+        pump(&home, &c, &db).unwrap();
+        assert_eq!(watch_until(&db, "test").unwrap(), None);
+        let head = db.head().unwrap();
+        fs::write(&file, late_reply(r.run)).unwrap();
+        fs::write(dir.join("started"), b"137\n").unwrap();
+        fs::write(dir.join("input.json"), serde_json::to_vec(&r).unwrap()).unwrap();
+        pump(&home, &c, &db).unwrap();
+        assert_eq!(head, db.head().unwrap());
+        let s = Office::snapshot(&db).unwrap();
+        assert_eq!(s.native.pending(), Some(r.run));
+        assert_eq!(s.items[0].state, "uncertain");
+        assert_eq!(executor_seat(&db).unwrap()["fence"], 1);
+    }
+}
+
 fn grant_calls(db: &SqliteLedger, epoch: &str) {
     db.transact(|tx| {
         let mut s = Office::get(tx)?;
-        let channel = s.native.view(epoch, s.paused);
+        let group = s.items.iter().find(|j| j.state != "done").unwrap().group;
+        let channel = s.native.view(epoch, s.paused, Some(group));
         s.native
             .apply(
                 &json!({
@@ -278,6 +469,7 @@ fn grant_calls(db: &SqliteLedger, epoch: &str) {
                 }),
                 epoch,
                 now(),
+                &[group],
             )
             .unwrap();
         s.put(tx)
@@ -369,7 +561,7 @@ fn stale_epoch_keeps_seat_until_original_receipt_even_when_paused() {
         .unwrap();
     let dir = home.join("runs").join(request.run.to_string());
     fs::create_dir(&dir).unwrap();
-    let receipt = json!({"run":request.run,"text":"候选","thread":"worker","fault":""});
+    let receipt = json!({"run":request.run,"text":"候选","thread":"00000000-0000-4000-8000-000000000abc","fault":""});
     save(
         &dir.join("result.json"),
         &serde_json::to_vec(&receipt).unwrap(),
@@ -409,7 +601,7 @@ fn legacy_run_can_settle_but_orphaned_new_seat_blocks_dispatch() {
     assert_eq!(executor_seat(&db).unwrap()["state"], "conflict");
     db.transact(|tx| {
         let mut s = Office::get(tx)?;
-        s.native.reserve(old.run, "one")?;
+        s.native.reserve_for(old.run, "one", 1)?;
         s.put(tx)
     })
     .unwrap();

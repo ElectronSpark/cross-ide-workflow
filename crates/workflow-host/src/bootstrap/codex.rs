@@ -12,6 +12,7 @@ pub(super) struct Request {
     pub resume: String,
 }
 #[derive(Serialize, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
 pub(super) struct ResultFile {
     pub run: u64,
     pub thread: String,
@@ -24,6 +25,20 @@ fn fingerprint(cfg: &Config, input: &[u8]) -> R<String> {
     h.update(serde_json::to_vec(cfg).map_err(err)?);
     h.update(input);
     Ok(format!("{:x}", h.finalize()))
+}
+pub(super) fn read_regular(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let md = fs::symlink_metadata(path).ok()?;
+    if !md.is_file() || md.len() > limit {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if md.file_attributes() & 0x400 != 0 {
+            return None;
+        }
+    }
+    fs::read(path).ok().filter(|v| v.len() as u64 <= limit)
 }
 pub(super) fn seal_unstarted(home: &Path, run: u64) -> R<bool> {
     let base = home.join("runs");
@@ -41,7 +56,7 @@ pub(super) fn seal_unstarted(home: &Path, run: u64) -> R<bool> {
             Ok(true)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            Ok(fs::read(&path).map_err(err)? == b"sealed")
+            Ok(read_regular(&path, 6).is_some_and(|b| b == b"sealed"))
         }
         Err(e) => Err(err(e)),
     }

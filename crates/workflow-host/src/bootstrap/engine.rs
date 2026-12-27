@@ -13,6 +13,8 @@ use workflow_application::{
     },
     flow::{Lane, Preflight, Revision, Waiting},
 };
+mod recovery;
+pub(super) use recovery::watch_until;
 mod seat;
 pub(super) use seat::executor_seat;
 
@@ -166,7 +168,7 @@ fn dispatch_checked(tx: &mut dyn Tx, idx: usize, gate: Option<&str>) -> E<Reques
     j.run = next(&mut s).0;
     if let Some(epoch) = gate {
         seat::reserve(tx, &s, &j)?;
-        s.native.reserve(j.run, epoch)?;
+        s.native.reserve_for(j.run, epoch, j.group)?;
     }
     let request = make_request(&j)?;
     let event = format!("{} · 操作 {}", j.owner, j.run);
@@ -390,74 +392,55 @@ pub(super) fn pump_epoch(home: &Path, cfg: &Config, db: &SqliteLedger, epoch: &s
     let Some((idx, j)) = s.items.iter().enumerate().find(|(_, j)| j.state != "done") else {
         return Ok(());
     };
-    if matches!(j.state.as_str(), "running" | "reviewing") {
-        let path = result_path(home, j);
-        let present = path.try_exists().map_err(err)?;
-        let previous = s.native.stale(epoch);
-        if !previous
+    if j.state == "uncertain" {
+        return recovery::collect(home, db, idx, epoch);
+    }
+    let mut pending = if matches!(j.state.as_str(), "running" | "reviewing") {
+        let present = result_present(home, j)?;
+        if !s.native.stale(epoch)
             && present
-            && let Ok(file) = serde_json::from_slice::<ResultFile>(&fs::read(&path).map_err(err)?)
-            && file.run == j.run
+            && let Some(file) = recovery::on_time(home, j)
         {
             return db.transact(|tx| receive(tx, idx, &file)).map_err(err);
         }
-        if present || now().saturating_sub(j.updated) > 250 {
-            if !present && codex::seal_unstarted(home, j.run)? {
-                return db
-                    .transact(|tx| {
-                        receive(
-                            tx,
-                            idx,
-                            &ResultFile {
-                                run: j.run,
-                                thread: String::new(),
-                                text: String::new(),
-                                fault: "已封存未启动的操作，原进程不能再启动。请核查后重试".into(),
-                            },
-                        )
-                    })
-                    .map_err(err);
-            }
-            db.transact(|tx| {
-                let mut s = Office::get(tx)?;
-                let mut old = s.items[idx].clone();
-                old.state = "uncertain".into();
-                old.error = if previous && present {
-                    "上代回件已隔离，须核实原操作后收取"
-                } else {
-                    "操作回件缺失或损坏。只核对原操作，不自动补发"
-                }
-                .into();
-                old.owner = "指挥者 · 核对".into();
-                persist(&mut s, idx, old, "超时待核");
-                s.put(tx)
-            })
-            .map_err(err)?;
-        }
-    } else if !s.paused && !j.plan.held && !j.plan.cancelled && j.state == "queued" {
-        if !s.native.ready(epoch) {
+        if !present && now().saturating_sub(j.updated) <= 250 {
             return Ok(());
         }
-        let req = db
-            .transact(|tx| dispatch_checked(tx, idx, Some(epoch)))
-            .map_err(err)?;
-        if let Err(fault) = codex::launch(home, cfg, &req) {
-            db.transact(|tx| {
-                receive(
-                    tx,
-                    idx,
-                    &ResultFile {
-                        run: req.run,
-                        thread: String::new(),
-                        text: String::new(),
-                        fault,
-                    },
-                )
-            })
-            .map_err(err)?;
+        recovery::reconcile(home, db, idx, epoch, j, present)?
+    } else if !s.paused
+        && !j.plan.held
+        && !j.plan.cancelled
+        && j.state == "queued"
+        && s.native.ready_for(epoch, j.group)
+    {
+        Some(
+            db.transact(|tx| dispatch_checked(tx, idx, Some(epoch)))
+                .map_err(err)?,
+        )
+    } else {
+        None
+    };
+    // Only committed reservations reach the launcher. One optional retry per authorization.
+    while let Some(req) = pending {
+        if codex::launch(home, cfg, &req).is_ok() {
+            break;
         }
+        let original = Office::snapshot(db)?;
+        let job = &original.items[idx];
+        if job.run != req.run {
+            return Err("操作已变，禁止自动恢复".into());
+        }
+        pending = recovery::reconcile(home, db, idx, epoch, job, result_present(home, job)?)?;
     }
     Ok(())
+}
+
+fn result_present(home: &Path, j: &Job) -> R<bool> {
+    match fs::symlink_metadata(result_path(home, j)) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(err(e)),
+    }
 }
 #[derive(Deserialize, Serialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -743,13 +726,8 @@ pub(super) fn command(home: &Path, cfg: &Config, db: &SqliteLedger, bytes: &[u8]
                             && j.run == d.run
                     })
                     .ok_or(Error::StaleVersion)?;
-                let path = result_path(home, &s.items[idx]);
-                let raw = fs::read(path).map_err(|_| Error::Pending)?;
-                receive(
-                    tx,
-                    idx,
-                    &serde_json::from_slice(&raw).map_err(|_| Error::InvalidData)?,
-                )?;
+                let file = recovery::receipt(home, &s.items[idx]).ok_or(Error::Pending)?;
+                receive(tx, idx, &file)?;
                 s = Office::get(tx)?;
             }
             "accept" | "return" | "retry" | "split" => {

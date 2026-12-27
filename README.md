@@ -20,8 +20,8 @@ cargo run --locked -p workflow-host --bin workflow-lab -- s5a
 
 | 入口 | 当前可用范围 |
 | --- | --- |
-| Rust 本机工作台 | 单工程、串行派发、工单看板、收件、决定、备份与冷恢复 |
-| Codex CLI | 经单独绑定并批准额度后，生成候选并在独立会话中复核 |
+| Rust 本机工作台 | 单工程、清单关联、宿主内串行续领、工单看板、收件、决定、备份与冷恢复 |
+| Codex CLI | 按目标、期限和次数核准，制作与复核使用不同会话，先自检再交件 |
 | Antigravity | 通过项目 MCP 或本机备用命令接入专岗。真实图形会话已验证工具发现和握手 |
 | Claude Code 及其他 IDE | 提供适配器示例与[接入向导](docs/extension-kit/workflow-ide-onboard/SKILL.md)。尚未完成真实端验收 |
 
@@ -45,6 +45,8 @@ python -I -B -X utf8 checks/s4_web.py "$env:CARGO_TARGET_DIR/debug/workflow.exe"
 **[Antigravity 一句话接入](docs/design/antigravity.md)**　在已绑定的本工程根目录创建项目，输入「请按根目录 GEMINI.md 接入协作工作台，核验本岗全部接口并报告状态，暂不领取任务。」正式工作台的“入口与通道”可复制这句话、查看最近核验或撤销本岗接入。
 
 **前序阶段**　[S3.5 首次自托管](docs/design/s35-acceptance.md) · [S3 单目标自治与验收](docs/design/s3-acceptance.md) · [S2.1 缺陷历史](docs/design/s21-acceptance.md) · [S2 持久化与冷恢复](docs/design/s2-acceptance.md) · [S1 内存验收](docs/design/s1-acceptance.md) · [架构复审与七项复现](docs/design/architecture-review.md) · [分阶段开发与验收计划](docs/design/roadmap.md)
+
+**[S7 状态和恢复](docs/design/s7-validation.md)**　5.3.0 可在“项目清单”查看目标与原件。在“入口与通道”核准目标组、期限和次数。宿主运行期间，即使关闭页面也会接续已获准且满足前置条件的工单。关闭浏览器不能停派。要停止发出新操作，请暂停派发或撤销授权。已发出的操作仍按原号处理。
 
 **日常指挥**　进入本机私有运行目录，打开“打开工作台.html”。首次访问会将接入凭据交给当前浏览器，该浏览器可以按站点保留它。请使用个人浏览器配置，勿分享入口文件或复制连接片段。工单中心负责批准、处置和签收。运行维护负责暂停、备份、冷重启与停止。服务健康时经此入口指挥。执行器不会自动改写源码，签收的补丁需在开发副本上应用、测试，再单独切换程序。切勿把凭据或无关历史粘进工单。
 

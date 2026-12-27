@@ -414,6 +414,7 @@ impl Runtime {
         value["scheduler"] = super::scheduler::view(
             db,
             &state,
+            &hash(token)[..24],
             &value["team"]["gateway"]["codex"],
             &value["executor_seat"],
             !self.issue.is_empty(),

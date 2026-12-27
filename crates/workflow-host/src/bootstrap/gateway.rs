@@ -1,5 +1,42 @@
 //! 只控制已绑定的一条真实入口。每个真实进程（含自检和独验）预占一次。
 use super::*;
+use std::collections::BTreeSet;
+
+// 缺省目标与显式 null 不同。后者不能隐式授权队首。
+fn selected<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<u64>>, D::Error> {
+    Vec::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum Change {
+    CodexStop {
+        version: u64,
+    },
+    CodexBudget {
+        version: u64,
+        limit: u64,
+        until: u64,
+        evidence: String,
+        #[serde(default, deserialize_with = "selected")]
+        groups: Option<Vec<u64>>,
+        #[serde(default)]
+        retry_unstarted: bool,
+    },
+}
+
+// 协作回执按规范化 JSON 计算摘要。先检查原文，避免重复字段被 Value 覆盖。
+pub(super) fn check_call(bytes: &[u8]) -> R<()> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        #[serde(rename = "body")]
+        _body: Change,
+    }
+    serde_json::from_slice::<Envelope>(bytes)
+        .map(|_| ())
+        .map_err(|_| "通道字段缺失、重复或无效".into())
+}
+
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Budget {
     version: u64,
@@ -11,16 +48,20 @@ pub(super) struct Budget {
     cooldown: u64,
     pending: Option<u64>,
     evidence: String,
+    #[serde(default)]
+    groups: BTreeSet<u64>,
+    #[serde(default)]
+    pending_group: Option<u64>,
+    #[serde(default)]
+    retry_left: u8,
 }
 impl Budget {
     pub(super) fn pending(&self) -> Option<u64> {
         self.pending
     }
 
-    fn reason(&self, epoch: &str, at: u64) -> &'static str {
-        if self.pending.is_some() {
-            "等待原操作回件或核对"
-        } else if self.cooldown > at {
+    fn grant_reason(&self, epoch: &str, at: u64, group: Option<u64>) -> &'static str {
+        if self.cooldown > at {
             "连续故障，冷却中"
         } else if self.remaining.is_none() {
             "需核对订阅可用性并设置派发上限"
@@ -30,59 +71,115 @@ impl Budget {
             "核准已过期"
         } else if self.remaining == Some(0) {
             "本轮上限已用尽或授权已撤销"
+        } else if group.is_none() {
+            "没有未完成目标"
+        } else if !group.is_some_and(|g| g > 0 && self.groups.contains(&g)) {
+            "队首目标不在本次核准范围内"
         } else {
             ""
         }
     }
-    pub fn ready(&self, epoch: &str) -> bool {
-        self.reason(epoch, now()).is_empty()
-    }
-    pub fn apply(&mut self, b: &Value, epoch: &str, at: u64) -> R<Value> {
-        if b["version"].as_u64() != Some(self.version) {
-            return Err("通道版本已变化".into());
+    fn reason(&self, epoch: &str, group: Option<u64>) -> &'static str {
+        if self.pending.is_some() || self.pending_group.is_some() {
+            "等待原操作回件或核对"
+        } else {
+            self.grant_reason(epoch, now(), group)
         }
-        match b["op"].as_str() {
-            Some("codex_stop") => {
+    }
+    pub fn ready_for(&self, epoch: &str, group: u64) -> bool {
+        self.reason(epoch, Some(group)).is_empty()
+    }
+    pub fn apply(&mut self, b: &Value, epoch: &str, at: u64, unfinished: &[u64]) -> R<Value> {
+        let change: Change = serde_json::from_value(b.clone()).map_err(|_| "通道字段无效")?;
+        let next = self.version.checked_add(1).ok_or("通道版本已耗尽")?;
+        match change {
+            Change::CodexStop { version } | Change::CodexBudget { version, .. }
+                if version != self.version =>
+            {
+                return Err("通道版本已变化".into());
+            }
+            Change::CodexStop { .. } => {
                 self.remaining = Some(0);
+                self.retry_left = 0;
                 // 撤销不改变原派发的代次；否则旧回件会被当作本代回件。
                 self.until = at;
             }
-            Some("codex_budget") => {
-                if self.pending.is_some() || self.cooldown > at {
+            Change::CodexBudget {
+                limit,
+                until,
+                evidence,
+                groups,
+                retry_unstarted,
+                ..
+            } => {
+                if self.pending.is_some() || self.pending_group.is_some() || self.cooldown > at {
                     return Err("请先核对在途或等待冷却".into());
                 }
-                let limit = b["limit"]
-                    .as_u64()
-                    .filter(|x| (1..=30).contains(x))
-                    .ok_or("上限须为 1 至 30")?;
-                let until = b["until"]
-                    .as_u64()
-                    .filter(|x| *x > at && *x - at <= 86400)
-                    .ok_or("有效期应在一天内")?;
-                let evidence = b["evidence"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|x| !x.is_empty() && x.chars().count() <= 200)
-                    .ok_or("须给出本次额度与能力核对依据")?;
+                if !(1..=30).contains(&limit) {
+                    return Err("上限须为 1 至 30".into());
+                }
+                if until <= at || until - at > 86400 {
+                    return Err("有效期应在一天内".into());
+                }
+                let evidence = evidence.trim();
+                if evidence.is_empty() || evidence.chars().count() > 200 {
+                    return Err("须给出本次额度与能力核对依据".into());
+                }
+                let head = *unfinished.first().ok_or("请先建立待办目标")?;
+                let selected = groups.unwrap_or_else(|| vec![head]);
+                let mut scope = BTreeSet::new();
+                if selected.is_empty()
+                    || selected
+                        .iter()
+                        .any(|&id| id == 0 || !unfinished.contains(&id) || !scope.insert(id))
+                {
+                    return Err("请指定未完成的目标编号，不能留空或重复".into());
+                }
                 self.remaining = Some(limit);
                 self.epoch = epoch.into();
                 self.until = until;
                 self.evidence = evidence.to_owned();
+                self.groups = scope;
+                self.retry_left = u8::from(retry_unstarted);
             }
-            _ => return Err("不支持的通道操作".into()),
         }
-        self.version += 1;
+        self.version = next;
         Ok(json!({"version":self.version}))
     }
-    pub fn reserve(&mut self, run: u64, epoch: &str) -> Result<(), Error> {
-        if !self.ready(epoch) {
+    pub fn reserve_for(&mut self, run: u64, epoch: &str, group: u64) -> Result<(), Error> {
+        if run == 0 || !self.ready_for(epoch, group) {
             return Err(Error::Pending);
         }
+        let used = self.used.checked_add(1).ok_or(Error::SequenceExhausted)?;
+        let next = self
+            .version
+            .checked_add(1)
+            .ok_or(Error::SequenceExhausted)?;
         self.remaining = self.remaining.and_then(|n| n.checked_sub(1));
         self.pending = Some(run);
-        self.used += 1;
-        self.version += 1;
+        self.pending_group = Some(group);
+        self.used = used;
+        self.version = next;
         Ok(())
+    }
+    // 宿主在同一事务核对停令、原单、席位和未启动封存证据。原预扣不返还。
+    pub fn retry_sealed(&mut self, run: u64, epoch: &str, group: u64) -> bool {
+        let Some(next) = self.version.checked_add(1) else {
+            return false;
+        };
+        if run == 0
+            || self.pending != Some(run)
+            || self.pending_group != Some(group)
+            || self.retry_left != 1
+            || !self.grant_reason(epoch, now(), Some(group)).is_empty()
+        {
+            return false;
+        }
+        self.pending = None;
+        self.pending_group = None;
+        self.retry_left = 0;
+        self.version = next;
+        true
     }
     pub fn stale(&self, epoch: &str) -> bool {
         self.pending.is_some() && self.epoch != epoch
@@ -93,10 +190,12 @@ impl Budget {
                 return Err(Error::StaleVersion);
             }
             self.pending = None;
+            self.pending_group = None;
             self.failures = if success { 0 } else { self.failures + 1 };
             if !success {
                 // 任何执行器故障都须重新核对，连续故障额外冷却。
                 self.remaining = None;
+                self.retry_left = 0;
                 if self.failures >= 2 {
                     self.cooldown = now() + 60
                 }
@@ -105,10 +204,11 @@ impl Budget {
         }
         Ok(())
     }
-    pub fn view(&self, epoch: &str, paused: bool) -> Value {
-        let reason = self.reason(epoch, now());
+    pub fn view(&self, epoch: &str, paused: bool, group: Option<u64>) -> Value {
+        let reason = self.reason(epoch, group);
         json!({"enabled":reason.is_empty()&&!paused,"reason":if paused{"已暂停新派发"}else{reason},
           "pending":self.pending,"until":self.until,"remaining":self.remaining,"used":self.used,
+          "groups":self.groups,"retry_left":self.retry_left,
           "failures":self.failures,"version":self.version,"cooldown":self.cooldown})
     }
 }
@@ -144,39 +244,160 @@ pub(super) fn summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn grant(version: u64, limit: u64) -> Value {
+        json!({"op":"codex_budget","version":version,"limit":limit,"until":now()+300,"evidence":"verified"})
+    }
+
     #[test]
     fn real_native_channel_needs_current_epoch_budget_and_original_receipt() {
         let mut gate = Budget::default();
-        let grant = json!({"op":"codex_budget","version":0,"limit":1,"until":now()+300,"evidence":"verified"});
-        assert!(gate.reserve(1, "a").is_err());
-        gate.apply(&grant, "a", now()).unwrap();
-        assert!(!gate.ready("b"));
-        gate.reserve(2, "a").unwrap();
+        let grant = grant(0, 1);
+        assert!(gate.reserve_for(1, "a", 1).is_err());
+        gate.apply(&grant, "a", now(), &[1]).unwrap();
+        assert!(!gate.ready_for("b", 1));
+        gate.reserve_for(2, "a", 1).unwrap();
         assert!(gate.stale("b"));
         gate.apply(
             &json!({"op":"codex_stop","version":gate.version}),
             "b",
             now(),
+            &[1],
         )
         .unwrap();
         assert!(gate.stale("b"));
-        assert!(gate.reserve(2, "a").is_err());
+        assert!(gate.reserve_for(2, "a", 1).is_err());
         assert!(gate.settle(3, true).is_err());
-        assert!(gate.apply(&grant, "a", now()).is_err());
+        assert!(gate.apply(&grant, "a", now(), &[1]).is_err());
         gate.settle(2, true).unwrap();
         assert_eq!(gate.remaining, Some(0));
-        assert!(!gate.ready("a"));
+        assert!(!gate.ready_for("a", 1));
     }
     #[test]
     fn failures_require_new_evidence_and_two_failures_trigger_cooling() {
         let mut g = Budget::default();
         for run in 1..=2 {
-            g.apply(&json!({"op":"codex_budget","version":g.version,"limit":3,"until":now()+300,"evidence":"trial"}),"one",now()).unwrap();
-            g.reserve(run, "one").unwrap();
+            g.apply(&grant(g.version, 3), "one", now(), &[1]).unwrap();
+            g.reserve_for(run, "one", 1).unwrap();
             g.settle(run, false).unwrap();
-            assert!(!g.ready("one"));
+            assert!(!g.ready_for("one", 1));
         }
         assert!(g.cooldown > now());
-        assert!(g.apply(&json!({"op":"codex_budget","version":g.version,"limit":3,"until":now()+300,"evidence":"trial"}),"one",now()).is_err());
+        assert!(g.apply(&grant(g.version, 3), "one", now(), &[1]).is_err());
+    }
+
+    #[test]
+    fn grants_only_cover_existing_unfinished_groups() {
+        let mut g = Budget::default();
+        assert!(g.apply(&grant(0, 4), "a", now(), &[]).is_err());
+        g.apply(&grant(0, 4), "a", now(), &[3, 6]).unwrap();
+        assert!(g.ready_for("a", 3));
+        assert_eq!(g.view("a", false, Some(3))["groups"], json!([3]));
+        assert_eq!(g.view("a", false, Some(3))["retry_left"], 0);
+        assert_eq!(g.view("a", true, Some(3))["enabled"], false);
+        assert_eq!(g.view("a", false, None)["enabled"], false);
+        let other = g.view("a", false, Some(6));
+        assert_eq!(other["enabled"], false);
+        assert!(!other["reason"].as_str().unwrap().is_empty());
+        let before = g.clone();
+        assert!(g.reserve_for(1, "a", 6).is_err());
+        for bad in [
+            json!(null),
+            json!([]),
+            json!([0]),
+            json!([1]),
+            json!([3, 4]),
+            json!([3, 3]),
+            json!(["3"]),
+            json!([6, 9]),
+        ] {
+            let mut request = grant(g.version, 4);
+            request["groups"] = bad;
+            assert!(g.apply(&request, "a", now(), &[3, 6]).is_err());
+        }
+        for (field, bad) in [
+            ("group", json!(3)),
+            ("retry_unstarted", json!(null)),
+            ("retry_unstarted", json!(1)),
+            ("retry_unstarted", json!("true")),
+        ] {
+            let mut request = grant(g.version, 4);
+            request[field] = bad;
+            assert!(g.apply(&request, "a", now(), &[3, 6]).is_err());
+        }
+        assert_eq!(g, before);
+        assert!(check_call(br#"{"body":{"op":"codex_stop","version":1,"version":1}}"#).is_err());
+        assert!(check_call(br#"{"body":{"op":"codex_stop","version":1,"groups":[3]}}"#).is_err());
+        assert!(check_call(br#"{"body":{"op":"codex_stop","version":1}}"#).is_ok());
+    }
+
+    fn opted_in(limit: u64) -> Budget {
+        let mut g = Budget::default();
+        let mut request = grant(0, limit);
+        request["groups"] = json!([1, 3]);
+        request["retry_unstarted"] = json!(true);
+        g.apply(&request, "a", now(), &[1, 3]).unwrap();
+        g.reserve_for(7, "a", 1).unwrap();
+        g
+    }
+
+    #[test]
+    fn sealed_retry_is_once_per_grant_and_does_not_refund_or_reset_failures() {
+        let mut g = opted_in(4);
+        g.failures = 1;
+        let before = g.clone();
+        assert!(!g.retry_sealed(8, "a", 1));
+        assert!(!g.retry_sealed(7, "b", 1));
+        assert!(!g.retry_sealed(7, "a", 3));
+        assert!(g.apply(&grant(g.version, 5), "a", now(), &[1]).is_err());
+        assert_eq!(g, before);
+        assert!(g.retry_sealed(7, "a", 1));
+        assert_eq!(g.version, before.version + 1);
+        assert_eq!((g.pending(), g.retry_left, g.failures), (None, 0, 1));
+        assert_eq!((g.used, g.remaining), (1, Some(3)));
+        assert!(!g.retry_sealed(7, "a", 1));
+        g.reserve_for(8, "a", 1).unwrap();
+        g.settle(8, true).unwrap();
+        g.reserve_for(9, "a", 3).unwrap();
+        let before = g.clone();
+        assert!(!g.retry_sealed(9, "a", 3));
+        assert_eq!(g, before);
+        assert_eq!((g.used, g.remaining), (3, Some(1)));
+    }
+
+    #[test]
+    fn invalidated_or_missing_grant_never_clears_the_original_operation() {
+        let mut normal = Budget::default();
+        normal.apply(&grant(0, 3), "a", now(), &[1]).unwrap();
+        normal.reserve_for(7, "a", 1).unwrap();
+        let mut expired = opted_in(3);
+        expired.until = now();
+        let mut cooling = opted_in(3);
+        cooling.cooldown = now() + 60;
+        let mut revoked = opted_in(3);
+        let stop = json!({"op":"codex_stop","version":revoked.version});
+        revoked.apply(&stop, "a", now(), &[]).unwrap();
+        for mut g in [normal, expired, cooling, revoked, opted_in(1)] {
+            let before = g.clone();
+            assert!(!g.retry_sealed(7, "a", 1));
+            assert_eq!(g, before);
+            g.settle(7, true).unwrap();
+            assert_eq!(g.pending(), None);
+        }
+    }
+
+    #[test]
+    fn legacy_budget_can_settle_but_cannot_claim_or_retry_without_scope() {
+        let mut g: Budget = serde_json::from_value(json!({
+            "version":4,"epoch":"a","remaining":3,"used":1,"until":now()+300,
+            "failures":0,"cooldown":0,"pending":7,"evidence":"legacy"
+        }))
+        .unwrap();
+        assert!(!g.retry_sealed(7, "a", 1));
+        g.settle(7, true).unwrap();
+        assert!(!g.ready_for("a", 1));
+        assert!(g.reserve_for(8, "a", 1).is_err());
+        g.apply(&grant(g.version, 3), "a", now(), &[3]).unwrap();
+        assert!(g.ready_for("a", 3));
     }
 }
