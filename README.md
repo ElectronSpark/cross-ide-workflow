@@ -1,6 +1,8 @@
-# Cross-IDE Workflow
+# KMOrchestrator（KanaMemoryOrchestrator）
 
-用一个本机 Web 工作台管理多个 AI 代理的工单、独立复核和断线恢复。Rust 宿主把请求和回执写入 SQLite，遇到结果不明的操作时保留原单，供操作者核对后接续。
+原有仓库地址、`workflow` 命令、协议名称、工程标识和运行目录继续使用，无需迁移历史数据。使用 `workflow --help` 查看入口。
+
+KMOrchestrator 用一个本机 Web 工作台管理多个 AI 代理的工单、独立复核和断线恢复。Rust 宿主把请求和回执写入 SQLite，遇到结果不明的操作时保留原单，供操作者核对后接续。
 
 A local Rust and SQLite workbench for AI agent handoffs, independent review and recovery across IDEs. The interface and most documentation are in Chinese. [MIT License](LICENSE).
 
@@ -44,7 +46,7 @@ python -I -B -X utf8 checks/s4_web.py "$env:CARGO_TARGET_DIR/debug/workflow.exe"
 
 本仓库从经检查的源码快照开始。验收文档中较早的工单号、版本标签及构建摘要仅用于说明开发过程，不对应 GitHub 上的发布包。
 
-## 多 AI 代理与跨 IDE 协作框架
+## KMOrchestrator 功能与接入
 
 **S4 · 本机协作与入口**　[S4a 协作与看板](docs/design/s4a-acceptance.md) · [S4b 本机入口与通道](docs/design/s4b-acceptance.md) · [工作台入口与配对](docs/design/bootstrap.md) · [工作台源码](crates/workflow-host/src/office.html)。[5.0 自托管升级与验收](docs/design/selfhost-rollout.md)在 S4b 基础上增加了单项目 Codex 逻辑执行席。复制仓库不会启动服务，导入清单没有派发权。运行数据、访问凭据、模型会话均保存在仓外。机器相关的本地入口路径仅写入忽略目录。
 

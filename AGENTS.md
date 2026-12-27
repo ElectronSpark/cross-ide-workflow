@@ -1,6 +1,6 @@
-# 本工程的工作方式
+# KMOrchestrator（KanaMemoryOrchestrator）的工作方式
 
-5.8 系列宿主提供[需求池、设计基线与影响核对](docs/design/s75.md)，接入本工程 Codex 逻辑执行席，具备[清单关联、自动续领和有限恢复](docs/design/s7-validation.md)。按[自托管升级与受控试运行](docs/design/selfhost-rollout.md)核对实际部署版本、原单、通道预扣和席位。记录冲突时保留原件，禁止重复派发。S5 其余能力与 S6 仍按隔离验收范围使用。实验使用隔离数据，测试通过不会授予生产写入、设备控制或对外派发权限。先看[工作台说明](docs/design/bootstrap.md)、[S4a 协作与看板](docs/design/s4a-acceptance.md)和 [S4b 本机入口与通道](docs/design/s4b-acceptance.md)。源码阶段与正在运行的版本分别核对。
+KMOrchestrator 5.8 系列宿主提供[需求池、设计基线与影响核对](docs/design/s75.md)，接入本工程 Codex 逻辑执行席，具备[清单关联、自动续领和有限恢复](docs/design/s7-validation.md)。按[自托管升级与受控试运行](docs/design/selfhost-rollout.md)核对实际部署版本、原单、通道预扣和席位。记录冲突时保留原件，禁止重复派发。S5 其余能力与 S6 仍按隔离验收范围使用。实验使用隔离数据，测试通过不会授予生产写入、设备控制或对外派发权限。先看[工作台说明](docs/design/bootstrap.md)、[S4a 协作与看板](docs/design/s4a-acceptance.md)和 [S4b 本机入口与通道](docs/design/s4b-acceptance.md)。源码阶段与正在运行的版本分别核对。
 
 - 公开仓库不附带运行区。未明确绑定本项目时只做本地开发与隔离验证，不连接已有实例。用户已绑定当前项目且服务正常时，从用户视角操作对应的 Web 工作台。先核对项目、版本、已有工单、停令及在途。已有同一目标就沿原单接续。查看或讨论无需建单。不要把清单导入、状态轮询或模型自述当成交付。
 - Windows 安装示例使用当前用户目录下的 `AppData/Local/Workflow35/live`，工作台在 `http://127.0.0.1:17836/`。请先确认该运行区属于当前工程。配对方法见说明。不要打印或提交接入凭据。仓库副本不继承当前机器的运行身份和授权。

@@ -25,7 +25,7 @@ let access = (() => {
   return key;
 })();
 </script>
-<title>协作工作台 · 本机单项目</title>
+<title>KMOrchestrator（KanaMemoryOrchestrator）· 本机协作工作台</title>
 <style>
 :root{
   color-scheme:light;--ink:#192e35;--secondary:#53666e;--muted:#667880;--line:#dce4e6;
@@ -69,7 +69,7 @@ header{background:var(--paper);border-bottom:1px solid var(--line)}
 .tag{display:inline-flex;align-items:center;gap:7px;font-size:12px;line-height:1.5;padding:4px 9px;border-radius:6px;font-weight:600;background:#edf1f3;color:#465d66}
 .good{color:var(--accent);background:var(--tint)}.info{color:var(--blue);background:#eaf0fb}
 .warn{color:var(--amber);background:#fff2d9}.bad{color:var(--red);background:#fcebe9}
-.tabs{display:flex;gap:27px}
+.tabs{display:flex;gap:22px}
 .tabs button{position:relative;padding:10px 2px 13px;color:var(--secondary);background:transparent;border:none;border-radius:0}
 .tabs button[aria-current="page"]{color:var(--accent)}
 .tabs button[aria-current="page"]:after{content:"";position:absolute;left:0;right:0;bottom:-1px;border-radius:3px 3px 0 0;height:3px;background:var(--accent)}
@@ -174,6 +174,10 @@ body:has(dialog[open]){overflow:hidden}
 .team-fields .wide{grid-column:1/-1}
 .team-fields textarea{min-height:76px}
 .team-fields .field{align-content:start}
+#commandTurns .prose{overflow-wrap:anywhere}
+#commandTurns .answer{background:var(--canvas);padding:12px 14px;border-radius:9px}
+#commandTurns pre{max-height:18rem}
+#commandContext{background:var(--canvas);padding:12px 14px;border-radius:9px;max-height:13rem;overflow:auto}
 #designCompare{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,255px),1fr));gap:12px}
 .design-option{padding:14px;border:1px solid var(--line);border-radius:10px;align-items:start}
 .design-option h4{margin:0;color:var(--secondary);font-size:13px}
@@ -199,13 +203,13 @@ body:has(dialog[open]){overflow:hidden}
 #agCopyStatus:empty{display:none}
 #agCheck{font-size:13px;color:var(--secondary)}
 @media print{#seatDialog{display:none!important}}
-@media(max-width:1120px){
-  .tabs{gap:17px}
+@media(max-width:1190px){
+  .tabs{gap:12px}
 }
 @media(max-width:1050px){
   .team-columns{grid-template-columns:repeat(3,minmax(0,1fr))}
 }
-@media(max-width:1000px){
+@media(max-width:1100px){
   .tabs svg{display:none}
 }
 @media(max-width:870px){
@@ -214,6 +218,9 @@ body:has(dialog[open]){overflow:hidden}
   .padded{padding:18px}.filters{padding:12px}.project{max-width:26vw}
   .tabs{gap:10px}.welcome{gap:28px}.heading p{font-size:13px}
   .list button{padding:12px 14px}.segmented button{font-size:12px}
+}
+@media(max-width:800px){
+  .tabs{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:4px}
 }
 @media(max-width:680px){
   .team-columns{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -224,7 +231,6 @@ body:has(dialog[open]){overflow:hidden}
   .mast{min-height:62px;gap:6px}.mast .row{gap:7px}
   .mast .project,.mast time,.tabs svg{display:none}
   .brand{font-size:17px}.brand svg{height:29px;width:29px}
-  .tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px}
   .tabs button{font-size:13px;padding-inline:0}
   main{padding-top:18px}.heading{gap:13px;margin-bottom:16px}
   .heading .primary,.heading button{font-size:13px;padding:8px 11px}
@@ -242,6 +248,7 @@ body:has(dialog[open]){overflow:hidden}
   .gateway-stats div{padding:9px}.gateway-stats dt{font-size:12px}
   .gateway-stats dd{font-size:18px}
 }
+@media(max-width:365px){.tabs{grid-template-columns:repeat(3,minmax(0,1fr))}}
 </style>
 </head>
 <body>
@@ -255,7 +262,7 @@ body:has(dialog[open]){overflow:hidden}
             <path d="M11 12v9a4 4 0 0 0 4 4h9M11 18h9a4 4 0 0 0 4-4v-3" stroke="#fff" stroke-width="2"/>
             <circle cx="11" cy="10.5" r="3.5" fill="#fff"/><circle cx="24" cy="10.5" r="3.5" fill="#8ce6c8"/><circle cx="24" cy="25" r="3.5" fill="#fff"/>
           </svg>
-          协作工作台
+          <span title="KanaMemoryOrchestrator">KMOrchestrator</span>
         </div>
         <span class="small project" id="project">本机单项目</span>
       </div>
@@ -271,6 +278,9 @@ body:has(dialog[open]){overflow:hidden}
     <nav class="tabs" aria-label="主导航">
       <button data-page="work" aria-current="page">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 14h5l2 3h4l2-3h5M3 14l3-9h12l3 9v6H3z"/></svg>工单中心
+      </button>
+      <button data-page="commandCenter" id="commandTab" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-5 3v-3a2 2 0 0 1-1-2V6a2 2 0 0 1 2-2zM8 11l3 3 5-6"/></svg>指挥与审批
       </button>
       <button data-page="board" data-team-nav hidden>
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M8 8v7m4-7v4m4-4v9"/></svg>协作看板
@@ -372,6 +382,50 @@ body:has(dialog[open]){overflow:hidden}
         <div id="workList" class="list"></div>
       </aside>
       <article class="panel padded detail stack" id="workDetail" tabindex="-1" aria-label="工单详情"></article>
+    </div>
+  </section>
+  <section id="commandCenter" aria-labelledby="commandTitle" hidden>
+    <div class="heading">
+      <h1 id="commandTitle">指挥与审批</h1>
+      <p>选定原工单，按当前记录提问或追问。提交分析或任务前，先核对同一事项是否已有在办单。</p>
+    </div>
+    <div class="stack">
+      <div class="panel padded between" id="commandEmpty" hidden>
+        <p>当前项目还没有工单。请先新建工单，再沿原号提问。</p>
+        <button data-op="new" class="primary">新建工单</button>
+      </div>
+      <div class="split" id="commandDesk" hidden>
+        <aside class="panel padded stack" aria-label="选择原工单">
+          <div class="field">
+            <label for="commandQuery">查找原工单</label>
+            <input id="commandQuery" type="search" placeholder="#工单号、目标号或标题">
+          </div>
+          <div class="field">
+            <label for="commandJob">原工单</label>
+            <select id="commandJob"></select>
+          </div>
+          <div id="commandActions" class="stack" hidden>
+            <div id="commandFacts" class="stack tight"></div>
+            <div class="stack tight fragment">
+              <button id="commandAsk" data-team class="primary">本机提问</button>
+              <p class="small">可问状态、阻塞、目标、验收、进度和最近结果。本机查答会保留记录，不建单、不调用模型。</p>
+            </div>
+            <div class="stack tight fragment">
+              <button id="commandAnalyze" data-team>请求独立分析</button>
+              <p class="small">开放式问题可另建分析单，交由已绑定的 Codex 处理。派发须另行核准。</p>
+            </div>
+            <div class="stack tight fragment">
+              <button id="commandTask" data-team>指令转工单</button>
+              <p class="small">明确新增任务的范围和验收要求，提交后沿关联单查看进度。</p>
+            </div>
+          </div>
+        </aside>
+        <article class="panel padded stack" aria-labelledby="commandHistory">
+          <div class="between"><h2 id="commandHistory">原单对话</h2><small id="commandCount"></small></div>
+          <div id="commandTurns" class="stack"></div>
+        </article>
+      </div>
+      <div id="approvalCenter" class="stack" hidden></div>
     </div>
   </section>
   <section id="board" aria-labelledby="boardTitle" hidden>
@@ -1485,6 +1539,7 @@ $("teamForm").onsubmit = async event => {
   if (!edit || edit.locked || !online || sending || !$("teamForm").reportValidity()) return;
   const {area,expected,fixed,fields} = edit;
   const ag = area === "seat" && fixed.actor === AG_ACTOR;
+  const conversation = area === "command_center" && Object.hasOwn(commandKinds,fixed.op);
   const currentAG = state.team?.gateway?.antigravity;
   if (token !== edit.token || state.team?.version !== expected ||
       (ag && (!validAGGuard(currentAG) || currentAG.guard !== fixed.guard ||
@@ -1498,6 +1553,8 @@ $("teamForm").onsubmit = async event => {
   const body = {...fixed};
   try {
     for (const spec of fields) if (!spec.input.disabled) body[spec.name] = parseField(spec);
+    if (conversation && !state.items.some(item => item.id === body.job))
+      throw Error("请填写当前项目中已有的原工单号。");
     if (area === "design" && body.op === "freeze" && body.clear !== true)
       throw Error("请先处理影响签认的未决问题，再明确确认已清零。");
   } catch (error) {
@@ -1530,7 +1587,7 @@ $("teamForm").onsubmit = async event => {
       const message = rejection(response.error);
       if (reply.status === 412 || (reply.status === 409 &&
           /版本.*(?:冲突|变化|不符|过期)|请求号冲突|修订不匹配|StaleVersion/.test(message))) {
-        if (area === "design") {
+        if (area === "design" || area === "command_center") {
           edit.locked = true;
           notice("teamError","版本已变。请先复制本次内容，关闭后查看最新记录，勿直接重交。");
           return;
@@ -1546,6 +1603,11 @@ $("teamForm").onsubmit = async event => {
     $("teamDialog").close();
     if (ag) result(body.op === "ag_enable" ? "Antigravity 接入已启用。请复制提示词，在受信工程中核验本机接口。" : "已撤销 Antigravity 接入。");
     else if (seat && ["issue","observe"].includes(body.op)) revealSeat(body.actor,response.seat,body.op === "observe");
+    else if (conversation) {
+      if (commandJob !== body.job) $("commandQuery").value = "";
+      commandJob = body.job;
+      result("原工单 #"+body.job+" 的"+commandKinds[body.op]+"已记录，请查阅原单对话。");
+    }
     else {
       const id = response.result?.id;
       if (area === "design" && body.op === "create" && id) {
@@ -1556,7 +1618,7 @@ $("teamForm").onsubmit = async event => {
       result($("teamTitle").textContent+"已完成"+(id ? " · 编号 #"+id : "")+"。");
     }
   } catch {
-    if (area === "design" && edit) {
+    if ((area === "design" || area === "command_center") && edit) {
       edit.locked = true;
       notice("teamError","回执未确认。请先复制内容，关闭后核对原件，不要重交。操作号 "+data.request);
       return;
@@ -1571,6 +1633,123 @@ $("teamForm").onsubmit = async event => {
     await readStatus();
   }
 };
+
+// Command history is scoped to one original order. Polling never rebuilds an open form.
+let commandJob = null;
+const commandKinds = {ask:"本机提问",analysis:"独立分析",task:"指令转工单"};
+function commandDialog(op) {
+  const snapshot = state;
+  if (!snapshot.team?.command_center || !snapshot.items.some(row => row.id === commandJob)) return;
+  const lead = {
+    ask:"可直接追问，例如“现在进展如何？”或“为什么阻塞？”。答复依据本机当前记录，不调用模型。",
+    analysis:"仅将本次问题、原单标题和状态、同一原单最近两次本机提问用于独立分析，不附原单详情。建单不自动批准派发或扩大权限。请核对下方上下文，勿填写凭据。",
+    task:"请先核对同一目标是否已有承办单。写明任务范围、允许使用的材料和验收标准。转单不自动批准派发，不授予写仓或发布权限。"
+  };
+  const job = field("job","原工单号","number",{value:commandJob,wide:true});
+  const fields = [job];
+  if (op === "task") fields.push(field("title","任务标题","text",{limit:120,wide:true}));
+  fields.push(field("text",op === "task" ? "指令与验收要求" : "问题","long",{limit:1000,hint:"最多 1000 字"}));
+  teamForm("command_center",commandKinds[op],lead[op],{op},fields,
+    {ask:"本机查答",analysis:"确认建立分析单",task:"确认转工单"}[op]);
+  if (!job.input) return;
+  const context = group("stack tight small");
+  context.id = "commandContext";
+  context.tabIndex = 0;
+  job.box.append(context);
+  job.input.oninput = () => {
+    const order = snapshot.items.find(row => row.id === Number(job.input.value));
+    context.replaceChildren();
+    if (!order) {
+      context.append(el("p","未找到该工单，请核对原号。"));
+      return;
+    }
+    context.append(el("strong","#"+order.id+" · "+order.title+" · "+statusOf(order)[0]));
+    if (op !== "analysis") return;
+    const recent = snapshot.team.command_center.turns.filter(t => t.job === order.id && t.kind === "ask").slice(-2);
+    if (!recent.length) context.append(el("p","本单暂无本机提问。"));
+    for (const turn of recent) context.append(el("p","提问 #"+turn.id+"　"+turn.text,"prose"));
+  };
+  job.input.oninput();
+}
+function commandTurn(turn,orders) {
+  const row = record(group("between",group("row",badge(commandKinds[turn.kind],"info"),el("small","记录 #"+turn.id)),
+    el("time",format(turn.time))),el("p",turn.text,"prose"),el("p",turn.answer,"answer prose"));
+  row.dataset.commandTurn = turn.id;
+  if (turn.linked == null) return row;
+  const linked = orders.get(turn.linked);
+  if (!linked) {
+    row.append(el("p","关联工单 #"+turn.linked+" 暂无可核对的记录，请刷新后检查原件。","notice warn"));
+    return row;
+  }
+  const [label,color] = statusOf(linked);
+  const open = el("button","查看关联工单 #"+linked.id);
+  open.onclick = () => jumpToOrder(linked);
+  row.append(group("between",group("row",badge(label,color),el("strong",linked.title)),open));
+  if (linked.error || linked.reason) row.append(el("p",linked.error || linked.reason,"small prose"));
+  if (linked.candidate && !(linked.phase === "work" && linked.prior?.length)) {
+    row.append(evidence(finished(linked) ? "已接受结果" : "候选结果 · 尚未接受",linked.candidate,true));
+  }
+  return row;
+}
+function renderCommandExtras(model) {}
+function renderCommandCenter(model) {
+  show("commandTab",!!model);
+  const queryBox = $("commandQuery"), select = $("commandJob");
+  show("commandEmpty",!!model && !state.items.length);
+  show("commandDesk",!!model && state.items.length > 0);
+  if (!model || !state.items.length) {
+    commandJob = null;
+    queryBox.value = "";
+    select.replaceChildren();
+    $("commandFacts").replaceChildren();
+    $("commandTurns").replaceChildren();
+    text("commandHistory","原单对话");
+    text("commandCount","");
+    if (!model) {
+      if (!$("commandCenter").hidden) page("work");
+      if (edit?.area === "command_center" && $("teamDialog").open) $("teamDialog").close();
+      show("approvalCenter",false);
+      $("approvalCenter").replaceChildren();
+    } else renderCommandExtras(model);
+    return;
+  }
+  const term = queryBox.value.trim().toLowerCase();
+  const number = /^#(\d+)$/.exec(term), goal = /^目标\s*#?(\d+)$/.exec(term);
+  const rows = state.items.filter(item => !term || (number ? item.id === +number[1] : goal ? item.group === +goal[1] :
+    item.title.toLowerCase().includes(term) || String(item.id) === term || String(item.group || "") === term))
+    .sort((a,b) => b.id-a.id);
+  const active = rows.find(item => item.id === commandJob) || (!term || rows.length === 1 ? rows[0] : null);
+  commandJob = active?.id ?? null;
+  const options = rows.map(item => [String(item.id),"#"+item.id+(item.group ? " · 目标 "+item.group : "")+" · "+item.title]);
+  if (!active) options.unshift(["",rows.length ? "请选择原工单" : "没有匹配的工单"]);
+  if (select.options.length !== options.length || options.some(([id,title],i) =>
+    select.options[i].value !== id || select.options[i].textContent !== title)) {
+    select.replaceChildren(...options.map(([id,title]) => new Option(title,id)));
+  }
+  select.value = active ? String(active.id) : "";
+  select.disabled = !rows.length;
+  show("commandActions",!!active);
+  text("commandHistory",active ? "原工单 #"+active.id+" 的对话" : "原单对话");
+  const turns = active ? model.turns.filter(turn => turn.job === active.id).reverse() : [];
+  text("commandCount",active ? turns.length+" 条记录 · 最新在前" : "");
+  if (active) {
+    const [label,color] = statusOf(active);
+    const open = el("button","查看原单 #"+active.id);
+    open.onclick = () => jumpToOrder(active);
+    $("commandFacts").replaceChildren(el("strong",active.title),
+      group("between",badge(label,color),open),
+      fieldList(["工程",state.project],["目标",active.group ? "#"+active.group : "未关联"],["更新于",format(active.updated)]));
+  } else $("commandFacts").replaceChildren();
+  const orders = new Map(state.items.map(item => [item.id,item]));
+  entries("commandTurns",turns.map(turn => commandTurn(turn,orders)),active ? "还没有对话。可以先问“最近一次结果是什么？”" :
+    rows.length ? "找到多张工单，请按原号选定一张。" : "请核对工单号、目标号或标题。");
+  renderCommandExtras(model);
+}
+$("commandQuery").oninput = () => { commandJob = null; renderCommandCenter(state.team?.command_center); };
+$("commandJob").onchange = () => { commandJob = Number($("commandJob").value); renderCommandCenter(state.team?.command_center); };
+$("commandAsk").onclick = () => commandDialog("ask");
+$("commandAnalyze").onclick = () => commandDialog("analysis");
+$("commandTask").onclick = () => commandDialog("task");
 
 // Cards are a projection of real orders. The only route to acceptance is the original order.
 const columns = {todo:"待办",active:"进行中",hold:"挂起",review:"独验中",acceptance:"待验收",done:"已接受",cancelled:"已取消"};
@@ -2403,6 +2582,7 @@ $("observeSeat").onclick = () => configureSeat(undefined,true);
 function renderTeam() {
   const model = state.team;
   for (const button of all("[data-team-nav]")) button.hidden = !model;
+  renderCommandCenter(model?.command_center);
   renderDesign();
   show("gatewayTab",Boolean(model?.gateway));
   if (model?.gateway) renderGateway(model.gateway);

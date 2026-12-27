@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; base-uri 'none'; form-action 'none'">
-<title>跨 IDE 协作框架 · 设计评审</title>
+<title>KMOrchestrator（KanaMemoryOrchestrator）· 设计评审</title>
 <style>
 :root{--ink:#192f3b;--muted:#556c77;--line:#d9e2e4;--paper:#fff;--bg:#f3f6f6;--sea:#006d61;--soft:#dcf3eb;--amber:#905116;--warm:#fff0d9;--blue:#3053a2;--cool:#e9eefb;--red:#ac3e37;--rose:#ffebe9}
 *{box-sizing:border-box}body{margin:0;color:var(--ink);font:15px/1.64 system-ui,"Microsoft YaHei",sans-serif;background:var(--bg)}button,textarea,select{font:inherit;color:inherit}button,select{cursor:pointer}button,select,textarea{border:1px solid #cdd9dc;background:white;border-radius:9px;padding:8px 14px}button{font-weight:600;transition:background .12s,color .12s}button:hover{background:#f2f9f8;border-color:var(--sea)}button:focus-visible,select:focus-visible,textarea:focus-visible,a:focus-visible{outline:3px solid #d68b2b;outline-offset:3px}button:disabled{cursor:default;opacity:.45}h1,h2,h3,p{margin:0}h1{font-size:clamp(24px,3vw,33px);font-weight:720;letter-spacing:-.6px;line-height:1.4}h2{font-size:21px}h3{font-size:16px}a{color:var(--sea);text-underline-offset:4px;font-weight:600}small,.sub{font-size:13px;color:var(--muted)}.wrap{width:min(1192px,93%);margin:auto}.row,.between,.bar,.brand,.tagline{display:flex;gap:12px;align-items:center}.between,.bar{justify-content:space-between}.row,.between,.bar{flex-wrap:wrap}header{background:#122d38;color:#fff}.bar{min-height:72px;padding:14px 0}.brand{font-size:18px;font-weight:680}.brand svg{width:34px}.meta{font-size:13px;font-weight:500;color:#b5c9ce;border-left:1px solid #43606a;padding-left:15px}.badge,.pill{border-radius:6px;font-size:12px;font-weight:650;padding:3px 9px;display:inline-flex;align-items:center;gap:6px;white-space:nowrap}.badge{color:#9cebce;border:1px solid #386362;background:#1a4047}.export{font-size:14px;color:#e5ffff;background:transparent;border-color:#52717a}.export:hover{background:#28515c;border-color:#aecaca}.lede{padding:26px 0 20px}.lede p{color:var(--muted);margin-top:6px}.steps{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:0 0 18px}.steps button{display:flex;align-items:center;gap:12px;position:relative;padding:16px;background:#fff;text-align:left;border:1px solid var(--line);border-radius:12px}.steps button:hover{border-color:#559a8b}.steps .num{font:600 13px/1.5 ui-monospace,monospace;display:grid;place-items:center;min-width:34px;height:34px;border-radius:9px;color:#45606b;background:var(--bg)}.steps strong,.steps small{display:block}.steps small{font-weight:400}.steps button[aria-pressed=true]{background:#e2f4ee;border-color:#27907c;box-shadow:inset 0 0 0 1px #27907c;color:#075c52}.steps button[aria-pressed=true] .num,.primary{background:var(--sea);color:#fff;border-color:var(--sea)}.primary:hover{background:#045c52}.panel,.foot{background:var(--paper);border-radius:16px;border:1px solid var(--line);overflow:hidden}.pad{padding:22px 24px}.phead{border-bottom:1px solid var(--line)}.phead p{margin-top:3px;color:var(--muted);font-size:14px}.links{font-size:14px}.cool{background:var(--cool);color:var(--blue)}.good{background:var(--soft);color:var(--sea)}.risk{background:var(--warm);color:var(--amber)}.bad{background:var(--rose);color:var(--red)}.plain{background:#e9eef1;color:#48616f}.board{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.col{background:var(--bg);border-radius:11px;padding:13px;min-width:0}.col .cap{display:flex;align-items:center;gap:8px;font-weight:650;font-size:14px;margin-bottom:12px}.dot{width:9px;height:9px;border-radius:3px;display:inline-block;background:#93a7af}.dot.c1{background:#4779dd}.dot.c2{background:#d19649}.dot.c3{background:#158975}.card{display:block;text-align:left;width:100%;padding:14px;border-color:var(--line);box-shadow:0 2px 4px #203c4610;min-height:136px}.card[aria-pressed=true]{border-color:#178775;box-shadow:inset 0 0 0 1px #178775;background:#f7fffc}.card b,.card small{display:block;margin-top:9px}.card small{font-weight:400}.empty{display:grid;font-size:13px;color:var(--muted);min-height:136px;border:1px dashed #c5d4d8;border-radius:9px;place-items:center}.detail{margin-top:18px;background:#f6faf9;border-left:3px solid #217f70;border-radius:4px 10px 10px 4px;padding:17px 20px}.detail p{margin-top:6px;font-size:14px}.detail b{color:#13594f}.detail.risk{background:#fff8ed;border-color:#bd772e;color:var(--ink)}.detail.risk b{color:var(--amber)}.inline{font-size:13px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}.inline button{padding:5px 10px;font-size:13px}.inline button[aria-pressed=true]{background:var(--ink);color:white;border-color:var(--ink)}.track{display:flex;gap:7px;align-items:center;flex-wrap:wrap;font-size:13px;margin:9px 0}.track .stage{display:flex;align-items:center;gap:6px}.stage+.stage:before{content:'→';color:#79939d}.split{display:grid;grid-template-columns:minmax(240px,.8fr) minmax(0,1.6fr);gap:24px}.tools{display:grid;gap:13px;align-content:start;background:#f5f8f9;border-radius:12px;padding:18px}.tools label{font-size:14px;font-weight:600;display:block}.tools select{display:block;margin-top:5px;width:100%;font-weight:400;padding:8px}.tools .check{display:flex;align-items:center;gap:8px}.check input{accent-color:var(--sea);width:16px;height:16px}.output{align-self:center;min-width:0}.nodes{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:16px}.node{background:white;border:1px solid var(--line);padding:16px;border-radius:12px}.node strong,.node small{display:block;margin:5px 0}.node strong{font-size:17px}.node small{line-height:1.5}.rail{display:flex;align-items:stretch;margin-top:19px}.rail button{border-radius:0;border-right:0;flex:1;padding:12px 5px;background:#f4f8f8;font-size:14px}.rail button:first-child{border-radius:9px 0 0 9px}.rail button:last-child{border-radius:0 9px 9px 0;border-right:1px solid var(--line)}.rail .here{color:white;background:var(--sea);border-color:var(--sea)}.rail .past{background:var(--soft);color:var(--sea)}.rail small{display:block;font:12px monospace;color:inherit;margin-bottom:6px}.navstep{font-size:14px;margin-top:17px}.foot{padding:19px 24px;margin-top:16px}.foot textarea{resize:vertical;display:block;min-height:66px;width:100%;margin-top:11px;font-size:14px}.foot select{padding:5px 9px;font-size:13px}.footnote{padding:18px 0 30px;color:var(--muted);font-size:13px}.toast{font-size:13px;color:var(--sea);margin-top:7px}.toast:empty{display:none}.cover{margin-top:2px;font-size:13px}.meter{display:flex;gap:4px;margin-top:7px}.meter span{flex:1;height:5px;border-radius:4px;background:#d6e1e4}.meter .on{background:#1b907a}
@@ -216,15 +216,28 @@
 .studio summary{cursor:pointer;color:var(--sea);font-weight:600;margin-top:12px}
 .studio .mctrl button[aria-pressed=true]{background:var(--sea);color:white}
 @media(min-width:1101px){.zone button span{margin-left:4px}}
-@media(min-width:741px) and (max-width:1100px){.zone{grid-template-columns:repeat(5,minmax(0,1fr))}}
-@media(min-width:481px) and (max-width:740px){.zone{grid-template-columns:repeat(5,minmax(0,1fr))}}
-@media(max-width:480px){.zone{grid-template-columns:repeat(3,minmax(0,1fr))}.zone button:last-child{grid-column:1/-1}}
+@media(max-width:1100px){.zone{grid-template-columns:repeat(6,minmax(0,1fr))}.zone button:last-child{grid-column:span 2}}
+@media(max-width:740px){.zone{grid-template-columns:repeat(4,minmax(0,1fr))}}
+@media(max-width:480px){.zone{grid-template-columns:repeat(3,minmax(0,1fr))}}
+/* S7.6 指挥与审批 */
+.command .mchoices{margin:12px 0}
+.command .mchoices select{width:100%}
+.command .ticket label{display:block;font-weight:600}
+.command .mlog{max-height:26em;overflow:auto}
+.command .mlog li{grid-template-columns:auto minmax(0,1fr)}
+.command .mlog b{font:600 13px/1.65 system-ui;color:var(--sea)}
+.command .receipt{margin-top:0}
+.command .mactive .row:last-child{gap:6px}
+.command .detail p{white-space:pre-wrap}
+.command .mtools{align-self:start}
+.command .mtools button{text-align:left}
+.command .toast{font-size:14px;margin:10px 0 0}
 </style>
 </head>
 <body>
-<header><div class="wrap bar"><div class="brand"><svg viewBox="0 0 36 36" fill="none" aria-hidden="true"><path d="M3 10 18 2l15 8-15 8z" fill="#95EBD3"/><path d="m3 18 15 8 15-8M3 26l15 8 15-8" stroke="#95EBD3" stroke-width="3.2" stroke-linejoin="round"/></svg>跨 IDE 协作框架 <span class="meta">第四版 · S3.5</span></div><div class="row"><span class="badge">仅离线演示</span><button class="export" id="export">导出反馈 <span id="count">0</span> ↓</button></div></div><nav id="zones" class="zone wrap" aria-label="设计分区"></nav></header>
+<header><div class="wrap bar"><div class="brand"><svg viewBox="0 0 36 36" fill="none" aria-hidden="true"><path d="M3 10 18 2l15 8-15 8z" fill="#95EBD3"/><path d="m3 18 15 8 15-8M3 26l15 8 15-8" stroke="#95EBD3" stroke-width="3.2" stroke-linejoin="round"/></svg>KMOrchestrator <span class="meta">第四版 · S3.5</span></div><div class="row"><span class="badge">仅离线演示</span><button class="export" id="export">导出反馈 <span id="count">0</span> ↓</button></div></div><nav id="zones" class="zone wrap" aria-label="设计分区"></nav></header>
 <main class="wrap">
-<div class="between lede"><div><h1 id="headline">跨 IDE 协作框架</h1><p id="standfirst">离线设计预览</p></div><div class="cover" id="cover"></div></div>
+<div class="between lede"><div><h1 id="headline">KMOrchestrator</h1><p id="standfirst">离线设计预览</p></div><div class="cover" id="cover"></div></div>
 <nav class="steps" aria-label="选择设计场景" id="nav"></nav>
 <section class="panel" aria-labelledby="title"><div class="between pad phead"><div><h2 id="title"></h2><p id="intro"></p></div><a class="links" id="spec" target="_blank" rel="noopener noreferrer">查看专题设计 ↗</a></div>
 <div id="demo" class="pad"></div></section>
@@ -795,7 +808,18 @@ const designSteps=[
 pages.push(...designSteps.map(step=>[...step,'s75',['三端入口与能力','验收方案']]));
 zones.push(['设计中心','S7.5',designSteps.map((_,i)=>designPage+i)]);
 zoneTitles.push(['设计中心 · 三端动态岗位','S7.5 离线演练　/　S7d 仅设计。所有身份、回件和决定均为模拟，未接入任何执行入口。']);
-const zoneOrder=[bootZone,designZone,runZone,runZone+1,0,1,5,4,2,3];
+const commandPage=pages.length,commandZone=zones.length;
+const commandSteps=[
+ ['连续对话','本机问答 · 明确指令','原单办到哪里了？','先问进度，再追问原因。提问只查本页记录。需要深入分析时单独确认指令。'],
+ ['逐级上报','原件 · 归并 · 上报','谁需要决定这两件事？','按来源核对原件，组长汇总后交项目统筹上报。保留每项请求的边界和分歧。'],
+ ['审批问卷','逐题决定 · 给出理由','逐项核准哪些操作？','每题分别答复。暂缓后可补充说明再决定，已决定的事项保留原件。'],
+ ['授权与恢复','范围 · 时限 · 原号','核准之后，原岗能继续吗？','模拟核对权限、停令与在途。预扣、实领和回件按原操作号分开记录。'],
+ ['通知与审计','未读 · 重连 · 复验','断线期间发生了什么？','通知只用于提醒。重连按序补读，从原单追查申请、决定和结果。']
+];
+pages.push(...commandSteps.map(step=>[...step,'s76',['决策与请求','权限与数据流向','验收方案']]));
+zones.push(['指挥与审批','S7.6',commandSteps.map((_,i)=>commandPage+i)]);
+zoneTitles.push(['指挥与审批 · BRAND-23','S7.6 离线演练　/　#23　KMOrchestrator（KanaMemoryOrchestrator）更名。记录仅存本页，不连接服务、不派发、不改名。']);
+const zoneOrder=[bootZone,designZone,commandZone,runZone,runZone+1,0,1,5,4,2,3];
 const runButton=(key,label,main=false,disabled=false)=>'<button data-run="'+key+'" '+(main?'class="primary" ':'')+(disabled?'disabled':'')+'>'+label+'</button>';
 const runTicket=(label,state,kind,owner,next,actions='')=>'<section class="ticket '+(kind==='good'?'ready':kind==='plain'?'wait':'')+'"><div class="between"><strong>'+label+'</strong>'+pill(state,kind)+'</div><p>'+owner+'</p><small>'+next+'</small>'+actions+'</section>';
 function runFrame(heading,inner,keys){
@@ -1300,6 +1324,220 @@ function designAction(key){
  const selector=key.startsWith('trial')?'[data-trial="'+studio.trial+'"]':'[data-design="'+key+'"]:not(:disabled)';
  ($('demo').querySelector(selector)||$('demo').querySelector('.primary:not(:disabled)'))?.focus({preventScroll:true});
 }
+// S7.6 使用独立的合成原单和手动时钟。提问、通知和问卷没有执行入口。
+const commandQuestions=[
+ ['A','执行岗','核准原通道续领？','仅 #23，绑定的 Codex 只读分析更名候选。按次预扣，最多 3 次。'],
+ ['B','复核岗','在本页附上名称对照？','可选，只显示原单的两种写法。复核岗建议保留全称，执行岗建议只列简称。']
+];
+const blankAnswers=()=>({choice0:'',choice1:'',reason0:'',reason1:'',quota:'1',term:'30'});
+const newCommand=()=>({
+ draft:{query:'',...blankAnswers()},chat:[],intent:'',confirmed:false,closed:false,level:0,version:1,
+ answers:[null,null],grant:null,stop:false,platform:false,pending:null,operations:[],minute:0,
+ online:true,cursor:0,read:0,alerts:[],audit:[],notice:''
+});
+let command=newCommand();
+const cmdBtn=(key,title,primary=false,disabled=false)=>
+ '<button data-command="'+key+'"'+(primary?' class="primary"':'')+(disabled?' disabled':'')+'>'+title+'</button>';
+const cmdNext=i=>cmdBtn('go'+i,'前往'+commandSteps[i][0]+' →',true);
+const cmdLog=items=>'<ol class="mlog">'+items.map(([label,text])=>'<li><b>'+safe(label)+'</b><span>'+safe(text)+'</span></li>').join('')+'</ol>';
+const cmdReason=(name,title,placeholder='')=>'<label>'+title+'<textarea rows="2" maxlength="500" data-answer="'+name+
+ '" placeholder="'+placeholder+'">'+safe(command.draft[name])+'</textarea></label>';
+const cmdSelect=(name,title,choices)=>'<label>'+title+'<select data-answer="'+name+'">'+choices.map(value=>
+ '<option value="'+value+'"'+(value===command.draft[name]?' selected':'')+'>'+(value||'请逐题选择')+'</option>').join('')+'</select></label>';
+const cmdID=c=>'R23 v'+c.version;
+const cmdStatus=c=>c.closed?'已结案':c.pending?'原件待核':c.operations.length===3?'待签收':c.stop?'停令中':c.platform?'待平台审批':c.grant?
+ (c.grant.revoked?'已撤销':c.minute>=c.grant.until?'已到期':c.grant.left?'核准有效':'额度用尽'):
+ c.answers[0]?.choice||['缺通道核准','待归并','待上报','待答复'][c.level];
+function commandChat(c){
+ const prompts=['#23 现在到哪一步了？','下一步要我做什么？'];
+ const log=c.chat.length?cmdLog(c.chat):'<p class="msummary">模拟主控 · 可用下面的示例连续追问。原单状态为假设。</p>';
+ const actions=c.closed?detail('只查原交付','模拟交付 D23 已结案。沿原号查看，不重开、不补派。'):
+  c.confirmed?detail('原单 #23 · '+c.intent,'BRAND-23 已有同一目标。当前状态为'+cmdStatus(c)+'，未创建新工单。',true)+
+   '<div class="mctrl">'+(c.level?cmdNext(1):cmdBtn('request','由阻塞生成请求',true))+'</div>':
+  '<div class="mctrl">'+cmdBtn('task','转为任务')+cmdBtn('analysis','请求 Codex 深入分析')+cmdBtn('closed','模拟原单已结')+'</div>'+
+  (c.intent?detail('指令预览 · '+c.intent,'沿 #23 只读检查名称对照与更名候选。只提交原单片段，可能消耗订阅额度。提问内容不随附，不含改目录、提交或发布。')+
+  '<div class="mctrl">'+cmdBtn('confirm','确认指令并查原单',true)+cmdBtn('cancel','取消')+'</div>':'');
+ return '<div class="msides"><section class="ticket"><h3>主控对话 · 只查本页</h3>'+log+
+  '<div class="mctrl">'+prompts.map((title,i)=>cmdBtn('prompt'+i,title)).join('')+'</div><br>'+
+  cmdReason('query','继续提问','可问进度、阻因和下一步。请勿输入凭据。')+
+  '<div class="mctrl">'+cmdBtn('ask','本机提问',true)+'</div></section><section class="ticket"><h3>明确指令</h3>'+
+  '<p>仅预览固定指令。提问中出现“同意”或“执行”不会产生授权。</p>'+actions+'</section></div>';
+}
+function commandReport(c){
+ if(!c.level)return detail('尚无申请','先确认指令，再从原单的权限缺口生成请求。')+'<div class="mctrl">'+cmdNext(0)+'</div>';
+ return '<div class="tickets dual">'+commandQuestions.map(([id,seat,title,scope])=>
+  runTicket(seat+' · #23-'+id,'v'+c.version,'cool',title,scope)).join('')+'</div>'+
+  '<ol class="hpath"><li><strong>原岗 · 2 份原件</strong>同来源、同版本、同内容重报只查原件。</li>'+
+  '<li><strong>组长 · '+(c.level>=2?'已归并':'待归并')+'</strong>按 BRAND-23 汇总，必需与可选分别保留。</li>'+
+  '<li><strong>项目统筹 · '+(c.level===3?'已上报':'待上报')+'</strong>主控按 '+cmdID(c)+' 逐题答复。中间岗位不能代签。</li></ol>'+
+  '<div class="mctrl">'+cmdBtn('duplicate','模拟原件重报')+cmdBtn('merge','组长归并',c.level===1,c.level!==1)+
+  cmdBtn('escalate','项目统筹上报',c.level===2,c.level!==2)+(c.level===3?cmdNext(2):'')+'</div>';
+}
+function commandForm(c){
+ if(c.level!==3)return detail('尚未上报','请先按原件逐级上报，主控不能跳过来源核对。',true)+'<div class="mctrl">'+cmdNext(1)+'</div>';
+ const cards=commandQuestions.map(([id,seat,title,scope],i)=>{
+  const answer=c.answers[i],open=!answer||answer.choice==='暂缓';
+  const result=answer?detail(answer.choice+(i||answer.choice!=='批准'?'':' · '+answer.quota+' 次 / '+answer.term+' 分钟'),safe(answer.reason)):'';
+  const fields=open?'<div class="mchoices">'+cmdSelect('choice'+i,'主控决定',['','批准','拒绝','暂缓'])+
+   (i?'':cmdSelect('quota','最多次数',['1','2','3'])+cmdSelect('term','有效分钟',['15','30','60']))+'</div>'+
+   cmdReason('reason'+i,'理由或补充说明','说明本题范围、风险或暂缓原因')+
+   '<div class="mctrl">'+cmdBtn('answer'+i,'提交第 '+(i+1)+' 题',true)+cmdBtn('note'+i,'仅补充说明')+'</div>':'';
+  return runTicket((i+1)+'　'+title,answer?.choice||'待答复',open?'risk':'plain',scope,
+   seat+' · #23-'+id+' v'+c.version+' · '+(i?'不影响原岗权限':'仅核准此目标的原绑定'),result+fields);
+ }).join('');
+ return '<div class="tickets dual">'+cards+'</div>'+
+  (c.answers[1]?.choice==='批准'?detail('名称对照','简称 KMOrchestrator　全称 KanaMemoryOrchestrator'):'')+
+  '<div class="mctrl">'+cmdNext(3)+'</div>';
+}
+function commandResume(c){
+ const g=c.grant,active=g&&!g.revoked&&c.minute<g.until&&g.left>0;
+ const stats=g?'原岗 · #23　剩余 '+g.left+' / '+g.quota+' 次，T+'+g.until+' 分钟到期。':'需要第 1 题的有效核准。';
+ const op=c.pending||c.operations.at(-1);
+ return '<div class="tickets dual">'+runTicket('绑定 Codex · 只读分析',cmdStatus(c),active&&!c.stop&&!c.pending?'good':'risk',stats,
+  '手动时钟 T+'+c.minute+' 分钟。到期或撤销不撤回在途，也不恢复旧许可。',
+  '<div class="mctrl">'+cmdBtn('resume','模拟原号恢复',true)+cmdBtn('stop',c.stop?'解除模拟停令':'设置模拟停令')+
+  cmdBtn('expire','推进至期限',false,!g||c.minute>=g.until)+cmdBtn('revoke','撤销核准',false,!g||g.revoked)+'</div>')+
+  runTicket('原操作 · '+(op?.id||'尚未预扣'),c.pending?'在途待核':op?'已收件':'未实领',c.pending?'risk':'plain',
+  '累计预扣 '+c.operations.length+' 次，实领 '+c.operations.length+' 次，收件 '+c.operations.filter(o=>o.done).length+' 次。',
+  '每次只模拟一次领取。回执丢失时保留预扣，复验原件后才能继续。',
+  '<div class="mctrl">'+cmdBtn('lost','模拟回执丢失',false,!c.pending||c.pending.lost)+
+  cmdBtn('verify','复验原回件',true,!c.pending)+'</div>')+'</div>'+
+  detail('平台审批独立办理','沙箱、系统和外部平台弹窗须回原入口处理。这里的决定无法替代平台审批，也不授权跨端换岗。',true)+
+  '<div class="mctrl">'+cmdBtn('platform',c.platform?'模拟查到平台原回执':'模拟平台拦截')+cmdBtn('other','模拟跨目标使用')+
+  (c.level===3&&!c.pending&&c.operations.length<3&&(c.answers[0]?.choice==='拒绝'||(g&&!active))?cmdBtn('revise','沿原单另起申请版本'):cmdNext(2))+cmdNext(4)+'</div>';
+}
+function commandAudit(c){
+ const unread=c.alerts.slice(c.read,c.cursor).map((item,i)=>['N'+(c.read+i+1),item.text]);
+ return '<div class="msides"><section class="ticket"><h3>未读通知 · '+unread.length+'</h3><p>已读至 N'+c.read+'，已送达 N'+c.cursor+
+  '。断开仅影响通知，不中止办理。</p>'+(unread.length?cmdLog(unread):'<p class="msummary">当前没有已送达的未读通知。</p>')+
+  '<div class="mctrl">'+cmdBtn('read','标记已读',true,!unread.length||!c.online)+cmdBtn('replay','重放通知',false,!c.online||!c.cursor)+'</div></section>'+
+  '<section class="ticket"><h3>原单审计 · #23</h3>'+cmdLog(c.audit.length?c.audit:[['—','尚无操作']])+
+  '<div class="mctrl">'+cmdBtn('stale','模拟旧版答复',false,c.level!==3)+cmdBtn('receipt','重放已核回件',false,!c.operations.some(op=>op.done))+
+  cmdNext(3)+'</div></section></div>';
+}
+function commandScreen(){
+ const c=command;
+ $('demo').innerHTML='<div class="journey studio command"><div class="mactive"><div class="row">'+pill('模拟 #23','cool')+
+  '<b>'+(c.level?cmdID(c):'BRAND-23')+'</b>'+pill(cmdStatus(c),'plain')+(c.stop?pill('有停令','bad'):'')+'</div><div class="row">'+
+  cmdBtn('unread','未读 '+(c.cursor-c.read))+cmdBtn('connect',c.online?'断开通知':'重连通知')+cmdBtn('reset','重置演练')+'</div></div>'+
+  [commandChat,commandReport,commandForm,commandResume,commandAudit][page-commandPage](c)+
+  '<p class="toast" role="status" id="commandNotice">'+safe(c.notice)+'</p></div>';
+ c.notice='';
+}
+function cmdNotify(c,item){
+ if(c.alerts.some(entry=>entry.event===item.event)){c.notice='原事件已送达，未重复计入未读。';return;}
+ c.alerts.push(item);
+ if(c.online)c.cursor=c.alerts.length;
+}
+function cmdRecord(text,alert=''){
+ const c=command;
+ c.notice=text;
+ c.audit.push(['T+'+c.minute,(c.level?cmdID(c):'#23')+' · '+text]);
+ if(alert)cmdNotify(c,{event:c.audit.length,text:'#23 · '+cmdID(c)+' · '+alert});
+}
+function cmdAsk(c){
+ const query=c.draft.query.trim();
+ if(!query){c.notice='请填写问题或选择示例。';return;}
+ const next=c.closed?'原交付 D23 已归档，不重开。':c.pending?'原岗核对 '+c.pending.id+'，禁止补派。':
+  c.operations.length===3?'主控到工单中心核查验收。':c.stop?'请主控先核实停令。':c.platform?'请查平台原入口。':
+  c.grant&&cmdStatus(c)==='核准有效'?'请核对原通道、席位与实领。':
+  c.answers[0]?.choice==='拒绝'||c.grant?'原许可不可用，条件变化后重新申请。':
+  ['执行岗等待通道核准，请确认指令。','等待组长归并。','等待项目统筹上报。','等待主控逐题答复。'][c.level];
+ const reply=/#(?!23\b)\d/.test(query)?'本页只有 #23 的模拟原件，请核对对象。':
+  'BRAND-23 · #23 · '+cmdStatus(c)+'。'+next+' 已收件 '+c.operations.filter(op=>op.done).length+' 次。';
+ c.chat.push(['主控',query],['本机',reply]);
+ c.draft.query='';
+}
+function cmdAnswer(c,i,note,version){
+ if(version!==c.version)return cmdRecord('并发冲突 · 旧版答复被拒绝。回读 '+cmdID(c)+' 第 1 题为'+(c.answers[0]?.choice||'待答复')+'。');
+ const choice=c.draft['choice'+i],reason=c.draft['reason'+i].trim();
+ if(c.level!==3||c.answers[i]&&c.answers[i].choice!=='暂缓')return;
+ if(!reason||(!note&&!choice)){c.notice='请逐题选择决定并填写理由。仅补充说明时只需填写文字。';return;}
+ const quota=+c.draft.quota,term=+c.draft.term;
+ const permit=!note&&i===0&&choice==='批准';
+ if(permit&&(![1,2,3].includes(quota)||![15,30,60].includes(term))){c.notice='超出原申请范围。';return;}
+ if(!note)c.answers[i]={choice,reason,quota,term};
+ if(permit)c.grant={quota,left:quota,until:c.minute+term,revoked:false};
+ const receipt='主控 · 第 '+(i+1)+' 题'+(note?'补充说明':choice);
+ cmdRecord(receipt+(permit?'，原通道核权通过，限 #23 '+quota+' 次，T+'+c.grant.until+' 分钟到期，未实领':'')+'。'+reason,receipt);
+ c.draft['reason'+i]='';c.draft['choice'+i]='';
+}
+function cmdResume(c,target){
+ const g=c.grant;
+ if(target!=='#23')return cmdRecord('拒绝跨目标使用。核准仅限原单 #23。');
+ if(c.pending)return cmdRecord('原操作 '+c.pending.id+' 未决，保留原预扣和席位，禁止补派。');
+ if(c.stop)return cmdRecord('停令中，禁止实领。');
+ if(c.platform)return cmdRecord('待平台审批，回原入口核查。禁止实领。');
+ if(c.operations.length>=3)return cmdRecord('已到待签收，请到工单中心核查。');
+ if(!g||g.revoked||c.minute>=g.until||!g.left)return cmdRecord('不可恢复 · '+cmdStatus(c)+'。请核对原申请。');
+ const stage=['制作','无材料自检','独验'][c.operations.length];
+ const id='OP23-'+(c.operations.length+1);
+ g.left--;
+ c.pending={id,request:cmdID(c),done:false,lost:false};
+ c.operations.push(c.pending);
+ cmdRecord(id+' · 原通道核对停令、绑定、前置与空席，预扣 1 次。');
+ cmdRecord(id+' · '+stage+'岗实领，启动后在途。',id+' 已实领');
+}
+function cmdReceive(c,op){
+ if(!op)return;
+ if(op.done)return cmdRecord(op.id+' 属于 '+op.request+'，原回件已核对，重放不重复结算。');
+ if(c.pending!==op||op.request!==cmdID(c))return cmdRecord('原操作与当前申请不符，请核对原件。');
+ op.done=true;c.pending=null;
+ cmdRecord(op.id+' 核对原回件，收件一次并释放席位。未新增预扣。',op.id+' 已收件');
+}
+function commandAction(key){
+ const c=command,g=c.grant;
+ if(key==='unread')key='go4';
+ if(key.startsWith('go')){
+  page=commandPage+Number(key.at(-1));showPage();$('nav').querySelector('[aria-pressed=true]').focus();return;
+ }
+ if(key==='reset')command=newCommand();
+ if(key==='prompt0'||key==='prompt1')c.draft.query=$('demo').querySelector('[data-command="'+key+'"]').textContent;
+ if(key==='ask')cmdAsk(c);
+ if(key==='task'||key==='analysis'||key==='cancel')c.intent={task:'转为任务',analysis:'请求 Codex 深入分析',cancel:''}[key];
+ if(key==='closed'&&!c.confirmed){c.closed=true;cmdRecord('模拟已结案。查原交付 D23。');}
+ if(key==='confirm'&&c.intent&&!c.confirmed&&!c.closed){c.confirmed=true;cmdRecord('主控确认'+c.intent+'，查回 #23。未建新单、未预扣。');}
+ if((key==='request'||key==='duplicate')&&c.confirmed){
+  if(c.level)cmdRecord('原件重报 · 仍为 2 份，未重复通知。');
+  else if(c.stop||c.platform)cmdRecord('请先核对停令与平台审批，通道核准无法解除当前阻塞。');
+  else{
+   c.level=1;cmdRecord('原岗提交 #23-A 与 #23-B，等待组长归并。','新增两份申请');page=commandPage+1;showPage();return;
+  }
+ }
+ if(key==='merge'&&c.level===1){c.level=2;cmdRecord('组长归并两份原件，保留分歧。');}
+ if(key==='escalate'&&c.level===2){c.level=3;cmdRecord('项目统筹上报 2 题。','2 题待答复');}
+ if(key.startsWith('answer')||key.startsWith('note'))cmdAnswer(c,+key.at(-1),key.startsWith('note'),c.version);
+ if(key==='stop'){c.stop=!c.stop;cmdRecord(c.stop?'主控设置停令。':'主控解除模拟停令，未自动派发。','停令变化');}
+ if(key==='expire'&&g){c.minute=g.until;cmdRecord('原通道期限已到。','核准到期');}
+ if(key==='revoke'&&g&&!g.revoked){g.revoked=true;cmdRecord('主控撤销后续核准，在途仍按原号核对。','核准撤销');}
+ if(key==='revise'&&!c.pending&&c.level===3&&(c.answers[0]?.choice==='拒绝'||g&&(g.revoked||!g.left||c.minute>=g.until))){
+  c.version++;c.level=1;c.grant=null;c.answers=[null,null];Object.assign(c.draft,blankAnswers());
+  cmdRecord('模拟条件变化，原岗重新申请。旧版答复与剩余额度不沿用。','申请换版');page=commandPage+1;showPage();return;
+ }
+ if(key==='resume'||key==='other')cmdResume(c,key==='other'?'#24':'#23');
+ if(key==='platform'){
+  c.platform=!c.platform;
+  cmdRecord(c.platform?'平台审批拦截此操作，请回平台原入口处理。工作台不可代批。':'模拟原入口回执核对通过，仍须复查本机授权。');
+ }
+ if(key==='lost'&&c.pending){c.pending.lost=true;cmdRecord(c.pending.id+' 回执丢失，原操作未决。','原操作未决');}
+ if(key==='verify')cmdReceive(c,c.pending);
+ if(key==='connect'){
+  c.online=!c.online;
+  if(c.online){
+   const delta=c.alerts.length-c.cursor;c.cursor=c.alerts.length;
+   c.notice='身份与范围复查通过，补读 '+delta+' 条通知。';
+  }else c.notice='通知已断开。可模拟原岗进展，再重连补读。';
+ }
+ if(key==='read'&&c.online){c.read=c.cursor;c.notice='已读至 N'+c.read+'，未改变答复或实领。';}
+ if(key==='replay'&&c.cursor)cmdNotify(c,c.alerts[c.cursor-1]);
+ if(key==='stale')cmdAnswer(c,0,false,c.version-1);
+ if(key==='receipt')cmdReceive(c,c.operations.find(op=>op.done));
+ commandScreen();
+ if(key==='ask'||key.startsWith('prompt')){
+  const log=$('demo').querySelector('.mlog');if(log)log.scrollTop=log.scrollHeight;
+  mFocus('[data-answer="query"]');
+ }else mFocus('[data-command="'+key+'"]:not(:disabled)');
+}
 const topics=[...new Set(pages.flatMap(p=>p[5]))];
 const notes=Object.fromEntries(topics.map(t=>[t,{vote:'未评议',note:''}]));
 let page=bootPage, selected=2, filter=0, step=0, restart=false, fault='ok', subject=topics[0];
@@ -1398,6 +1636,7 @@ function showPage(){
  if(page===entryPage+1)phaseScreen();
  if(zone===bootZone)[orderScreen,versionScreen,rescueScreen][page-bootPage]();
  if(zone===designZone)designScreen();
+ if(zone===commandZone)commandScreen();
  if(page===1){
  $('demo').innerHTML=split(pick('p','申请者基准优先级',['P0 未核准','P0 已核准','P1','P2','P3','P4'])+pick('mode','资源管理方式',['逻辑预约','只读观测','受控分配'])+pick('condition','当前条件',['安全点已核实','提交临界区','外部效果未知','独立复核中','信号或回读缺失'])+'<label class="check"><input type="checkbox" data-field="stop" '+(choices.stop?'checked':'')+'>存在有效停令</label>');
  schedule();
@@ -1428,6 +1667,9 @@ $('zones').addEventListener('click',e=>{
  $('zones').querySelector('[aria-pressed=true]').focus({preventScroll:true});
 });
 $('demo').addEventListener('input',e=>{
+ if(zone===commandZone&&'answer' in e.target.dataset){
+  command.draft[e.target.dataset.answer]=e.target.value;
+ }
  if(e.target.id==='designNote'){
   studio.draft=e.target.value;
   $('demo').querySelectorAll('[data-design^="option"]').forEach(button=>button.disabled=!!studio.draft.trim());
@@ -1438,6 +1680,7 @@ $('demo').addEventListener('input',e=>{
 $('demo').addEventListener('click',e=>{
  const b=e.target.closest('button');if(!b||b.disabled)return;
  const d=b.dataset;
+ if(zone===commandZone&&'command' in d){commandAction(d.command);return;}
  if(zone===designZone&&('design'in d||'trial'in d)){designAction(d.design??'trial'+d.trial);return;}
  if('boot'in d){bootAction(d.boot);return;}
  if('run'in d){

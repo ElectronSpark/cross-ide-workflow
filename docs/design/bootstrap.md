@@ -1,4 +1,6 @@
-# S3.5 · 首次自托管
+# KMOrchestrator（KanaMemoryOrchestrator）· S3.5 首次自托管
+
+KMOrchestrator 保留 `workflow` 命令和原始配置路径，旧实例按原工程标识核对。
 
 [运行入口](../../README.md) · [Rust 模块](rust-modules.md) · [判据 BO-01 至 BO-10](acceptance.md#self-host-checks) · [实测记录](s35-acceptance.md) · [项目清单](bootstrap.json) · [离线原型](index.html)
 

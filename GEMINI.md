@@ -1,6 +1,6 @@
-# Antigravity 工作台
+# KMOrchestrator（KanaMemoryOrchestrator）· Antigravity 工作台
 
-仅在用户要求接入或使用本工程协作工作台时执行。使用已打开的单一工程根目录。在其他目录、未受信任的工作空间或用户拒绝操作时停下，不更改信任或全局配置。根目录的 AGENTS.md 适用于工程维护。Antigravity 仅使用下列专岗路径，不执行主控操作。
+仅在用户要求接入或使用本工程 KMOrchestrator 协作工作台时执行。使用已打开的单一工程根目录。在其他目录、未受信任的工作空间或用户拒绝操作时停下，不更改信任或全局配置。根目录的 AGENTS.md 适用于工程维护。Antigravity 仅使用下列专岗路径，不执行主控操作。
 
 ## 一句话接入
 

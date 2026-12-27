@@ -72,11 +72,83 @@
     "checks": "S7.5e"
   },
   {
+    "id": "S76A",
+    "phase": "S7.6a",
+    "title": "用户指挥与连续对话",
+    "summary": "按原工单对话，区分提问、查询、指令与批准，保留上下文。",
+    "depends": "S7.5e",
+    "source": "docs/design/s76.md",
+    "checks": "S7.6a"
+  },
+  {
+    "id": "S76B",
+    "phase": "S7.6b",
+    "title": "权限缺口识别与申请",
+    "summary": "识别受阻的执行目标与所缺权限，生成有依据的申请。",
+    "depends": "S7.6a",
+    "source": "docs/design/s76.md",
+    "checks": "S7.6b"
+  },
+  {
+    "id": "S76C",
+    "phase": "S7.6c",
+    "title": "逐级上报与汇总",
+    "summary": "按职责逐级处理，合并同源阻塞，保留各分支证据。",
+    "depends": "S7.6b",
+    "source": "docs/design/s76.md",
+    "checks": "S7.6c"
+  },
+  {
+    "id": "S76D",
+    "phase": "S7.6d",
+    "title": "问卷式审批中心",
+    "summary": "支持逐题选择、批量提交、暂缓、拒绝和说明。",
+    "depends": "S7.6c",
+    "source": "docs/design/s76.md",
+    "checks": "S7.6d"
+  },
+  {
+    "id": "S76E",
+    "phase": "S7.6e",
+    "title": "授权约束与接续",
+    "summary": "限制目标、次数与期限，支持撤销、收窄和原号恢复。",
+    "depends": "S7.6d",
+    "source": "docs/design/s76.md",
+    "checks": "S7.6e"
+  },
+  {
+    "id": "S76F",
+    "phase": "S7.6f",
+    "title": "通知与离线收件",
+    "summary": "持久化通知、未读、跨客户端同步、重连补读和去重。",
+    "depends": "S7.6e",
+    "source": "docs/design/s76.md",
+    "checks": "S7.6f"
+  },
+  {
+    "id": "S76G",
+    "phase": "S7.6g",
+    "title": "审批审计与异常复验",
+    "summary": "关联原单、权限变更、恢复和验收证据，提供审计与异常核查。",
+    "depends": "S7.6f",
+    "source": "docs/design/s76.md",
+    "checks": "S7.6g"
+  },
+  {
+    "id": "BRAND-23",
+    "phase": "S7.6",
+    "title": "KMOrchestrator（KanaMemoryOrchestrator）更名",
+    "summary": "更名、保留兼容性和验收原件，验证指挥与审批。",
+    "depends": "S7.5e",
+    "source": "docs/design/s76.md",
+    "checks": "S7.6"
+  },
+  {
     "id": "S7D",
     "phase": "S7d",
     "title": "跨 IDE 动态岗位",
     "summary": "S7.5 仅以此为设计案例。三端身份、可用性和换岗另待实施授权。",
-    "depends": "S7.5e",
+    "depends": "S7.6g",
     "source": "docs/design/s7.md",
     "checks": "S7d"
   },

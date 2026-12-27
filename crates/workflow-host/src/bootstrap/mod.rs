@@ -12,6 +12,7 @@ use workflow_application::{Error, Ledger, Tx};
 use workflow_store::{Head, SqliteLedger};
 mod antigravity;
 mod codex;
+mod command_center;
 mod design;
 mod engine;
 mod gateway;
@@ -21,7 +22,8 @@ mod team;
 mod web;
 
 const PROJECT: &str = "workflow-35";
-const BUILD: &str = "5.8.0";
+const BUILD: &str = "5.9.0";
+const PRODUCT: &str = "KMOrchestrator（KanaMemoryOrchestrator）";
 const FORMAT: u32 = 1;
 type R<T> = Result<T, String>;
 fn err(e: impl std::fmt::Debug) -> String {
@@ -291,8 +293,17 @@ fn hidden(command: &mut Command) {
     let _ = command;
 }
 pub fn run(a: Vec<String>) -> R<()> {
+    if a.len() == 1 && matches!(a[0].as_str(), "-h" | "--help" | "-V" | "--version") {
+        println!("{PRODUCT} {BUILD}");
+        if matches!(a[0].as_str(), "-h" | "--help") {
+            println!(
+                "workflow init DIR pilot|selfhost ROOT BASELINE PORT CODEX\nworkflow start|status|backup DIR\nworkflow restore DIR REV"
+            );
+        }
+        return Ok(());
+    }
     if a.len() < 2 {
-        return Err("init DIR pilot|selfhost ROOT BASELINE PORT CODEX | start/status/backup DIR | restore DIR REV".into());
+        return Err(format!("{PRODUCT} · workflow --help"));
     }
     let home = Path::new(&a[1]);
     if !home.is_absolute() {
