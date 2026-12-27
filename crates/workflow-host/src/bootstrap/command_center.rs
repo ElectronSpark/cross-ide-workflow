@@ -1,5 +1,6 @@
 //! Ticket-scoped conversation. Only an explicit conversion may enqueue work.
 use super::*;
+mod ballot;
 mod needs;
 mod routing;
 
@@ -36,8 +37,59 @@ struct Center {
     requests: Vec<Value>,
     #[serde(default)]
     links: Vec<Value>,
+    #[serde(default)]
+    answers: Vec<Value>,
     #[serde(flatten)]
     extra: std::collections::BTreeMap<String, Value>,
+}
+
+// Inspect the original JSON before Value can discard duplicate fields.
+pub(super) fn check_call(bytes: &[u8]) -> R<()> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        #[serde(rename = "body")]
+        _body: Wire,
+    }
+    #[derive(Deserialize)]
+    #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+    #[allow(dead_code)]
+    enum Wire {
+        Ask {
+            job: u64,
+            text: String,
+        },
+        Analysis {
+            job: u64,
+            text: String,
+        },
+        Task {
+            job: u64,
+            title: String,
+            text: String,
+        },
+        Reference {
+            key: String,
+            decision: u64,
+            revision: u64,
+            reason: String,
+        },
+        Ballot {
+            answers: Vec<Entry>,
+        },
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct Entry {
+        key: String,
+        choice: String,
+        reason: String,
+        limit: Option<u64>,
+        until: Option<u64>,
+    }
+    serde_json::from_slice::<Envelope>(bytes)
+        .map(|_| ())
+        .map_err(|_| "指挥字段缺失、重复或无效".into())
 }
 
 fn load(tx: &dyn Tx) -> Result<Center, Error> {
@@ -50,7 +102,7 @@ fn load(tx: &dyn Tx) -> Result<Center, Error> {
 pub(super) fn view(tx: &dyn Tx, _s: &Office, _epoch: &str) -> Result<Value, Error> {
     let center = load(tx)?;
     let (requests, bundles) = routing::project(&center, &team::decisions(tx)?);
-    Ok(json!({"turns":center.turns,"requests":requests,"bundles":bundles}))
+    Ok(json!({"turns":center.turns,"requests":requests,"bundles":bundles,"answers":center.answers}))
 }
 
 pub(super) fn observe(db: &SqliteLedger, epoch: &str) -> R<()> {
@@ -185,7 +237,9 @@ pub(super) fn apply(
     epoch: &str,
 ) -> Result<R<Value>, Error> {
     let mut c = load(tx)?;
+    needs::refresh(&mut c, s, epoch);
     let reply = match b["op"].as_str() {
+        Some("ballot") => ballot::record(&mut c, &team::decisions(tx)?, b, epoch),
         Some("reference") => routing::bind(&mut c, &team::decisions(tx)?, b),
         _ => converse(&mut c, s, b, epoch),
     };

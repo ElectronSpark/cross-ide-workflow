@@ -22,7 +22,7 @@ mod team;
 mod web;
 
 const PROJECT: &str = "workflow-35";
-const BUILD: &str = "5.11.0";
+const BUILD: &str = "5.12.0";
 const PRODUCT: &str = "KMOrchestrator（KanaMemoryOrchestrator）";
 const FORMAT: u32 = 1;
 type R<T> = Result<T, String>;

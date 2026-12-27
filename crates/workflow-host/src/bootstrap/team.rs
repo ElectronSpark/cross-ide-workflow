@@ -448,6 +448,8 @@ fn handle(
     }
     if cmd.area == "gateway" {
         gateway::check_call(bytes)?;
+    } else if cmd.area == "command_center" {
+        command_center::check_call(bytes)?;
     }
     let key = format!("{actor}-{}", cmd.request);
     let digest = format!(

@@ -1545,13 +1545,16 @@ $("teamForm").onsubmit = async event => {
       (ag && (!validAGGuard(currentAG) || currentAG.guard !== fixed.guard ||
         edit.agEnabled !== currentAG.enabled || (fixed.op === "ag_enable" && !currentAG.active))) ||
       (area === "gateway" && state.team?.gateway?.codex.version !== fixed.version)) {
-    notice("teamError",ag ? "接入状态或岗位资格已变化。请取消后核对最新状态，再重新确认。" :
+    if (edit.ballot) edit.locked = true;
+    notice("teamError",edit.ballot ? "问卷版本已变。请先复制填写内容，关闭并核对原申请和最新答复。" :
+      ag ? "接入状态或岗位资格已变化。请取消后核对最新状态，再重新确认。" :
       "操作冲突，宿主或协作版本已改变。请取消后核对最新记录。");
     await readStatus();
     return;
   }
   const body = {...fixed};
   try {
+    if (edit.ballot) body.answers = collectBallot(edit.ballot);
     for (const spec of fields) if (!spec.input.disabled) body[spec.name] = parseField(spec);
     if (conversation && !state.items.some(item => item.id === body.job))
       throw Error("请填写当前项目中已有的原工单号。");
@@ -1559,6 +1562,7 @@ $("teamForm").onsubmit = async event => {
       throw Error("请先处理影响签认的未决问题，再明确确认已清零。");
   } catch (error) {
     notice("teamError",error.message);
+    if (edit.ballot) $("teamError").scrollIntoView({block:"nearest"});
     return;
   }
   const seat = area === "seat";
@@ -1600,9 +1604,12 @@ $("teamForm").onsubmit = async event => {
       }
       return;
     }
+    if (edit?.ballot) edit.locked = true;
     $("teamDialog").close();
     if (ag) result(body.op === "ag_enable" ? "Antigravity 接入已启用。请复制提示词，在受信工程中核验本机接口。" : "已撤销 Antigravity 接入。");
     else if (seat && ["issue","observe"].includes(body.op)) revealSeat(body.actor,response.seat,body.op === "observe");
+    else if (area === "command_center" && body.op === "ballot")
+      result("已记录 "+body.answers.length+" 题答复。未勾选项保持原状。批准不会自动启用派发，请逐项核对原件。");
     else if (conversation) {
       if (commandJob !== body.job) $("commandQuery").value = "";
       commandJob = body.job;
@@ -1691,6 +1698,87 @@ function commandTurn(turn,orders) {
   }
   return row;
 }
+const ballotChoices = {approve:"批准",reject:"拒绝",defer:"暂缓",explain:"补充说明"};
+function canApprove(request) {
+  return request.kind === "dispatch" && (request.references || []).every(ref => ref.valid === true);
+}
+function ballotSummary(answers) {
+  const last = answers.findLast(answer => answer.choice !== "explain");
+  if (!last) return answers.length ? "仅有说明 · 尚未裁定" : "未答复";
+  return "最近裁定 · "+ballotChoices[last.choice]+(last.choice === "approve" && last.until*1000 <= Date.now() ? " · 已到期" : "");
+}
+function openBallot(requests,kinds,byKey,selectedId) {
+  if (!online || sending || $("teamDialog").open || !state.team?.command_center) return;
+  teamForm("command_center","逐题答复申请",
+    "只提交已勾选的题目，未选项保持原状。补充说明不改变已有裁定。批准只记录次数与期限，不自动启用派发，也不能替代原平台授权。",
+    {op:"ballot"},[],"提交已选答复");
+  const questions = [];
+  edit.ballot = questions;
+  function count() {
+    text("teamSubmit","提交已选答复（"+questions.filter(q => q.pick.checked).length+"）");
+  }
+  for (const request of requests) {
+    const {id,key} = request;
+    const allowed = canApprove(request);
+    const pick = el("input");
+    pick.type = "checkbox";
+    pick.id = "ballot-select-"+id;
+    pick.checked = id === selectedId;
+    const heading = el("label",null,"permission");
+    const [kind,next] = Object.hasOwn(kinds,request.kind) ? kinds[request.kind] : ["待核对","请核对原件。"];
+    heading.append(pick,el("strong","申请 #"+id+" · "+kind+" · "+request.title));
+    const choices = Object.entries(ballotChoices).filter(([value]) => allowed || value !== "approve");
+    const choice = field("choice-"+id,"本题答复","text",{wide:true,choices:[["","请选择答复"],...choices]});
+    const reason = field("reason-"+id,"本题依据","long",{limit:500,hint:"必填，最多 500 字。请勿填写凭据。"});
+    const limit = field("limit-"+id,"进程次数（1–30）","number",{max:30});
+    const minutes = field("minutes-"+id,"有效分钟（1–1440）","number",{max:1440});
+    const controls = group("team-fields",teamField(choice),teamField(limit),teamField(minutes),teamField(reason));
+    const part = group("team-record wide stack",heading,
+      group("row",badge(ballotSummary(byKey.get(key) || [])),badge("目标 #"+request.group+" · 工单 #"+request.job)),
+      fieldList(["原因",request.reason],["影响工单",ids(request.affected)],
+        ["原件依据",request.evidence || "操作 #"+request.run],["申请摘要",key]),
+      el("p",allowed ? "制作、自检、独验分别占用次数。期限从提交时起算，仍须核对订阅、通道与停令。" :
+        request.kind === "dispatch" ? "复核前置已失效，本题不能批准。" : next,"small"),controls);
+    part.dataset.ballot = id;
+    $("teamFields").append(part);
+    questions.push({request,pick,choice,reason,limit,minutes});
+    function toggle() {
+      controls.hidden = choice.input.disabled = reason.input.disabled = !pick.checked;
+      const approval = pick.checked && allowed && choice.input.value === "approve";
+      for (const spec of [limit,minutes]) spec.box.hidden = spec.input.disabled = !approval;
+      count();
+    }
+    pick.onchange = choice.input.onchange = toggle;
+    toggle();
+  }
+  (questions.find(q => q.pick.checked) || questions[0]).pick.focus();
+}
+function collectBallot(questions) {
+  const selected = questions.filter(question => question.pick.checked);
+  if (!selected.length) throw Error("请至少勾选一份申请。");
+  const current = new Map(state.team.command_center.requests.filter(row => row.active).map(row => [row.key,row]));
+  const now = Math.floor(Date.now()/1000);
+  return selected.map(({request,pick,choice,reason,limit,minutes}) => {
+    const row = current.get(request.key);
+    const prefix = "申请 #"+request.id+" ";
+    if (!row || row.id !== request.id || canApprove(row) !== canApprove(request)) {
+      edit.locked = true;
+      throw Error(prefix+"或其复核前置已变化。请保留填写内容，关闭问卷后核对原件。");
+    }
+    current.delete(request.key);
+    const answer = {key:request.key,choice:parseField(choice),reason:parseField(reason)};
+    if (!Object.hasOwn(ballotChoices,answer.choice)) throw Error(prefix+"答复无效。");
+    if (answer.choice === "approve") {
+      if (!canApprove(row)) throw Error(prefix+"不允许批准。");
+      const calls = parseField(limit), duration = parseField(minutes);
+      if (!Number.isInteger(calls) || calls < 1 || calls > 30) throw Error(prefix+"须指定 1 至 30 次。");
+      if (!Number.isInteger(duration) || duration < 1 || duration > 1440) throw Error(prefix+"须指定 1 至 1440 分钟。");
+      answer.limit = calls;
+      answer.until = now + duration*60;
+    }
+    return answer;
+  });
+}
 function renderCommandExtras(model) {
   const center = $("approvalCenter");
   const requests = model.requests;
@@ -1707,6 +1795,11 @@ function renderCommandExtras(model) {
   };
   const phases = {work:"制作",check:"自检",review:"独验"};
   const orders = new Map(state.items.map(item => [item.id,item]));
+  const byKey = new Map();
+  for (const answer of model.answers || []) {
+    if (!byKey.has(answer.key)) byKey.set(answer.key,[]);
+    byKey.get(answer.key).push(answer);
+  }
   const decisions = (state.team.decisions?.decisions || []).filter(d =>
     d.gate === "accepted" && !["pending","disputed","invalid"].includes(d.advice));
   function linkDecision(request,choices) {
@@ -1747,6 +1840,19 @@ function renderCommandExtras(model) {
         fieldList(["当前状态",gate],["关联依据",ref.reason])));
     }
     if (refs.length) row.append(el("p","复核前置不得自行解除。失效或有争议时，须回到原决定核对。","small"));
+    const answers = byKey.get(request.key) || [];
+    if (Array.isArray(model.answers)) {
+      row.append(group("between",el("strong","答复记录 · "+answers.length+" 条"),badge(ballotSummary(answers),"info")));
+      for (const answer of answers) {
+        const entry = group("stack tight",
+          group("between",el("strong","#"+answer.id+" · "+ballotChoices[answer.choice]+" · 岗位 "+answer.actor),
+            el("time",format(answer.time))),el("p",answer.reason,"prose"));
+        entry.dataset.answer = answer.id;
+        if (answer.choice === "approve") entry.append(el("small","上限 "+answer.limit+" 次 · 截止 "+format(answer.until)+" · 批准不等于启用派发"));
+        if (answer.choice === "explain") entry.append(el("small","补充说明不改变原裁定。"));
+        row.append(entry);
+      }
+    }
     const order = orders.get(request.job);
     const actions = toolsRow();
     if (order) {
@@ -1755,6 +1861,11 @@ function renderCommandExtras(model) {
       actions.append(open);
     } else row.append(el("p","未找到原工单，请先核对原号。","small"));
     if (request.active) {
+      if (Array.isArray(model.answers)) {
+        const reply = teamButton("答复本题",() => openBallot(active,kinds,byKey,request.id));
+        reply.dataset.reply = request.id;
+        actions.append(reply);
+      }
       const choices = decisions.filter(d => !refs.some(r => r.decision === d.id && r.revision === d.revision));
       if (choices.length) {
         const link = teamButton("关联复核前置",() => linkDecision(request,choices));
@@ -1770,6 +1881,11 @@ function renderCommandExtras(model) {
   const pending = group("panel padded stack",
     group("between",el("h2","当前申请"),badge(active.length ? active.length+" 项阻塞" : "暂无申请",active.length ? "warn" : "")));
   pending.id = "approvalActive";
+  if (active.length && Array.isArray(model.answers)) {
+    const open = teamButton("逐题答复",() => openBallot(active,kinds,byKey),"primary");
+    open.id = "approvalBallot";
+    pending.append(group("between",el("p","可勾选部分申请。未答项保持原状，批准不等于启用派发。","small"),open));
+  }
   pending.append(el("p","路由只表示逻辑处理阶段，不代表实际人员签字。共因汇总仅供核对，各份申请分别保留原依据和权限范围。","small"));
   const remaining = new Map(active.map(request => [request.id,request]));
   if (model.bundles?.length) {

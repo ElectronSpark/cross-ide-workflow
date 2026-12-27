@@ -53,12 +53,34 @@ def check(p):
     post(p,'reference',409,key=first['key'],decision=42,revision=1,reason='invented')
     assert not center(p)['requests'][0]['references']
     print('C: one common cause, three distinct applications, no invented decision')
+    post(p,'task',job=1,text='extra',title='another')
+    post(p,'task',job=1,text='untouched',title='last')
+    rows=center(p)['requests']
+    answers=[dict(key=row['key'],choice=c,reason=c) for row,c in
+             zip(rows,['approve','defer','reject','explain'])]
+    answers[0].update(limit=3,until=int(time.time())+600)
+    for bad in [answers+[answers[0]],answers+[dict(answers[0],key='wrong')],
+                [dict(answers[0],limit=31)], [dict(answers[1],until=0)], []]:
+        post(p,'ballot',409,answers=bad)
+        assert not center(p)['answers']
+    body=request(p,'command_center','ballot',answers=answers)
+    stale=request(p,'command_center','ballot',answers=[answers[1]])
+    assert p.call('team',body)['result']==dict(answers=[1,2,3,4],activated=False)
+    p.call('team',stale,want=409)
+    assert p.call('team',body)['result']=={'replay':True}
+    p.call('team',dict(body,body=stale['body']),want=409)
+    assert [r['choice'] for r in center(p)['answers']]==[r['choice'] for r in answers]
+    assert not p.status()['team']['gateway']['codex']['used']
+    print('D: four different answers, fifth unchanged, atomic failure, conflict and replay')
     old=center(p)['turns']
     p.action('stop')
     assert p.p.wait(15)==0
     p.start()
-    assert center(p)['turns']==old and center(p)['requests']==rows
-    print('B: stable requests, pause, separate scopes, no dispatch, reopened without duplication')
+    assert center(p)['turns']==old and len(center(p)['answers'])==4
+    current=[r for r in center(p)['requests'] if r['active']]
+    assert len(current)==5 and not {r['key'] for r in rows}.intersection(r['key'] for r in current)
+    post(p,'ballot',409,answers=answers)
+    print('B: stable requests, pause, separate scopes, no dispatch, restart invalidates old applications')
     print('A: rights, scoped history, read-only answer, replay, command, analysis, restart')
     p.action('stop')
     assert p.p.wait(15)==0

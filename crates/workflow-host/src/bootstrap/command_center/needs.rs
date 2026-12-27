@@ -45,6 +45,7 @@ fn candidates(s: &Office, epoch: &str) -> Vec<Value> {
             Sha256::digest(
                 json!([
                     PROJECT,
+                    epoch,
                     j.id,
                     j.group,
                     j.run,
