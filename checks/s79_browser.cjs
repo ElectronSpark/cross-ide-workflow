@@ -3,6 +3,18 @@ const assert=require('node:assert/strict');
 const {chromium}=require('playwright');
 
 const scenarios={
+  overlap:async({ui,submit})=>{
+    await ui('#gatewayTab').click();
+    await ui('#gateway details summary').filter({hasText:'高级操作'}).click();
+    await ui('#codexBudget').click();
+    assert.equal(await ui('#team-overlap').inputValue(),'false');
+    await ui('#team-groups').fill('1,3');
+    await ui('#team-limit').fill('9');
+    await ui('#team-overlap').selectOption('true');
+    assert.match(await ui('#replaceScope').innerText(),/两组独立/);
+    await ui('#team-evidence').fill('synthetic, two independent groups');
+    await submit('gateway','codex_budget');
+  },
   proposal:require('./s79_proposal_ui.cjs'),
   retrieval:require('./s79_retrieval_ui.cjs'),
   defects:require('./s79_defects_ui.cjs'),

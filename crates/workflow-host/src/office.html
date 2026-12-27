@@ -3104,7 +3104,7 @@ function permitPanel(model) {
   hint.id = "permitHint";
   const panel = group("panel padded stack",
     group("between",el("h2","Codex 派发授权"),badge(dispatchStatus(state),codex.enabled ? "good" : "warn")),
-    fieldList(["入口代次",epoch],["通道版本","v"+codex.version],["核准目标",ids(codex.groups)],
+    fieldList(["入口代次",epoch],["通道版本","v"+codex.version],["核准目标",ids(codex.groups)],["验证期间并行",codex.overlap?"允许第二目标使用空闲执行席":"关闭"],
       ["本机剩余",codex.remaining == null ? "尚未核准" : codex.remaining+" 次"],
       ["有效期至",format(codex.until)],["在途操作",codex.pending == null ? "无" : "#"+codex.pending]),
     hint,controls);
@@ -5303,6 +5303,9 @@ $("codexBudget").onclick = () => {
         hint:"未完成目标有 "+unfinished.join("、")+"。多个目标用逗号分隔，不能跳过前置项。"}),
       field("limit","本机派发次数上限","number",{min:1,max:30,hint:"1 至 30 次"}),
       field("until","授权截止时间","date",{value:Date.now()/1000+3600,horizon:86400,hint:"本机时间，最长 24 小时"}),
+      field("overlap","独立目标并行","boolean",{wide:true,value:false,
+        choices:[["false","保持顺序"],["true","已核实两组独立，允许第二组在第一组验证时执行"]],
+        hint:"仅限从队首选两个独立目标。验证和执行各一席。同组依赖、资源和签收不变。"}),
       field("retry_unstarted","已封存的未启动操作","boolean",{wide:true,value:false,
         choices:[["false","由指挥者核查"],["true","本次核准内最多自动重试一次"]],
         hint:"仅在确认原操作未启动且无法再启动时重试。保留原预扣，新操作另占一次。"}),
@@ -5317,10 +5320,10 @@ $("codexBudget").onclick = () => {
     const proposed=$("team-groups").value.trim()||"未选目标";
     const limit=$("team-limit").value || "待填";
     preview.replaceChildren(el("strong","替换前后核对"),fieldList(["原范围与余额",current],
-      ["新范围与次数",proposed+" · "+limit+" 次 · "+($("team-until").value.replace("T"," ")||"未填")]));
+      ["验证期间", $("team-overlap").value==="true"?"两组独立，可并行":"按原顺序"],["新范围与次数",proposed+" · "+limit+" 次 · "+($("team-until").value.replace("T"," ")||"未填")]));
   }
   $("teamFields").append(preview);
-  for(const key of ["groups","limit","until"]) $("team-"+key).addEventListener("input",compare);
+  for(const key of ["groups","limit","until","overlap"]) $("team-"+key).addEventListener("input",compare);
   compare();
 };
 $("observeSeat").onclick = () => configureSeat(undefined,true);

@@ -190,7 +190,7 @@ pub(super) fn change(
     let id = c.permits.len() + 1;
     c.permits.push(json!({"id":id,"op":op,"groups":current["groups"],"answers":ids,
         "actor":if op=="invalidate"{0}else{1},"epoch":epoch,"time":at,"version":result["version"],"limit":current["remaining"],
-        "until":current["until"],"evidence":evidence,"pending":gate["pending"],"used":gate["used"],"retry":current["retry_left"]}));
+        "until":current["until"],"evidence":evidence,"pending":gate["pending"],"used":gate["used"],"overlap":current["overlap"],"retry":current["retry_left"]}));
     Ok(result)
 }
 

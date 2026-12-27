@@ -22,6 +22,8 @@ enum Change {
         groups: Option<Vec<u64>>,
         #[serde(default)]
         retry_unstarted: bool,
+        #[serde(default)]
+        overlap: bool,
     },
 }
 
@@ -58,6 +60,8 @@ pub(super) struct Budget {
     pending_group: Option<u64>,
     #[serde(default)]
     retry_left: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    overlap: bool,
 }
 impl Budget {
     // The recorded scope is also used to explain a cold-open wait. It never
@@ -77,6 +81,12 @@ impl Budget {
         self.pending.is_some()
             || self.pending_group.is_some()
             || (self.same_epoch(epoch) && self.until > now() && self.recorded_scope().is_some())
+    }
+    pub(super) fn overlap_groups(&self) -> Option<&[u64]> {
+        (self.overlap
+            && self.scope_order.len() == 2
+            && self.scope_order.iter().all(|id| self.groups.contains(id)))
+        .then_some(&self.scope_order)
     }
     pub(super) fn scope_groups(&self) -> Vec<u64> {
         if self.scope_order.is_empty() {
@@ -139,6 +149,7 @@ impl Budget {
                 self.retry_left = 0;
                 // 撤销不改变原派发的代次；否则旧回件会被当作本代回件。
                 self.until = at;
+                self.overlap = false;
             }
             Change::CodexBudget {
                 limit,
@@ -146,6 +157,7 @@ impl Budget {
                 evidence,
                 groups,
                 retry_unstarted,
+                overlap,
                 ..
             } => {
                 if self.pending.is_some() || self.pending_group.is_some() || self.cooldown > at {
@@ -171,6 +183,9 @@ impl Budget {
                 {
                     return Err("请指定未完成的目标编号，不能留空或重复".into());
                 }
+                if overlap && (selected.len() != 2 || !unfinished.starts_with(&selected)) {
+                    return Err("并行仅允许队首连续两个独立目标".into());
+                }
                 if ordered && !unfinished.starts_with(&selected) {
                     return Err("请按当前目标顺序从队首连续核准".into());
                 }
@@ -179,7 +194,12 @@ impl Budget {
                 self.until = until;
                 self.evidence = evidence.to_owned();
                 self.groups = scope;
-                self.scope_order = if ordered { selected } else { Vec::new() };
+                self.overlap = overlap;
+                self.scope_order = if ordered || overlap {
+                    selected
+                } else {
+                    Vec::new()
+                };
                 self.retry_left = u8::from(retry_unstarted);
             }
         }
@@ -248,7 +268,7 @@ impl Budget {
         let reason = self.reason(epoch, group);
         json!({"same_epoch":self.same_epoch(epoch),"enabled":reason.is_empty()&&!paused,"reason":if paused{"已暂停新派发"}else{reason},
           "pending":self.pending,"until":self.until,"remaining":self.remaining,"used":self.used,
-          "groups":self.scope_groups(),"retry_left":self.retry_left,
+          "groups":self.scope_groups(),"overlap":self.overlap,"retry_left":self.retry_left,
           "failures":self.failures,"version":self.version,"cooldown":self.cooldown})
     }
 }

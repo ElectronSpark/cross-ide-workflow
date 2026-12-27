@@ -76,6 +76,8 @@ struct Center {
     #[serde(skip)]
     workflow: workflow::Gates,
     #[serde(skip)]
+    overlap: Option<(u64, u64, u64)>,
+    #[serde(skip)]
     sprint: sprint::Gates,
     pools: BTreeMap<String, Pool>,
     events: Vec<Value>,
@@ -245,6 +247,7 @@ impl Center {
         }
         center.workflow = workflow::Gates::load(tx)?;
         center.sprint = sprint::gates(tx)?;
+        center.overlap = validation::overlap_ticket(tx)?;
         Ok(center)
     }
     fn save(&self, tx: &mut dyn Tx) -> Result<(), Error> {

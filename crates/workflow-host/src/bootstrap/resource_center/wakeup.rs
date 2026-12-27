@@ -1,5 +1,28 @@
 //! The single Web writer wakes on committed commands or the next explicit deadline.
 use super::*;
+fn concurrent_target(
+    approved: &[u64],
+    pending: Option<(u64, u64, u64)>,
+    head: (u64, u64, u64),
+    next: Option<(usize, u64, bool)>,
+) -> Option<usize> {
+    let &[first, second] = approved else {
+        return None;
+    };
+
+    if first == 0 || second == 0 || first == second {
+        return None;
+    }
+
+    let (order, group, operation) = head;
+    if order == 0 || group != first || operation == 0 || pending != Some(head) {
+        return None;
+    }
+
+    let (index, candidate, admitted) = next?;
+    (candidate == second && admitted).then_some(index)
+}
+
 fn wake_at(now: u64, deadlines: &[u64]) -> Option<u64> {
     deadlines.iter().copied().filter(|&d| d > now).min()
 }
@@ -39,6 +62,31 @@ impl Center {
                 continue;
             }
             if j.state == "acceptance" {
+                if i == first
+                    && !j.plan.cancelled
+                    && !j.plan.held
+                    && self.overlap.is_some()
+                    && s.native.ready_for(epoch, j.group)
+                    && let Some(approved) = s.native.overlap_groups()
+                {
+                    let next = s.ordered_indices().into_iter().find_map(|idx| {
+                        let target = &s.items[idx];
+                        if target.state == "done" || target.group == j.group {
+                            return None;
+                        }
+                        Some((
+                            idx,
+                            target.group,
+                            Self::queue_open(s, target, epoch)
+                                && self.eligible(s, target, epoch, at),
+                        ))
+                    });
+                    if let Some(candidate) =
+                        concurrent_target(approved, self.overlap, (j.id, j.group, j.run), next)
+                    {
+                        return Some(candidate);
+                    }
+                }
                 return Some(i);
             }
             if !Self::queue_open(s, j, epoch) {
@@ -157,5 +205,94 @@ mod tests {
     fn earliest_future_only() {
         assert_eq!(wake_at(42, &[2, 42, 49, 43, 43]), Some(43));
         assert_eq!(wake_at(42, &[42]), None);
+    }
+}
+
+#[cfg(test)]
+mod overlap_tests {
+    use super::concurrent_target;
+
+    const APPROVED: &[u64] = &[11, 22];
+    const HEAD: (u64, u64, u64) = (101, 11, 301);
+    const PENDING: Option<(u64, u64, u64)> = Some(HEAD);
+    const NEXT: Option<(usize, u64, bool)> = Some((7, 22, true));
+
+    #[test]
+    fn allows_approved_overlap() {
+        assert_eq!(concurrent_target(APPROVED, PENDING, HEAD, NEXT), Some(7));
+        assert_eq!(
+            concurrent_target(APPROVED, PENDING, HEAD, Some((0, 22, true))),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn rejects_missing_or_invalid_approval() {
+        for approved in [
+            &[][..],
+            &[11][..],
+            &[11, 22, 33][..],
+            &[22, 11][..],
+            &[33, 22][..],
+            &[11, 33][..],
+        ] {
+            assert_eq!(concurrent_target(approved, PENDING, HEAD, NEXT), None);
+        }
+    }
+
+    #[test]
+    fn rejects_same_group() {
+        let same = Some((7, 11, true));
+        assert_eq!(concurrent_target(APPROVED, PENDING, HEAD, same), None);
+        assert_eq!(concurrent_target(&[11, 11], PENDING, HEAD, same), None);
+    }
+
+    #[test]
+    fn rejects_changed_order() {
+        assert_eq!(
+            concurrent_target(APPROVED, PENDING, (102, 11, 301), NEXT),
+            None
+        );
+    }
+
+    #[test]
+    fn rejects_stale_or_missing_ticket() {
+        for pending in [None, Some((101, 33, 301)), Some((101, 11, 300))] {
+            assert_eq!(concurrent_target(APPROVED, pending, HEAD, NEXT), None);
+        }
+    }
+
+    #[test]
+    fn rejects_zero_identifiers() {
+        for head in [(0, 11, 301), (101, 11, 0)] {
+            assert_eq!(concurrent_target(APPROVED, Some(head), head, NEXT), None);
+        }
+
+        let zero_group = (101, 0, 301);
+        assert_eq!(
+            concurrent_target(&[0, 22], Some(zero_group), zero_group, NEXT),
+            None
+        );
+        assert_eq!(
+            concurrent_target(&[11, 0], PENDING, HEAD, Some((7, 0, true))),
+            None
+        );
+    }
+
+    #[test]
+    fn rejects_skipped_or_missing_candidate() {
+        assert_eq!(
+            concurrent_target(APPROVED, PENDING, HEAD, Some((7, 33, true))),
+            None
+        );
+        assert_eq!(concurrent_target(APPROVED, PENDING, HEAD, None), None);
+    }
+
+    #[test]
+    fn rejects_insufficient_resources() {
+        assert_eq!(
+            concurrent_target(APPROVED, PENDING, HEAD, Some((7, 22, false))),
+            None
+        );
     }
 }

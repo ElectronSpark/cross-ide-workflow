@@ -318,6 +318,28 @@ impl Store {
     }
 }
 
+// Only a pending, live validation may share the machine with a different
+// explicitly authorized target. Never treat an uncertain run as active.
+pub(super) fn overlap_ticket(tx: &dyn Tx) -> Result<Option<(u64, u64, u64)>, Error> {
+    let store = Store::load(tx)?;
+    let mut active = store.runs.iter().filter(|r| r.pending());
+    let Some(r) = active.next() else {
+        return Ok(None);
+    };
+    let a = store.approval(r.approval)?;
+    Ok((active.next().is_none()
+        && r.status == "running"
+        && r.interrupted.is_none()
+        && r.ended.is_none()
+        && r.anchored(a)
+        && a.live(now())
+        && now() < r.started.saturating_add(a.timeout_secs)
+        && store
+            .latest(r.job)
+            .is_some_and(|last| last.approval == a.approval))
+    .then_some((r.job, r.group, r.run)))
+}
+
 pub(in crate::bootstrap) fn verification_records(
     tx: &dyn Tx,
     job: u64,
