@@ -1,6 +1,7 @@
 //! Resource declarations. Real execution still requires the bound gateway and its seat.
 use super::*;
 mod grants;
+mod needs;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn valid_pool(name: &str) -> bool {
@@ -40,6 +41,7 @@ struct Center {
     pools: BTreeMap<String, Pool>,
     events: Vec<Value>,
     grants: Vec<grants::Grant>,
+    contracts: Vec<needs::Contract>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
 }
@@ -47,6 +49,12 @@ struct Center {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Change {
+    Require {
+        job: u64,
+        phase: String,
+        version: u64,
+        needs: Vec<needs::Need>,
+    },
     Grant {
         scope: grants::Scope,
     },
@@ -149,6 +157,12 @@ impl Center {
     }
     fn edit(&mut self, change: Change, s: &Office, pilot: bool, epoch: &str) -> R<Value> {
         match change {
+            Change::Require {
+                job,
+                phase,
+                version,
+                needs,
+            } => self.require(s, job, phase, version, needs),
             Change::Grant { scope } => self.grant(s, scope, epoch),
             Change::Revoke { id, reason } => self.revoke(id, reason),
             Change::Register {
@@ -217,7 +231,7 @@ impl Center {
         let head = s.items.iter().find(|j| j.state != "done").map(|j| j.group);
         let gate = s.native.view(epoch, s.paused, head);
         json!({"project":PROJECT,"seat":{"name":SEAT,"capacity":1,"pending":gate["pending"]},
-          "pools":pools,"grants":self.grant_rows(epoch,at),"events":self.events,"version":self.events.len()})
+          "pools":pools,"dependencies":self.dependencies(s,epoch,at),"grants":self.grant_rows(epoch,at),"events":self.events,"version":self.events.len()})
     }
 }
 

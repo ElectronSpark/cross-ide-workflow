@@ -21,6 +21,7 @@ def pool(name, capacity=1, online=True, **extra):
 
 
 def catalog(p):
+    assert p.status()['version']=='5.18.0'
     assert not model(p)['pools']
     plan=p.status()['team']['portfolio']['rows']
     assert len([r for r in plan if r['id'].startswith('S77')])==10
@@ -77,6 +78,37 @@ def delegation(p):
     assert not any(g['valid'] for g in model(p)['grants']) and not calls(p)
     print('B: shared parent budget, no widening, cascading revoke and no carryover')
 
+def need(*names,kind='all',count=0,units=1,**extras):
+    return dict(kind=kind,pools=list(names),count=count,units=units,unit='slot',action='use',
+                exclusive=False,**extras)
+
+
+def requires(p,job,*needs,phase='work',version=0,want=200):
+    return send(p,'require',want,job=job,phase=phase,needs=list(needs),version=version)
+
+
+def dependency(p):
+    p.action('new',title='A',detail='S7-A1')
+    requires(p,1,need('alt'),need('later',kind='optional'))
+    d=model(p)['dependencies']
+    assert len(d['current'])==1 and d['reverse']['alt'][0]['status']=='unregistered'
+    send(p,'register',**pool('first',aliases=['alt']))
+    assert model(p)['dependencies']['reverse']['first'][0]['status']=='permission'
+    requires(p,1,need('first','alt'),version=1,want=409)
+    requires(p,1,need('alt',units=2),version=1,want=409)
+    grant(p,'first',[1])
+    assert model(p)['dependencies']['current'][0]['ready']
+    requires(p,1,need('new','alt','later',kind='n',count=2),version=1)
+    requires(p,1,need('second'),phase='check')
+    d=model(p)['dependencies']
+    assert not d['current'][0]['ready'] and not d['reverse']['second'][0]['current']
+    assert not d['current'][0]['selected'] and len(d['history'])==3
+    p.action('stop')
+    assert p.p.wait(15)==0
+    p.start()
+    assert model(p)['dependencies']['history']==d['history'] and not calls(p)
+    print('C: unresolved dependencies, alias binding, quorum, stage history and reverse lookup')
+
 # scenarios
 
 
@@ -84,5 +116,5 @@ if __name__=='__main__':
     exe,fixture=(Path(s).resolve(strict=True) for s in sys.argv[1:])
     if not __debug__ or exe==fixture or MARKER.encode('ascii') not in fixture.read_bytes():
         raise SystemExit('Requires checks/s7_fixture.rs and assertions')
-    for example in [catalog,delegation]:
+    for example in [catalog,delegation,dependency]:
         trial(exe,fixture,sha256(exe.read_bytes()).hexdigest(),example)

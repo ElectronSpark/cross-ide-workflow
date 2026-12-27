@@ -36,6 +36,27 @@ pub(super) struct Grant {
 }
 
 impl Center {
+    pub(super) fn permit_for(
+        &self,
+        id: u64,
+        phase: &str,
+        pool: &str,
+        action: &str,
+        units: u64,
+        clock: (&str, u64),
+    ) -> Option<u64> {
+        self.grants
+            .iter()
+            .rev()
+            .find(|g| {
+                g.scope.pool == pool
+                    && g.scope.jobs.contains(&id)
+                    && g.scope.phases.iter().any(|a| a == phase)
+                    && g.scope.actions.iter().any(|a| a == action)
+                    && self.equity(g, clock.0, clock.1) >= units
+            })
+            .map(|g| g.id)
+    }
     fn live(&self, id: u64, epoch: &str, at: u64) -> bool {
         let mut next = Some(id);
         while let Some(n) = next {
