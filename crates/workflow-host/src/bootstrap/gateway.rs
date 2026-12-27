@@ -63,7 +63,7 @@ impl Budget {
         self.pending
     }
 
-    fn grant_reason(&self, epoch: &str, at: u64, group: Option<u64>) -> &'static str {
+    pub(super) fn grant_reason(&self, epoch: &str, at: u64, group: Option<u64>) -> &'static str {
         if self.cooldown > at {
             "连续故障，冷却中"
         } else if self.remaining.is_none() {

@@ -44,7 +44,7 @@ impl Center {
     }
 }
 pub(in crate::bootstrap) fn ready(db: &SqliteLedger, j: &Job, epoch: &str) -> R<bool> {
-    db.transact(|tx| Ok(Center::load(tx)?.assess(j, &j.phase, epoch, now())["ready"] == true))
+    db.transact(|tx| Ok(Center::load(tx)?.eligible(&Office::get(tx)?, j, epoch, now())))
         .map_err(err)
 }
 pub(in crate::bootstrap) fn reserve(
@@ -60,7 +60,11 @@ pub(in crate::bootstrap) fn reserve(
         return Err(Error::Pending);
     }
     let mut rows = a["selected"].as_array().ok_or(Error::InvalidData)?.clone();
+    c.charged(j.id);
     if rows.is_empty() {
+        if !c.priority.is_empty() || !c.links.is_empty() {
+            return c.save(tx);
+        }
         return Ok(());
     }
     rows.sort_by(|a, b| a["pool"].as_str().cmp(&b["pool"].as_str()));

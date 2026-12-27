@@ -19,6 +19,7 @@ impl Center {
             return Some(first);
         }
         let mut seen = BTreeSet::new();
+        let mut candidates = Vec::new();
         let at = now();
         for (i, j) in s.items.iter().enumerate().skip(first) {
             if j.state == "done" || !seen.insert(j.group) {
@@ -34,11 +35,14 @@ impl Center {
             {
                 break;
             }
-            if self.assess(j, &j.phase, epoch, at)["ready"] == true {
-                return Some(i);
+            if self.eligible(s, j, epoch, at) {
+                if self.priority.is_empty() && self.links.is_empty() {
+                    return Some(i);
+                }
+                candidates.push(i);
             }
         }
-        Some(first)
+        self.preferred(s, &candidates, at).or(Some(first))
     }
     pub(super) fn resume_at(
         &mut self,
@@ -100,6 +104,7 @@ pub(in crate::bootstrap) fn drain(db: &SqliteLedger, epoch: &str) -> R<()> {
             }
         }
         let s = Office::get(tx)?;
+        c.tick(&s, epoch, at);
         let cursor = json!({"event":c.events.len(),"revision":s.revision,"serial":s.serial,
             "job":c.choose(&s,epoch).map(|i|s.items[i].id)});
         if c.cursor != cursor && !c.events.is_empty() {

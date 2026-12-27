@@ -2,7 +2,9 @@
 use super::*;
 mod admission;
 pub(super) use admission::{ready, release, reserve};
+mod fair;
 mod grants;
+mod graph;
 mod needs;
 mod recovery;
 pub(super) use recovery::can_replace;
@@ -47,6 +49,10 @@ struct Center {
     pools: BTreeMap<String, Pool>,
     events: Vec<Value>,
     cursor: Value,
+    links: BTreeMap<u64, Vec<u64>>,
+    priority: BTreeMap<u64, u8>,
+    clocks: BTreeMap<u64, fair::Clock>,
+    sequence: u64,
     resumes: BTreeMap<String, (u64, u64)>,
     leases: Vec<admission::Lease>,
     grants: Vec<grants::Grant>,
@@ -58,6 +64,17 @@ struct Center {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Change {
+    Rank {
+        job: u64,
+        priority: u8,
+        urgent: bool,
+        reason: String,
+    },
+    Depend {
+        job: u64,
+        after: Vec<u64>,
+        reason: String,
+    },
     Renew {
         run: u64,
         fences: Vec<u64>,
@@ -177,6 +194,13 @@ impl Center {
     }
     fn edit(&mut self, change: Change, s: &Office, pilot: bool, epoch: &str) -> R<Value> {
         match change {
+            Change::Rank {
+                job,
+                priority,
+                urgent,
+                reason,
+            } => self.rank(s, job, priority, urgent, reason),
+            Change::Depend { job, after, reason } => self.depend(s, job, after, reason),
             Change::Renew { run, fences, until } => self.renew(s, epoch, run, fences, until),
             Change::ResumeAt {
                 pool,
@@ -264,7 +288,7 @@ impl Center {
         let head = self.choose(s, epoch).map(|i| s.items[i].group);
         let gate = s.native.view(epoch, s.paused, head);
         json!({"project":PROJECT,"seat":{"name":SEAT,"capacity":1,"pending":gate["pending"]},
-          "consumed":self.cursor["event"],"resumes":self.resumes,"recovery":self.recovery(s,epoch,at),"leases":self.leases,"budget":{"remaining":gate["remaining"],"used":gate["used"],"until":gate["until"]},"pools":pools,"dependencies":self.dependencies(s,epoch,at),"grants":self.grant_rows(epoch,at),"events":self.events,"version":self.events.len()})
+          "queue":self.queue(s,at),"cycle":self.cycle(s),"consumed":self.cursor["event"],"resumes":self.resumes,"recovery":self.recovery(s,epoch,at),"leases":self.leases,"budget":{"remaining":gate["remaining"],"used":gate["used"],"until":gate["until"]},"pools":pools,"dependencies":self.dependencies(s,epoch,at),"grants":self.grant_rows(epoch,at),"events":self.events,"version":self.events.len()})
     }
 }
 

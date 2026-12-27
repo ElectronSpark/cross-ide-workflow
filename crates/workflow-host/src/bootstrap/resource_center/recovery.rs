@@ -97,7 +97,7 @@ pub(in crate::bootstrap) fn can_replace(
     let mut trial = s.clone();
     trial.native = grant.clone();
     trial.items[idx].state = "queued".into();
-    Ok(c.choose(&trial, epoch) == Some(idx) && c.assess(j, &j.phase, epoch, at)["ready"] == true)
+    Ok(c.choose(&trial, epoch) == Some(idx) && c.eligible(&trial, &trial.items[idx], epoch, at))
 }
 
 #[cfg(test)]
