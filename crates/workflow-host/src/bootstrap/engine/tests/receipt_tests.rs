@@ -369,7 +369,7 @@ fn old_reservation_with_original_ticket_and_launch_can_still_be_confirmed() {
             dispatch(tx, 0)?;
             let mut s = Office::get(tx)?;
             let job = &s.items[0];
-            let req = make_request_version(job, false)?;
+            let req = make_request_version(job, PromptProtocol::Unversioned)?;
             let fence = seat::reserve(tx, &before, job)?;
             s.native.reserve_for(req.run, "test", job.group)?;
             operation(
@@ -393,4 +393,65 @@ fn old_reservation_with_original_ticket_and_launch_can_still_be_confirmed() {
     assert_eq!(s.items[0].candidate, "late");
     assert_eq!(s.native.pending(), None);
     assert_eq!(s.native.view("new", false, Some(1))["enabled"], false);
+}
+
+#[test]
+fn cold_recovery_requires_the_declared_prompt_generation_and_matching_bytes() {
+    for (declared, actual, hashed, allowed) in [
+        (None, PromptProtocol::Unversioned, true, true),
+        (Some(json!(1)), PromptProtocol::Reports, true, true),
+        (Some(json!(2)), PromptProtocol::Scoped, true, true),
+        (Some(json!(1)), PromptProtocol::Scoped, true, false),
+        (Some(json!(2)), PromptProtocol::Reports, true, false),
+        (Some(json!(1)), PromptProtocol::Reports, false, false),
+        (Some(json!(2)), PromptProtocol::Scoped, false, false),
+        (Some(json!(3)), PromptProtocol::Scoped, true, false),
+        (Some(json!(0)), PromptProtocol::Unversioned, true, false),
+        (Some(json!("2")), PromptProtocol::Scoped, true, false),
+        (Some(Value::Null), PromptProtocol::Unversioned, true, false),
+    ] {
+        let (temp, cfg, db) = setup();
+        let home = temp.path().join("pilot");
+        send(&db, &cfg, 1, "new", 0, 0).unwrap();
+        grant_calls(&db, "test");
+        let req = db
+            .transact(|tx| {
+                let before = Office::get(tx)?;
+                dispatch(tx, 0)?;
+                let mut s = Office::get(tx)?;
+                let j = &s.items[0];
+                let req = make_request_version(j, actual)?;
+                let fence = seat::reserve(tx, &before, j)?;
+                s.native.reserve_for(req.run, "test", j.group)?;
+                let mut facts =
+                    json!({"epoch":"test","fence":fence,"used":1,"remaining":3,"version":2});
+                if let Some(protocol) = declared {
+                    facts["escalation_protocol"] = protocol;
+                }
+                if hashed {
+                    facts["input_sha256"] =
+                        json!(recovery::digest(&serde_json::to_vec(&req).unwrap()));
+                }
+                operation(tx, j, "reserved", facts)?;
+                s.put(tx)?;
+                Ok(req)
+            })
+            .unwrap();
+        let dir = simulated_worker(&home, &db, &req);
+        save(&dir.join("result.json"), &late_reply(req.run)).unwrap();
+        pump_epoch(&home, &cfg, &db, "new").unwrap();
+        pending(&db, req.run);
+        let head = db.head().unwrap();
+        let outcome = command(&home, &cfg, &db, &recover(req.run));
+        assert_eq!(outcome.is_ok(), allowed);
+        if allowed {
+            let s = Office::snapshot(&db).unwrap();
+            assert_eq!(s.items[0].candidate, "late");
+            assert_eq!(s.native.pending(), None);
+            assert_eq!(s.native.view("new", false, Some(1))["used"], 1);
+        } else {
+            pending(&db, req.run);
+            assert_eq!(db.head().unwrap(), head);
+        }
+    }
 }

@@ -18,10 +18,78 @@ fn assignment_only_goes_to_a_work_packet_before_self_check() {
     let req = make_request(&j).unwrap();
     assert!(req.prompt.contains(&j.detail) && req.prompt.contains(&j.plan.brief));
     assert!(req.prompt.contains("ESCALATE") && req.prompt.contains("BLOCKED"));
+    assert!(req.prompt.contains(WORK_SCOPE) && !req.prompt.contains(REVIEW_SCOPE));
     j.phase = "check".into();
     let check = make_request(&j).unwrap();
     assert!(!check.prompt.contains(&j.detail) && !check.prompt.contains(&j.plan.brief));
     assert!(!check.prompt.contains("ESCALATE") && !check.prompt.contains("BLOCKED"));
+    for version in [PromptProtocol::Unversioned, PromptProtocol::Reports] {
+        assert_eq!(
+            check.prompt,
+            make_request_version(&j, version).unwrap().prompt
+        );
+    }
+}
+
+#[test]
+fn scoped_review_checks_the_current_contract_and_can_still_return_a_counterexample() {
+    let (_temp, cfg, db) = setup();
+    send(&db, &cfg, 1, "new", 0, 0).unwrap();
+    let work = launch(&db, 0);
+    finish(&db, 0, &work, "仅乙", &session(1));
+    let check = launch(&db, 0);
+    finish(&db, 0, &check, "CLEAN", &session(2));
+    let review = launch(&db, 0);
+    for operation in [&work, &check, &review] {
+        let reservation = &audit_run(&db, operation.run)[0]["facts"];
+        assert_eq!(reservation["escalation_protocol"], 2);
+        assert_eq!(
+            reservation["input_sha256"],
+            recovery::digest(&serde_json::to_vec(operation).unwrap())
+        );
+    }
+    assert_eq!(review.resume, session(2));
+    assert!(review.prompt.contains(REVIEW_SCOPE) && !review.prompt.contains(WORK_SCOPE));
+    assert!(review.prompt.contains("必须 RETURN") && review.prompt.contains("对应条款"));
+    assert!(review.prompt.contains("不得把新增假设") && review.prompt.contains("输入域"));
+    let mut j = Office::snapshot(&db).unwrap().items.remove(0);
+    j.reason = "作者讨论".into();
+    j.review = "旧意见".into();
+    j.prior.push(json!({"candidate":"旧候选"}));
+    assert_eq!(make_request(&j).unwrap().prompt, review.prompt);
+    let verdict = "RETURN\n甲|提供甲|仅乙\n本条款明确列出甲";
+    finish(&db, 0, &review, verdict, &session(2));
+    let revised = &Office::snapshot(&db).unwrap().items[0];
+    assert_eq!(revised.phase, "work");
+    assert_eq!(revised.checks, 1);
+    assert_eq!(revised.review, verdict);
+    assert!(make_request(revised).unwrap().prompt.contains(WORK_SCOPE));
+
+    // Fixed UTF-8 hashes from the pre-v2 host, independent of the recovery builder.
+    j.title = "T".into();
+    j.detail = "D".into();
+    j.plan.brief.clear();
+    j.reason = "R".into();
+    j.candidate = "C".into();
+    for (version, work_hash, review_hash) in [
+        (
+            PromptProtocol::Unversioned,
+            "bdd8a0ed01454d8d09370a86186830686777701abc7a4ed19aca1422077627c5",
+            "769c96eb82c826cc96134addf66ecfc2eb6266d3c972996c9eb77497822f4e88",
+        ),
+        (
+            PromptProtocol::Reports,
+            "23ce6786f546365d4d60840a7a432d834dc39f03d0374f0d091a9dc88ddce496",
+            "6decb17955ebec86b15f7d7296669b8e31093802ee4178464b9cdcbb3abc5d79",
+        ),
+    ] {
+        for (phase, expected) in [("work", work_hash), ("review", review_hash)] {
+            j.phase = phase.into();
+            let original = make_request_version(&j, version).unwrap();
+            assert_eq!(recovery::digest(original.prompt.as_bytes()), expected);
+            assert_ne!(original.prompt, make_request(&j).unwrap().prompt);
+        }
+    }
 }
 
 const ESCALATION_REPLY: &str = concat!(

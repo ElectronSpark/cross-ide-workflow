@@ -68,14 +68,28 @@ fn inspect(home: &Path, tx: &dyn Tx, s: &Office, j: &Job) -> E<Observation> {
     };
     let reserved = event("reserved").unwrap_or(&Value::Null);
     // Match the prompt generation used at reservation, while retaining the original byte checks.
-    let protocol = reserved.get("escalation_protocol");
-    let versioned = protocol.is_some_and(|v| v.as_u64() == Some(1));
-    let req = make_request_version(j, versioned)?;
-    let expected = serde_json::to_vec(&req).map_err(|_| Error::InvalidData)?;
-    let epoch = reserved["epoch"].as_str().unwrap_or_default();
     let legacy = reserved.get("input_sha256").is_none();
+    let protocol = match reserved.get("escalation_protocol") {
+        None => Some(PromptProtocol::Unversioned),
+        Some(v) if !legacy => match v.as_u64() {
+            Some(1) => Some(PromptProtocol::Reports),
+            Some(2) => Some(PromptProtocol::Scoped),
+            _ => None,
+        },
+        _ => None,
+    };
+    // Unknown versions remain observable, but have no reconstructed request
+    // and cannot authorize a receipt, reconnect, seal or replacement.
+    let req = protocol.map(|p| make_request_version(j, p)).transpose()?;
+    let expected = req
+        .as_ref()
+        .map(serde_json::to_vec)
+        .transpose()
+        .map_err(|_| Error::InvalidData)?
+        .unwrap_or_default();
+    let epoch = reserved["epoch"].as_str().unwrap_or_default();
     // Older reservations can only use a real ticket plus the exact reconstructed request.
-    let owns = (protocol.is_none() || (versioned && !legacy))
+    let owns = req.is_some()
         && fence.is_some()
         && reserved["fence"].as_u64() == fence
         && !epoch.is_empty()
@@ -110,7 +124,7 @@ fn inspect(home: &Path, tx: &dyn Tx, s: &Office, j: &Job) -> E<Observation> {
     let started = read(&dir.join("started"), 32);
     let mut result = read(&path, 262144);
     let mut present = result.is_some() || !absent(&path);
-    let input_matches = bytes.as_deref() == Some(expected.as_slice());
+    let input_matches = req.is_some() && bytes.as_deref() == Some(expected.as_slice());
     let pid = started
         .as_deref()
         .and_then(|b| std::str::from_utf8(b).ok())
@@ -151,8 +165,9 @@ fn inspect(home: &Path, tx: &dyn Tx, s: &Office, j: &Job) -> E<Observation> {
     facts["marker"] = json!(marker.is_some());
     if !present
         && marker.is_some()
+        && let Some(req) = &req
         && req.maker.is_some()
-        && deepseek::reconnect(&dir, j, &req).map_err(|_| Error::InvalidData)?
+        && deepseek::reconnect(&dir, j, req).map_err(|_| Error::InvalidData)?
     {
         result = read(&path, 262144);
         present = result.is_some() || !absent(&path);
@@ -174,10 +189,11 @@ fn inspect(home: &Path, tx: &dyn Tx, s: &Office, j: &Job) -> E<Observation> {
             ) && complete(f)
         })
         .filter(|f| {
+            let Some(req) = &req else { return false };
             if req.maker.is_none() || !f.fault.is_empty() {
                 return true;
             }
-            let Some(usage) = deepseek::usage(&dir, &req, f) else {
+            let Some(usage) = deepseek::usage(&dir, req, f) else {
                 return false;
             };
             facts["provider"] = usage;
