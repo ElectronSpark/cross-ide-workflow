@@ -1,5 +1,6 @@
 """Audit an explicitly synthetic historical v1 checkpoint on a local Pilot."""
 import argparse
+import re
 from hashlib import sha256
 from pathlib import Path
 import sys
@@ -137,8 +138,10 @@ def exercise(p, engine, root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('host', type=Path)
+    parser.add_argument('--expected-version', default='5.50.0')
     args = parser.parse_args()
-    if not __debug__ or not args.host.is_absolute():
+    if (not __debug__ or not args.host.is_absolute()
+            or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', args.expected_version)):
         parser.error('须启用断言并指定受信宿主绝对路径')
     try:
         host = args.host.resolve(strict=True)
@@ -146,7 +149,7 @@ def main():
         programs = {path: sha256(path.read_bytes()).hexdigest() for path in (host, engine)}
         with TemporaryDirectory(prefix='workflow-s716-audit-') as tmp, trial(host) as p:
             state = p.status()
-            assert state['build'] == programs[host][:12] and state['version'] == '5.50.0'
+            assert state['build'] == programs[host][:12] and state['version'] == args.expected_version
             exercise(p, engine, Path(tmp).resolve())
         assert all(sha256(path.read_bytes()).hexdigest() == digest for path, digest in programs.items())
     except Exception as exc:

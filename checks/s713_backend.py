@@ -19,7 +19,13 @@ SCRIPTS = ('s712_escalation.py', 'batch_resume_pilot.py', 'test_batch_git_resume
 CONTINUITY_SCRIPTS = ('s714_handoff.py', 's714_settle.py', 's715_roles.py', 's715_delegate.py',
                       's715_boundary.py', 's715_discover.py', 's77.py')
 RECOVERY_SCRIPTS = ('s714_receipt_actions.py', 's715_scope.py', 's716_inbox.py',
-                    'test_pr_receipt.py', 'test_pr_process.py', 's716_receipt.py')
+                    'test_pr_receipt.py', 'test_pr_process.py', 's716_receipt.py',
+                    'test_pr_audit.py', 's716_audit.py', 'test_pr_sweep.py')
+AUDIT_DEPENDENCIES = ('pr_audit.py', 'pr_receipt.py', 'test_revision_inspection.py',
+                      'test_repair_binding.py', 'batch_git.py', 'batch_revision_scan.py', 's4_web.py',
+                      'rollout_drill.py', 's4_mcp.py', 's4b_web.py', 's77_admit.py', 's77_fair.py',
+                      's77_recovery.py', 's77_repair.py', 's77_wake.py', 's79_roles.py',
+                      's7_native.py', 'verify_snapshot.py')
 REPAIR_SCRIPTS = ('test_repair_receipt.py', 's718_receipt.py', 's718_parallel.py',
                   's719_plan.py', 'test_repair_binding.py', 'test_revision_inspection.py',
                   'test_repair_handoff.py', 's719_handoff.py')
@@ -96,7 +102,7 @@ def checks_directory(continuity=False, recovery=False, repair=False, replay=Fals
         require(all((checks / script).is_file() for script in CONTINUITY_SCRIPTS),
                 'Required sibling continuity check scripts are unavailable')
     if recovery:
-        require(all((checks / script).is_file() for script in RECOVERY_SCRIPTS),
+        require(all((checks / script).is_file() for script in (*RECOVERY_SCRIPTS, *AUDIT_DEPENDENCIES)),
                 'Required sibling recovery check scripts are unavailable')
     return checks
 
@@ -154,6 +160,7 @@ class Phase:
     exclusive_prefixes: tuple = ()
     terminal_marker: str = ''
     strict_test_output: bool = False
+    pilot_start: bool = False
     exact_markers: bool = False
 
     def verified(self, stdout, stderr):
@@ -161,6 +168,13 @@ class Phase:
             return not stderr and stdout.replace('\r\n', '\n') == '\n'.join((*self.markers, ''))
         lines = stdout.splitlines()
         if self.terminal_marker:
+            if self.pilot_start:
+                if len(lines) != 2:
+                    return False
+                start = re.fullmatch(r'初始化完成 pilot · http://127\.0\.0\.1:([1-9][0-9]{0,4})', lines[0])
+                if start is None or int(start[1]) > 65535:
+                    return False
+                lines = lines[1:]
             return lines == [self.terminal_marker] and not stderr
         if self.unit_tests or self.test_count:
             output = stderr.splitlines()
@@ -339,6 +353,13 @@ def recovery_phases(checks, programs, version):
                   'S7.16d 通过 · 批量查效冷重开保留终态，不新增投递',
                   'S7.16e 通过 · 首次原信封复核拒绝串回的 200 和 409，无重发',
               ), timeout=600),
+        Phase('pr-audit-tests', (*python, checks / RECOVERY_SCRIPTS[6]), (),
+              test_count=3, strict_test_output=True),
+        Phase('s716-audit', (*python, checks / RECOVERY_SCRIPTS[7], host, '--expected-version', version),
+              ('host', 'batch'), terminal_marker='S7.16f 通过 · 历史回执逐条只读核对，无重发',
+              pilot_start=True, timeout=600),
+        Phase('pr-sweep-tests', (*python, checks / RECOVERY_SCRIPTS[8]), (),
+              test_count=7, strict_test_output=True),
     )
 
 
