@@ -3,6 +3,7 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 mod delta;
 mod history;
+mod report;
 mod sources;
 mod supplement;
 pub(super) mod trace;
@@ -231,6 +232,14 @@ pub(super) fn view(
         .filter(|g| !linked.contains(g))
         .collect();
     reconcile["orphans"] = json!(unlinked);
+    report::review(
+        s,
+        &rows,
+        design,
+        &mut reconcile,
+        &unlinked,
+        &sprint::view(tx, s, board)?,
+    )?;
     let built_in = snapshot()?;
     let existing = built_in
         .iter()

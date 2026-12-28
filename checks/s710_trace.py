@@ -33,6 +33,9 @@ def seed(p):
     assert [(j['id'], j['group']) for j in state['items']] == [(1, 1), (2, 2)]
     audit = state['team']['portfolio']['reconcile']
     assert audit['orphans'] == [1, 2] and audit['traces'] == []
+    checks = {c['key']: c for c in audit['checks']}
+    assert checks['goals']['state'] == 'missing' and checks['goals']['matched'] == 0
+    assert 'history' not in checks and 'followup' not in checks and not audit['scoped']
     digests = audit['fingerprints']
     assert set(digests) == {'1', '2'} and digests['1'] != digests['2']
     assert all(re.fullmatch('[0-9a-f]{64}', value) for value in digests.values())
@@ -48,6 +51,8 @@ def check_trace(p, original):
     assert portfolio['unlinked'] == [2] and portfolio['unfinished'] == 2
     trace, = portfolio['reconcile']['traces']
     assert (trace['group'], trace['job'], trace['plan']) == (1, 1, 'S7A')
+    check, = [c for c in portfolio['reconcile']['checks'] if c['key']=='goals']
+    assert check['state']=='missing' and check['matched']==1 and '#2' in check['detail']
     return state
 
 
@@ -100,7 +105,13 @@ def api(p):
     row, = [r for r in portfolio['rows'] if r['id'] == 'S7B']
     assert row['groups'] == [2] and row['progress'] == 'active' and not portfolio['unlinked']
     p.call('team', trace(2), want=409)
+    p.call('team', request(p, 'portfolio', 'attach', group=1, plan='S7C', reason='避免抵扣'), want=409)
     unchanged(p, linked)
+    goal_check = lambda: next(c for c in read(p)['team']['portfolio']['reconcile']['checks'] if c['key']=='goals')
+    assert goal_check()['state']=='matched'
+    p.action('new',title='另一张',detail='应自动发现新增未归类目标')
+    assert goal_check()['state']=='missing' and goal_check()['detail']=='#3'
+    assert len(read(p)['team']['portfolio']['reconcile']['events'])==1
     print('PASS trace API, conflicts, original replay across restart, separate progress, zero starts')
 
 

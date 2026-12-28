@@ -5,7 +5,8 @@ const assert=require('node:assert/strict');
 module.exports=async({page,ui,submit})=>{
   const width=page.viewportSize().width;
   assert([1280,360].includes(width));
-  await ui('nav [data-page=plan]').click();
+  await ui('#inspectTrace').click();
+  await ui('#traceCheckList [data-check=goals]').getByText('有缺口').waitFor();
   const audit=ui('#traceAudit'), detail=ui('#planDetail');
   const job=detail.locator('[data-trace-job="1"]');
   const count=n=>audit.filter({hasText:new RegExp('未归类\\s*'+n+'(?!\\d)')}).waitFor();

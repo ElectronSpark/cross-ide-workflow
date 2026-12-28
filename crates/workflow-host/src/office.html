@@ -476,6 +476,9 @@ body:has(dialog[open]){overflow:hidden}
     <div class="notice warn between heading" id="dispatchHint" hidden>
       <span id="dispatchReason"></span><button id="dispatchNext">核对当前申请</button>
     </div>
+    <div class="notice warn between heading" id="traceWarning" hidden>
+      <span id="traceWarningText"></span><button id="inspectTrace">查看对账</button>
+    </div>
     <div class="panel welcome" id="welcome" hidden>
       <div class="stack">
         <svg viewBox="0 0 180 96" fill="none" aria-hidden="true">
@@ -1082,6 +1085,11 @@ body:has(dialog[open]){overflow:hidden}
       <details class="revision" id="traceChecks">
         <summary id="traceCheckTitle">核对清单</summary>
         <div class="stack tight trace-checks" id="traceCheckList"></div>
+      </details>
+      <details class="revision" id="traceProbes" hidden>
+        <summary id="traceProbeTitle">只读反例</summary>
+        <p class="small">使用本次快照中两组已核实的原件，在内存中分别模拟三种错误。下列结果不计入真实异常，不写入工单、追溯或审批记录。</p>
+        <div class="stack tight" id="traceProbeResults"></div>
       </details>
       <details class="revision" id="tracePending" hidden>
         <summary id="tracePendingTitle">待确认</summary>
@@ -1930,13 +1938,34 @@ function traceGroups(rows,area,audit) {
     return box;
   });
 }
+$("inspectTrace").onclick=()=>navigate("plan",()=>{
+  const panel=$("traceAudit");
+  $("traceCheckTitle").closest("details").open=true;
+  panel.scrollIntoView({block:"start"});
+});
 let displayedAudit=null;
 function renderTraceAudit(audit) {
   if(displayedAudit===audit) return;
   displayedAudit=audit;
   show("traceAudit",!!audit);
+  show("traceWarning",false);
   if(!audit) return;
   const {orphans,traces,pending,checks,conflicts,digest,events=[]}=audit;
+  const probe=audit.probes;
+  show("traceProbes",!!probe);
+  $("traceProbeResults").replaceChildren();
+  if(probe) {
+    const tests=[
+      [probe.omission,"漏登 · 移除目标 #"+probe.group+" 的追溯","重新列为待确认"],
+      [probe.duplicate,"重复 · 对照表重列目标 #"+probe.group,"识别到重复登记冲突"],
+      [probe.wrong,"错挂 · 工单 #"+probe.job+" 从 "+probe.from+" 改挂到 "+probe.to,"整组追溯失效，未计入匹配"]
+    ];
+    text("traceProbeTitle","只读反例 · 检出 "+tests.filter(t=>t[0]).length+" / 3");
+    for(const [ok,scenario,outcome] of tests) {
+      $("traceProbeResults").append(group("between",el("span",scenario),
+        badge(ok?outcome:"未检出，请核查对账逻辑",ok?"good":"bad")));
+    }
+  }
   const confirmed=new Set(traces.map(t=>t.group)).size;
   const waiting=new Set(pending.map(t=>t.group)).size;
   $("traceCounts").replaceChildren(badge("已追溯 "+confirmed+" 个目标","info"),
@@ -1945,12 +1974,16 @@ function renderTraceAudit(audit) {
     badge("冲突 "+conflicts.length+" 处",conflicts.length?"bad":""));
   notice("traceConflicts",conflicts.length?"追溯冲突，暂不能整批确认。\n"+conflicts.join("\n"):"");
   const labels={matched:["已匹配","good"],missing:["有缺口","warn"],conflict:["有冲突","bad"],
-    excluded:["已排除",""],unplanned:["计划外","info"]};
+    excluded:["另列",""],unplanned:["待规划","info"]};
   const issues=checks.filter(c=>c.state==="missing"||c.state==="conflict").length;
+  if(issues||conflicts.length||waiting){
+    text("traceWarningText","自动对账 · "+issues+" 类需核查，"+waiting+" 个目标待确认追溯。");
+    show("traceWarning",true);
+  }
   text("traceCheckTitle","核对清单 · "+checks.length+" 项 · "+issues+" 项需核查");
   entries("traceCheckList",checks.map(c=>{
     const row=group("stack tight",group("between",el("strong",c.label),badge(...(labels[c.state]||["待核","warn"]))),
-      el("small","匹配 "+c.matched+" / "+c.expected+" · "+c.detail));
+      el("small",(["excluded","unplanned"].includes(c.state)?"另列 "+c.expected+" 项":"匹配 "+c.matched+" / "+c.expected)+" · "+c.detail));
     row.dataset.check=c.key;
     return row;
   }),"暂无核对项。");

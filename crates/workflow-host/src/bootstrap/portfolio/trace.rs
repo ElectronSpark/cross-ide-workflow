@@ -42,6 +42,14 @@ fn manifest() -> Result<Vec<Reference>, Error> {
     .map_err(|_| Error::InvalidData)
 }
 
+pub(super) fn expected(kind: &str) -> Result<BTreeSet<u64>, Error> {
+    Ok(manifest()?
+        .iter()
+        .filter(|r| r.kind == kind)
+        .map(|r| r.group)
+        .collect())
+}
+
 fn permitted(rows: &[Value], plan: &str) -> bool {
     plan != "S7D"
         && rows
@@ -53,7 +61,7 @@ fn registered(rows: &[Value], group: u64) -> bool {
     rows.iter().any(|r| {
         r["groups"]
             .as_array()
-            .is_some_and(|v| v.iter().any(|n| n == &group))
+            .is_some_and(|v| v.iter().any(|n| n == group))
             || r["registration"]["items"]
                 .as_array()
                 .is_some_and(|v| v.iter().any(|e| e["id"] == group))
@@ -185,6 +193,44 @@ fn digest(pending: &[Reference]) -> Result<String, Error> {
     Ok(format!("{:x}", Sha256::digest(b)))
 }
 
+// Run the real matcher on a small in-memory register. No transaction or
+// command handle is available here. Require a clean positive control first.
+fn examples(s: &Office, rows: &[Value], history: &Value, refs: &[Reference]) -> Option<Value> {
+    let sample = refs
+        .iter()
+        .find(|r| r.kind == "history" && r.links.iter().any(|t| t.plan != r.links[0].plan))?;
+    let anchor = refs
+        .iter()
+        .find(|r| r.kind == "history" && r.group != sample.group)?;
+    let g = sample.group;
+    let mut subset = vec![sample.clone(), anchor.clone()];
+    let mut journal = Journal::default();
+    journal.confirmed.insert(g, sample.clone());
+    let trial = |book: &Journal, entries: &[Reference]| inspect(s, rows, history, book, entries);
+    let baseline = trial(&journal, &subset);
+    if !baseline.scoped || !baseline.conflicts.is_empty() || baseline.traces != lines(sample) {
+        return None;
+    }
+    let omitted = trial(&Journal::default(), &subset);
+    subset.push(sample.clone());
+    let duplicate = trial(&journal, &subset);
+    subset.pop();
+    let root = sample.links.first()?;
+    let child = journal
+        .confirmed
+        .get_mut(&g)?
+        .links
+        .iter_mut()
+        .find(|t| t.plan != root.plan)?;
+    let (job, plan) = (child.job, child.plan.clone());
+    child.plan.clone_from(&root.plan);
+    let wrong = trial(&journal, &subset);
+    Some(json!({"group":g,"job":job,"from":plan,"to":root.plan,
+        "omission":omitted.pending.contains(sample) && omitted.traces.is_empty() && omitted.conflicts.is_empty(),
+        "duplicate":duplicate.conflicts.len()==1,
+        "wrong":wrong.conflicts.len()==1 && wrong.traces.is_empty()}))
+}
+
 pub(super) fn view(
     tx: &dyn Tx,
     s: &Office,
@@ -193,7 +239,13 @@ pub(super) fn view(
     linked: &mut BTreeSet<u64>,
 ) -> Result<Value, Error> {
     let book = journal(tx)?;
-    let preview = inspect(s, rows, history, &book, &manifest()?);
+    let refs = manifest()?;
+    let preview = inspect(s, rows, history, &book, &refs);
+    let probes = if preview.scoped && preview.conflicts.is_empty() {
+        examples(s, rows, history, &refs)
+    } else {
+        None
+    };
     for row in &preview.traces {
         let g = row["group"].as_u64().ok_or(Error::InvalidData)?;
         linked.insert(g);
@@ -212,7 +264,7 @@ pub(super) fn view(
         json!({"fingerprints":preview.fingerprints,"manual":preview.manual,
         "scoped":preview.scoped,"traces":preview.traces,"conflicts":preview.conflicts,
         "pending":preview.pending.iter().flat_map(lines).collect::<Vec<_>>(),
-        "digest":digest(&preview.pending)?,"checks":[],"events":book.log}),
+        "digest":digest(&preview.pending)?,"checks":[],"events":book.log,"probes":probes}),
     )
 }
 
@@ -274,6 +326,16 @@ pub(super) fn apply(
     b: &Value,
     links: &Links,
 ) -> Result<R<Value>, Error> {
+    apply_reviewed(tx, s, b, links, &manifest()?)
+}
+
+fn apply_reviewed(
+    tx: &mut dyn Tx,
+    s: &Office,
+    b: &Value,
+    links: &Links,
+    reviewed: &[Reference],
+) -> Result<R<Value>, Error> {
     let mut book = journal(tx)?;
     let design = design::view(tx, s)?;
     let history = history::view(s, links, &design, "review")?;
@@ -289,7 +351,7 @@ pub(super) fn apply(
         row["groups"] = json!(groups);
         row["registration"] = reg;
     }
-    let preview = inspect(s, &rows, &history, &book, &manifest()?);
+    let preview = inspect(s, &rows, &history, &book, reviewed);
     let change: Update = serde_json::from_value(b.clone()).map_err(|_| Error::InvalidData)?;
     let invalid = || Ok(Err("预览、原件或归属已变，请重新核对".to_string()));
     let (records, reason, remove) = match change {
@@ -405,6 +467,21 @@ mod tests {
     }
 
     #[test]
+    fn read_only_examples_need_good_originals_and_catch_three_specific_faults() {
+        let (mut s, rows, refs) = originals();
+        let expected = json!({"group":1,"job":2,"from":"S7B","to":"S7A",
+            "omission":true,"duplicate":true,"wrong":true});
+        for _ in 0..2 {
+            assert_eq!(
+                examples(&s, &rows, &Value::Null, &refs),
+                Some(expected.clone())
+            );
+        }
+        s.items[1].detail.push('!');
+        assert!(examples(&s, &rows, &Value::Null, &refs).is_none());
+    }
+
+    #[test]
     fn child_drift_and_an_existing_delivery_cannot_hide_behind_the_root() {
         let (mut s, mut rows, refs) = originals();
         let mut journal = Journal::default();
@@ -427,6 +504,33 @@ mod tests {
         let missing = inspect(&s, &rows, &Value::Null, &journal, &refs);
         assert_eq!(missing.pending.len(), 1);
         assert_eq!(missing.pending[0].group, 4);
+    }
+
+    #[test]
+    fn batch_digest_and_removal_are_atomic_and_never_modify_links() {
+        let (s, _, refs) = originals();
+        let led = workflow_store::MemoryLedger::default();
+        let links = Links::default();
+        let body = json!({"op":"trace_batch","reason":"verify","digest":digest(&refs).unwrap()});
+        let mut stale = s.clone();
+        stale.items[1].detail = "other".into();
+        led.transact(|tx| {
+            assert!(apply_reviewed(tx, &stale, &body, &links, &refs)?.is_err());
+            assert!(journal(tx)?.confirmed.is_empty());
+            let ok = apply_reviewed(tx, &s, &body, &links, &refs)?.unwrap();
+            assert_eq!(ok["dispatched"], false);
+            assert!(apply_reviewed(tx, &s, &body, &links, &refs)?.is_err());
+            let book = journal(tx)?;
+            assert_eq!(book.log.len(), 1);
+            assert_eq!(book.confirmed.len(), 3);
+            let undo = json!({"op":"untrace","group":1,"digest":refs[0].hash,"reason":"withdraw"});
+            assert!(apply_reviewed(tx, &s, &undo, &links, &refs)?.is_ok());
+            assert_eq!(journal(tx)?.confirmed.len(), 2);
+            assert!(tx.get("office", "plan_links")?.is_none());
+            assert!(tx.get("office", "v1")?.is_none());
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]
