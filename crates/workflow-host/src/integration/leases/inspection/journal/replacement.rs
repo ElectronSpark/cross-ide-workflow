@@ -268,6 +268,10 @@ impl Journal {
                 || state.rows.len() >= MAX_TREES
                 || planned_tree <= old.tree
                 || generation < state.meta.generation
+                || state.rows.iter().any(|entry| {
+                    let allocation = &entry.snapshot.allocation;
+                    allocation.generation == generation && allocation.fence > lab.leases.next_fence
+                })
                 || (generation == state.meta.generation
                     && !state
                         .replacements

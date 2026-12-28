@@ -876,3 +876,75 @@ fn plain_claim_survives_lost_reply() {
     assert_ne!(current.leases.rows[&unrelated.fence].dir, tree);
     assert_eq!(fs::read(tree.join("left")).unwrap(), b"preserve my edit\n");
 }
+
+#[test]
+fn replacement_must_not_recycle_a_recorded_fence() {
+    let mut repo = Repository::new(MAIN).unwrap();
+    let base = repo.oid(MAIN).unwrap();
+    repo.run(&["update-ref", OTHER, &base, ""]).unwrap();
+    let (journal, anchor) = Journal::create(&repo).unwrap();
+    let mut old = Lab::new(&mut repo).unwrap();
+    let (a, _, a_ticket, _) = prepare(&mut old, &journal, claim(11, 12, MAIN, &base, Part::Left));
+    let (b, _, b_ticket, _) = prepare(&mut old, &journal, claim(21, 22, OTHER, &base, Part::Right));
+    let a_stop = review(&mut old, &journal, a, &a_ticket, 101);
+    let b_stop = review(&mut old, &journal, b, &b_ticket, 102);
+    drop(old);
+
+    let mut first = Lab::new(&mut repo).unwrap();
+    let recorded = journal
+        .replace_once(
+            &mut first,
+            &a_ticket,
+            101,
+            &a_stop,
+            claim(11, 42, MAIN, &base, Part::Left),
+        )
+        .unwrap();
+    assert_eq!(recorded.fence, 1);
+    let head = journal.db.head().unwrap();
+    let trees = registered(first.repo);
+    let number = first.repo.next_checkout_number().unwrap();
+    drop(first);
+    drop(journal);
+
+    // Reproduce a new process whose empty registry allocates its generation
+    // before opening the journal and learning the durable generation floor.
+    let mut cold = Lab::new(&mut repo).unwrap();
+    cold.leases.generation = recorded.generation;
+    assert_eq!(cold.leases.next_fence, 0);
+    let journal = Journal::open(cold.repo, &anchor).unwrap();
+    let next_b = || claim(21, recorded.owner, OTHER, &base, Part::Right);
+    assert!(
+        journal
+            .replace_once(&mut cold, &b_ticket, 102, &b_stop, next_b())
+            .is_err(),
+        "cold replacement recycled a recorded generation, fence and owner",
+    );
+    assert_eq!(journal.db.head().unwrap(), head);
+    assert_eq!(
+        journal.replacement_status(&b_ticket, 102).unwrap(),
+        ReplacementStatus::Unclaimed
+    );
+    assert_eq!(registered(cold.repo), trees);
+    assert_eq!(cold.repo.next_checkout_number().unwrap(), number);
+    assert!(cold.leases.rows.is_empty());
+    drop(cold);
+
+    let mut current = Lab::new(&mut repo).unwrap();
+    let next = journal
+        .replace_once(&mut current, &b_ticket, 102, &b_stop, next_b())
+        .unwrap();
+    assert!(next.generation > recorded.generation);
+    assert_eq!(next.fence, recorded.fence);
+    assert_eq!(next.owner, recorded.owner);
+    let before = current.repo.blob(&base, "right").unwrap();
+    assert!(
+        current
+            .write(recorded, 201, edit(Part::Right, &before, b"stale\n"))
+            .is_err()
+    );
+    let new = current
+        .write(next, 201, edit(Part::Right, &before, b"active\n"))
+        .unwrap();
+    assert_eq!(current.repo.blob(&new, "right").unwrap(), b"active\n");
+}
