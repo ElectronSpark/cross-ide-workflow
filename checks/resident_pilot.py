@@ -176,6 +176,34 @@ def proof_wait(p, binary):
     watch(p, binary, probe, prepare)
 
 
+def supplement(p, binary):
+    from s712_escalation import REPORT, decide
+    (p.work / 's712-enabled').touch()
+    report = p.work / 's712-report'
+    msg = 'BLOCKED\n' + json.dumps(dict(REPORT, kind='blocked'), ensure_ascii=False)
+    report.write_text(json.dumps(msg), encoding='ascii')
+
+    def prepare(d, policy):
+        policy['routine']['supplemented_resume'] = True
+
+    def probe(until, d, args, log, guard):
+        p.action('new', title='S712-PARENT', detail='S712-PARENT', routine='complex')
+        first = until(lambda s: s['items'][0]['state'] == 'blocked', 'genuine report')
+        original = first['items'][0]['run']
+        report.unlink()
+        assert decide(p, 'supplement', '增加协议及固定样例')['state'] == 'open'
+        time.sleep(1)
+        assert len(calls(p)) == 1 and p.status()['items'][0]['run'] == original
+        assert decide(p, 'resume', '按协议和样例继续核验原单')['state'] == 'closed'
+        s = until(lambda s: s['items'][0]['state'] == 'done', 'unpaid resume', 30)
+        assert s['items'][0]['attempt'] == 2 and native(s)['deepseek_used'] == 0
+        assert s['team']['escalations']['cases'][0]['run'] == original
+        assert [phase for _, phase, _ in calls(p)] == ['work', 'work', 'check', 'review']
+        assert not s['team']['command_center']['permits'][-1].get('models')
+        print('PASS: supplementation alone waits, one controller decision permits a single unpaid revision')
+    watch(p, binary, probe, prepare)
+
+
 def exhausted(p, binary):
     (p.path / 'cost-exhausted').touch()
     def probe(until, d, args, log, guard):
@@ -211,5 +239,5 @@ if __name__ == '__main__':
     exe, fixture, binary = [Path(f).resolve(strict=True) for f in sys.argv[1:4]]
     if not __debug__ or MARKER.encode() not in fixture.read_bytes() or exe == fixture:
         raise SystemExit('synthetic worker and assertions required')
-    for case in [exhausted, pending, proof_wait, local_wait, scenario]:
+    for case in [supplement, exhausted, pending, proof_wait, local_wait, scenario]:
         trial(exe, fixture, sha256(exe.read_bytes()).hexdigest(), lambda p: case(p, binary))

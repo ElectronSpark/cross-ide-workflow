@@ -579,7 +579,7 @@ impl Job<'_> {
         ))
     }
 
-    fn dispatch(&self, policy: &Value) -> Result<Value, String> {
+    fn dispatch(&self, policy: &Value, supplemented_resume: bool) -> Result<Value, String> {
         let id = &self.card["id"];
         if self.card["group"] != *id {
             return Ok(wait("派发许可仅可覆盖原队首单独目标"));
@@ -688,7 +688,9 @@ impl Job<'_> {
 
         let work = self.card["phase"] == "work";
         let models = &self.team["resource_center"]["models"];
-        let (grant, limit) = if fallback {
+        let (grant, limit) = if fallback
+            || (supplemented_resume && work && self.card["attempt"] == 1)
+        {
             (Value::Null, 3)
         } else if work && self.card["attempt"].as_u64().is_some_and(|n| n > 0) {
             let Some(reason) = self.correction(policy) else {
@@ -854,6 +856,84 @@ impl Job<'_> {
     }
 }
 
+// A completed report is not a lost provider response. Only the controller can
+// supplement and close it. The next work permit carries no paid model grant.
+fn supplemented(s: &Value, policy: &Value, rule: &Value, card: &Value) -> bool {
+    if policy["routine"]["supplemented_resume"] != true
+        || rule["accept"] == "manual"
+        || rule["repair_return"] != true
+        || card["plan"]["brief"] != rule["brief"]
+        || !matches!(card["attempt"].as_u64(), Some(1 | 2))
+    {
+        return false;
+    }
+    let Some(case) = one(rows(&s["team"]["escalations"]["cases"])
+        .iter()
+        .filter(|c| c["job"] == card["id"]))
+    else {
+        return false;
+    };
+    let [report, added, decision] = rows(&case["history"]) else {
+        return false;
+    };
+    let Some(reason) = text(&decision["reason"]) else {
+        return false;
+    };
+    if case["state"] != "closed"
+        || case["phase"] != "work"
+        || case["attempt"] != 1
+        || case["report"]["kind"] != "blocked"
+        || case["report"]["complexity"] != "complex"
+        || report["event"] != "report"
+        || report["report"] != case["report"]
+        || report["run"] != case["run"]
+        || added["event"] != "decision"
+        || added["decision"] != "supplement"
+        || text(&added["reason"]).is_none()
+        || decision["event"] != "decision"
+        || decision["decision"] != "resume"
+        || decision["case_state"] != "open"
+        || card["reason"] != reason
+        || (card["attempt"] == 1
+            && (card["run"] != case["run"]
+                || card["phase"] != "work"
+                || card["candidate"] != ""
+                || card["state"] != "queued"))
+    {
+        return false;
+    }
+    let ops = rows(&s["team"]["command_center"]["audit"]["operations"]);
+    let mut events = ops
+        .iter()
+        .filter(|r| r["job"] == card["id"] && r["attempt"] == 1);
+    let mut permit = None;
+    for kind in ["reserved", "launched", "receipt"] {
+        let Some(op) = events.next() else {
+            return false;
+        };
+        if op["event"] != kind
+            || op["run"] != case["run"]
+            || op["group"] != card["group"]
+            || op["phase"] != "work"
+            || op["permit"].as_u64().is_none()
+            || permit
+                .replace(&op["permit"])
+                .is_some_and(|v| *v != op["permit"])
+        {
+            return false;
+        }
+        if kind == "receipt"
+            && (op["facts"]["next_state"] != "blocked"
+                || op["facts"]["valid"] != true
+                || op["facts"]["transport_ok"] != true
+                || !digest(&op["facts"]["result_sha256"]))
+        {
+            return false;
+        }
+    }
+    events.next().is_none()
+}
+
 pub fn step(s: &Value, policy: &Value, id: u64, now: u64) -> Result<Value, String> {
     let mut evidence = text(&policy["id"])
         .filter(|name| !name.contains('\0') && name.chars().count() <= 140)
@@ -905,6 +985,15 @@ pub fn step(s: &Value, policy: &Value, id: u64, now: u64) -> Result<Value, Strin
         return Ok(wait("原单候选说明尚未按授权绑定"));
     }
 
+    let resume = supplemented(s, policy, rule, card);
+    let complexity = if resume {
+        Complexity::Complex
+    } else {
+        complexity
+    };
+    if resume {
+        evidence.push_str(" · 补证后依原决定仅限标准档 Astra，禁止付费补发");
+    }
     let job = Job {
         card,
         rule,
@@ -979,7 +1068,7 @@ pub fn step(s: &Value, policy: &Value, id: u64, now: u64) -> Result<Value, Strin
         return Ok(wait("队首、停令、审计或原操作占用尚待核对"));
     }
     match card["state"].as_str() {
-        Some("queued") => job.dispatch(policy),
+        Some("queued") => job.dispatch(policy, resume),
         Some("acceptance") => Ok(job.acceptance()),
         Some("blocked") if card["reason"] == "" && job.fallback_ready(policy) => {
             Ok(command("retry", card, json!(FALLBACK_REASON)))
@@ -1001,6 +1090,41 @@ pub fn step(s: &Value, policy: &Value, id: u64, now: u64) -> Result<Value, Strin
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn paid_report_requires_one_explicit_supplemented_decision_and_no_replay() {
+        let policy = json!({"routine":{"supplemented_resume":true}});
+        let rule = json!({"accept":"evidence","repair_return":true,"brief":"regression"});
+        let card = json!({"id":5,"group":5,"attempt":1,"state":"queued","phase":"work","run":17,"candidate":"",
+            "reason":"continue with facts","plan":{"brief":"regression"}});
+        let report = json!({"kind":"blocked","complexity":"complex"});
+        let case = json!({"job":5,"phase":"work","attempt":1,"run":17,"state":"closed","report":report,
+            "history":[{"event":"report","report":report,"run":17},{"event":"decision","decision":"supplement","reason":"facts"},
+            {"event":"decision","decision":"resume","reason":"continue with facts","case_state":"open"}]});
+        let ops=["reserved","launched","receipt"].map(|event|json!({"job":5,"group":5,"attempt":1,"event":event,
+            "phase":"work","run":17,"permit":42,"facts":{"next_state":"blocked","valid":true,"transport_ok":true,"result_sha256":"b".repeat(64)}}));
+        let state = json!({"team":{"escalations":{"cases":[case]},"command_center":{"audit":{"operations":ops}}}});
+        assert!(supplemented(&state, &policy, &rule, &card));
+        for path in [
+            "/team/escalations/cases/0/state",
+            "/team/escalations/cases/0/history/1/reason",
+            "/team/escalations/cases/0/history/2/decision",
+            "/team/command_center/audit/operations/1/permit",
+            "/team/command_center/audit/operations/2/facts/valid",
+            "/team/command_center/audit/operations/2/facts/next_state",
+        ] {
+            let mut bad = state.clone();
+            *bad.pointer_mut(path).unwrap() = Value::Null;
+            assert!(!supplemented(&bad, &policy, &rule, &card));
+        }
+        let mut changed = rule.clone();
+        changed["accept"] = json!("manual");
+        assert!(!supplemented(&state, &policy, &changed, &card));
+        let mut changed = card.clone();
+        changed["attempt"] = json!(3);
+        assert!(!supplemented(&state, &policy, &rule, &changed));
+        assert!(!supplemented(&state, &Value::Null, &rule, &card));
+    }
+
     use super::*;
 
     const NOW: u64 = 10_000;
