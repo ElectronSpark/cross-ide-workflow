@@ -100,7 +100,18 @@ fn main() {
         } else {
             assert_eq!(labels.len(), 1);
             assert!(prompt.contains(&format!("candidate-{}", labels[0])));
-            ("review", format!("PASS\\nverified-{}", labels[0]))
+            if root.join("coord-return-once").is_file() && !root.join("coord-return-seen").exists()
+            {
+                fs::write(root.join("coord-return-seen"), b"fixture").unwrap();
+                ("review", "RETURN\\ncase|expected|observed".into())
+            } else if root.join("coord-return-twice").is_file()
+                && !root.join("coord-return-last").exists()
+            {
+                fs::write(root.join("coord-return-last"), b"fixture").unwrap();
+                ("review", "RETURN\\nnew|expected|observed".into())
+            } else {
+                ("review", format!("PASS\\nverified-{}", labels[0]))
+            }
         }
     } else if prompt.contains("CONTAMINATED") && prompt.contains("CLEAN") {
         assert!(labels.is_empty() && !prompt.contains("candidate-"));

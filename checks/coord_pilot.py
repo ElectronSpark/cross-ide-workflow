@@ -20,7 +20,11 @@ def write(path, data):
     return digest(path.read_bytes())
 
 
-def test(p, binary):
+def test(p, binary, correction=0):
+    if correction:
+        (p.work / 'coord-return-once').touch()
+    if correction == 2:
+        (p.work / 'coord-return-twice').touch()
     orders(p, 'S7-B1', 'S7-A1', 'S7-A2')
     (p.work / 'release-first').touch()
     p.call('team', request(p, 'board', 'move', id=1, column='hold',
@@ -40,7 +44,7 @@ def test(p, binary):
         i = j['id']
         fp = digest((j['title'] + '\n' + j['detail']).encode())
         job = dict(id=i, group=j['group'], fingerprint=fp, complexity='simple', paid=i == 2,
-                   brief='synthetic original checklist', accept='text', text_only=True,
+                   repair_return=bool(correction), brief='synthetic original checklist', accept='text', text_only=True,
                    required=['candidate-' + j['title']])
         policy['jobs'].append(job)
         policy['batches'].append(dict(name=f'Pilot-{i}', goal='test recovery', jobs=[i]))
@@ -82,12 +86,13 @@ def test(p, binary):
     assert final['team']['command_center']['audit']['ok']
     invoke()
     assert final['revision'] == p.status()['revision']
-    assert [phase for _, phase, _ in calls(p)] == ['check', 'review', 'work', 'check', 'review']
+    assert [phase for _, phase, _ in calls(p)] == ['check', 'review'] + ['work', 'check', 'review'] * (1 + int(correction))
     gate = final['team']['gateway']['codex']
-    assert gate['deepseek_used'] == 1 and gate['codex_used'] == 5
+    assert gate['deepseek_used'] == 1 and gate['codex_used'] == 5 + 3 * int(correction)
     audit = final['team']['command_center']['audit']['operations']
-    assert len({op['run'] for op in audit if op['event'] == 'receipt'}) == 6
-    print('PASS: two scopes, six unique calls, no replay, held original unchanged')
+    assert len({op['run'] for op in audit if op['event'] == 'receipt'}) == 6 + 3 * int(correction)
+    assert final['items'][1]['attempt'] == 1 + int(correction)
+    print('PASS: two scopes, one synthetic paid call, no replay, held original unchanged, repair', correction)
 
 
 if __name__ == '__main__':
@@ -95,3 +100,4 @@ if __name__ == '__main__':
     if not __debug__ or MARKER.encode() not in fixture.read_bytes() or host == fixture:
         raise SystemExit('requires checks/s7_fixture.rs and assertions')
     trial(host, fixture, digest(host.read_bytes()), lambda p: test(p, binary))
+    trial(host, fixture, digest(host.read_bytes()), lambda p: test(p, binary, 2))

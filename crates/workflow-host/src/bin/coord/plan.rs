@@ -547,6 +547,19 @@ pub fn plan(s: &Value, policy: &Value) -> Result<Value, String> {
         SprintPlan::Active(id) => Some(id),
         _ => None,
     };
+    if let Some(id) = head
+        && office.items[&id]["state"] == "returned"
+        && office.selected(id)
+        && office.by_job[&id]["selected"] == true
+        && scheduler["item"] == id
+        && office.dependencies[&id].is_empty()
+        && office.resource_ready(id)
+        && active.is_some_and(|sid| {
+            office.mappings[&id]["sprint"] == sid && office.mappings[&id]["line"] == "member"
+        })
+    {
+        return Ok(job_action(id, "repair"));
+    }
     // Preserve the current head's approval and continue an already-started stage.
     if let Some(id) = head
         && (!office.fresh(id) || office.advice(id)["kind"] == "activate")

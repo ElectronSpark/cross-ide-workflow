@@ -276,6 +276,114 @@ impl Job<'_> {
         )
     }
 
+    // A confirmed review rejection is a new revision, not a replay of a
+    // failed provider call. A fault, identity mix-up or stale grant stops here.
+    fn correction(&self) -> Option<String> {
+        let j = self.card;
+        let history = rows(&j["prior"]);
+        let prior = history.last()?;
+        let attempt = j["attempt"].as_u64()?;
+        if !(1..=3).contains(&attempt) || attempt != history.len() as u64 {
+            return None;
+        }
+        let mut cases = std::collections::BTreeSet::new();
+        for (i, row) in history.iter().enumerate() {
+            let line = text(&row["review"])?.strip_prefix("RETURN\n")?.trim();
+            let signature: Vec<_> = line.lines().next()?.split('|').map(str::trim).collect();
+            if row["attempt"] != i as u64 + 1
+                || row["reason"] != line
+                || signature.len() != 3
+                || signature.contains(&"")
+                || !cases.insert(signature)
+            {
+                return None;
+            }
+        }
+        let review = text(&j["review"])?;
+        let note = review.strip_prefix("RETURN\n")?.trim();
+        let author = session(&j["author"])?;
+        let reviewer = session(&j["reviewer"])?;
+        let receipt = |phase| one(self.receipts(phase).filter(|x| x["event"] == "receipt"));
+        let w = receipt("work")?;
+        let c = receipt("check")?;
+        let r = receipt("review")?;
+        let permit = rows(&self.center["permits"]).last()?;
+        let phases = [w, c, r];
+        let numbers = [w["run"].as_u64()?, c["run"].as_u64()?, r["run"].as_u64()?];
+        if self.rule["repair_return"] != true
+            || j["state"] != "returned" && j["state"] != "queued"
+            || j["checks"] != j["attempt"]
+            || j["phase"] != "work"
+            || j["error"] != ""
+            || prior["attempt"] != j["attempt"]
+            || j["id"] != j["group"]
+            || self.gate["remaining"] != 0
+            || self.gate["enabled"] != false
+            || self.gate["same_epoch"] != true
+            || permit["op"] != "activate"
+            || permit["groups"] != json!([j["id"]])
+            || permit["until"].as_u64()? <= self.now
+            || permit["epoch"] != self.team["gateway"]["epoch"]
+            || permit["limit"] != 3
+            || (attempt == 1
+                && (permit["models"]["job"] != j["id"]
+                    || permit["models"]["allow_revision"] != false))
+            || (attempt > 1 && (!permit["models"].is_null() || !permit["route"].is_null()))
+            || self
+                .operations()
+                .any(|op| op["attempt"].as_u64().is_some_and(|a| a > attempt))
+            || note.is_empty()
+            || note
+                .lines()
+                .next()?
+                .split('|')
+                .filter(|x| !x.trim().is_empty())
+                .count()
+                != 3
+            || ["author", "reviewer", "candidate", "review"]
+                .iter()
+                .any(|k| prior[*k] != j[*k])
+            || prior["reason"] != note
+            || author == reviewer
+            || numbers[0] >= numbers[1]
+            || numbers[1] >= numbers[2]
+            || j["run"] != numbers[2]
+            || phases.iter().any(|x| {
+                x["permit"] != permit["id"]
+                    || x["facts"]["valid"] != true
+                    || x["facts"]["transport_ok"] != true
+            })
+            || self.phase_proof("work", text(&j["candidate"])?, &author)? != numbers[0]
+            || c["facts"]["digest"] != hash("CLEAN")
+            || r["facts"]["digest"] != hash(review)
+            || c["facts"]["session_sha256"] != hash(&reviewer)
+            || r["facts"]["session_sha256"] != hash(&reviewer)
+            || c["facts"]["binding"].is_null()
+            || c["facts"]["binding"]
+                != one(self.receipts("review").filter(|x| x["event"] == "reserved"))?["facts"]["binding"]
+            || !r["facts"]["binding"].is_null()
+            || r["facts"]["next_state"] != "returned"
+            || ["check", "review"].iter().any(|phase| {
+                !one(self.receipts(phase).filter(|x| x["event"] == "reserved")).is_some_and(|x| {
+                    let pick = &x["facts"]["selection"];
+                    pick["model"] == ASTRA
+                        && pick["tier"] == "standard"
+                        && pick["executor"] == "codex"
+                })
+            })
+        {
+            return None;
+        }
+        Some(format!(
+            "根据本轮独验反例修订原单。原文登记限制为历史记录，按本次独立交付范围直接给出完整候选，不要仅解释或给出建议。逐项核对：{}。",
+            rows(&self.rule["required"])
+                .iter()
+                .filter_map(text)
+                .collect::<Vec<_>>()
+                .join("、")
+        ))
+    }
+
     fn dispatch(&self, policy: &Value) -> Result<Value, String> {
         let id = &self.card["id"];
         if self.card["group"] != *id {
@@ -366,7 +474,24 @@ impl Job<'_> {
 
         let work = self.card["phase"] == "work";
         let models = &self.team["resource_center"]["models"];
-        let (grant, limit) = if work {
+        let (grant, limit) = if work && self.card["attempt"].as_u64().is_some_and(|n| n > 0) {
+            let Some(reason) = self.correction() else {
+                return Ok(wait("未核清的退回或修订"));
+            };
+            if self.card["reason"]
+                != format!(
+                    "{}\n{}",
+                    rows(&self.card["prior"])
+                        .last()
+                        .and_then(|row| text(&row["reason"]))
+                        .unwrap_or_default(),
+                    reason
+                )
+            {
+                return Ok(wait("修订理由发生变化"));
+            }
+            (Value::Null, 3)
+        } else if work {
             if self.card["attempt"] != 0
                 || self.card["task"] != 0
                 || self.card["run"] != 0
@@ -578,6 +703,17 @@ pub fn step(s: &Value, policy: &Value, id: u64, now: u64) -> Result<Value, Strin
     match card["state"].as_str() {
         Some("queued") => job.dispatch(policy),
         Some("acceptance") => Ok(job.acceptance()),
+        Some("returned")
+            if hint["reason"] == "独验退回"
+                && rows(&card["prior"])
+                    .last()
+                    .is_some_and(|row| card["reason"] == row["reason"]) =>
+        {
+            Ok(match job.correction() {
+                Some(reason) => command("retry", card, json!(reason)),
+                None => wait("退回证据未齐，禁止自动重发"),
+            })
+        }
         _ => Ok(wait("原单状态不可自动签收或派发")),
     }
 }

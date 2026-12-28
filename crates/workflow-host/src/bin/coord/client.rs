@@ -265,7 +265,7 @@ fn action_route(action: &Value) -> Result<(&str, Option<&str>, &str), String> {
     let area = action["area"].as_str();
     let op = action["body"]["op"].as_str().ok_or("本机动作缺少操作名")?;
     match (api, area, op) {
-        (Some("command"), None, "accept") => Ok(("POST /api/command", None, op)),
+        (Some("command"), None, "accept" | "retry") => Ok(("POST /api/command", None, op)),
         (Some("team"), Some("planning"), "order")
         | (Some("team"), Some("board"), "move")
         | (Some("team"), Some("sprint"), "draft" | "freeze" | "start" | "close")
@@ -369,7 +369,19 @@ fn preflight(
                 item["id"] == body["id"]
                     && item["attempt"] == body["attempt"]
                     && item["run"] == body["run"]
-                    && item["state"] == "acceptance"
+                    && (if op == "retry" {
+                        item["state"] == "returned"
+                            && item["attempt"]
+                                .as_u64()
+                                .is_some_and(|n| (1..=3).contains(&n))
+                            && item["checks"] == item["attempt"]
+                            && item["phase"] == "work"
+                            && item["review"]
+                                .as_str()
+                                .is_some_and(|r| r.starts_with("RETURN\n"))
+                    } else {
+                        item["state"] == "acceptance"
+                    })
             })
         {
             return Err("原工单的验收状态或执行版本已变化，请重新核对".into());

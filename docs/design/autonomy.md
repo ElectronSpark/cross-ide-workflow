@@ -1,5 +1,7 @@
 # 从目标到交付的自主协作
 
+[本机项目协调器的实际能力、接续与停机](project-coordinator.md)
+
 [设计总览](README.md) · [工单与验收](work-items.md) · [委托与收件](communications.md) · [运行边界](operations.md) · [Rust 模块](rust-modules.md) · [验收方案](acceptance.md)
 
 **第四版设计，S3 限离线单目标。** 从空工程开始，不含旧身份、会话、工单、授权或运行记录。下文的例子均为合成情形。模型可提出目标解释、拆分和诊断建议。Rust 规则核对传入的身份、版本、权限、占用、独立性和证据，只有成功提交才能改变账本。
