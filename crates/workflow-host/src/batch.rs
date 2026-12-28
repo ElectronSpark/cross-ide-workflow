@@ -6,6 +6,7 @@ mod binding;
 pub mod isolate;
 pub mod links;
 pub mod plan;
+pub mod remote;
 pub mod verdict;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

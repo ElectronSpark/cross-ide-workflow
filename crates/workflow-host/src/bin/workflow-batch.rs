@@ -1,8 +1,8 @@
 //! Versioned stdio protocol for a local Git adapter. No commands from PR text.
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::io::{self, BufRead, Write};
-use workflow_host::batch::{Batch, Observation, integrate, is_digest, verdict::verdict};
+use std::io::{self, BufRead, Read, Write};
+use workflow_host::batch::{Batch, Observation, integrate, is_digest, remote, verdict::verdict};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Start {
@@ -67,8 +67,29 @@ fn execute() -> Result<(), &'static str> {
     result.validate()?;
     send(json!({"id":result.id(),"report":result}))
 }
+
+fn observe_local() -> Result<(), &'static str> {
+    const LIMIT: usize = 256 * 1024;
+    let mut line = String::new();
+    let bytes = io::stdin()
+        .lock()
+        .take((LIMIT + 1) as u64)
+        .read_line(&mut line)
+        .map_err(|_| "invalid observe-local input")?;
+    if bytes == 0 || bytes > LIMIT {
+        return Err("invalid observe-local input length");
+    }
+    send(remote::observe_local(&line)?)
+}
+
 fn main() -> std::process::ExitCode {
-    match execute() {
+    let mut args = std::env::args_os().skip(1);
+    let result = match (args.next(), args.next()) {
+        (None, None) => execute(),
+        (Some(mode), None) if mode == "observe-local" => observe_local(),
+        _ => Err("usage: workflow-batch [observe-local]"),
+    };
+    match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");
