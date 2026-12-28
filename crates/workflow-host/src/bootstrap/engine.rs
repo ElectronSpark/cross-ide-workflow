@@ -194,6 +194,7 @@ fn dispatch_selected(
         || j.plan.held
         || j.plan.cancelled
         || super::escalation::pending(tx, j.id)?
+        || !super::escalation::impact::dependencies_ready(tx, &s, j.id)?
         || s.items[..idx]
             .iter()
             .any(|p| p.state != "done" && (gate.is_none() || p.group == j.group))
@@ -608,6 +609,11 @@ pub(super) fn pump_epoch(home: &Path, cfg: &Config, db: &SqliteLedger, epoch: &s
         && super::resource_center::ready(db, j, epoch)?
     {
         db.transact(|tx| {
+            if super::escalation::pending(tx, j.id)?
+                || !super::escalation::impact::dependencies_ready(tx, &s, j.id)?
+            {
+                return Ok(None);
+            }
             if !super::command_center::before_dispatch(tx, epoch)? {
                 return Ok(None);
             }

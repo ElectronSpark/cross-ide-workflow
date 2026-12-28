@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use workflow_application::escalation::Report;
 pub(super) mod decision;
+pub(super) mod impact;
 pub(super) mod plan;
 
 pub(super) const KEY: &str = "escalations_v1";

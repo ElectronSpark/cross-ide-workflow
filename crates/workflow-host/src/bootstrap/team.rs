@@ -676,8 +676,13 @@ fn handle(
         && cmd.body["op"]
             .as_str()
             .is_some_and(|op| op.starts_with("delivery_"));
-    let decomposition = cmd.area == "escalations"
-        && matches!(cmd.body["op"].as_str(), Some("plan" | "decompose"));
+    let decomposition =
+        cmd.area == "escalations" && matches!(cmd.body["op"].as_str(), Some("plan" | "decompose"));
+    let impact = cmd.area == "escalations"
+        && matches!(
+            cmd.body["op"].as_str(),
+            Some("impact" | "check_parts" | "verify")
+        );
     if delivery {
         delivery::check_call(bytes)?;
     } else if cmd.area == "planning" {
@@ -716,7 +721,9 @@ fn handle(
     } else if cmd.area == "retrieval" {
         retrieval::check_call(bytes)?;
     } else if cmd.area == "escalations" {
-        if decomposition {
+        if impact {
+            escalation::impact::check_call(bytes)?;
+        } else if decomposition {
             escalation::plan::check_call(bytes)?;
         } else {
             escalation::decision::check_call(bytes)?;
@@ -779,6 +786,7 @@ fn handle(
                 "escalations" if decomposition => {
                     escalation::plan::apply(tx, &mut s, epoch, &cmd.body)?
                 }
+                "escalations" if impact => escalation::impact::apply(tx, &mut s, epoch, &cmd.body)?,
                 "escalations" => escalation::decision::apply(tx, &mut s, epoch, &cmd.body)?,
                 "board" if delivery => delivery::apply(tx, &s, &cmd.body)?,
                 "board" if cmd.body["op"] == "close" => close(tx, &mut s, &cmd.body)?,
