@@ -2,13 +2,13 @@
 from copy import deepcopy
 from http.client import RemoteDisconnected
 from pathlib import Path
-import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from batch_git import git
 import repair_replay_start as runner
 
 
@@ -19,7 +19,8 @@ class ReplayStartTests(unittest.TestCase):
         self.directory.mkdir(parents=True)
         self.repo = root / 'repo'
         self.pilot = root / 'pilot'
-        subprocess.run(['git', 'init', '-q', str(self.repo)], check=True)
+        self.repo.mkdir()
+        git(self.repo, 'init', '-q', '-b', 'main')
         self.pilot.mkdir()
         self.fields = dict(id='a' * 64, report_sha256='b' * 64, issue=6,
                            next='c' * 64, next_sha256='d' * 64)
