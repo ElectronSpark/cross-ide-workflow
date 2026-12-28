@@ -16,13 +16,14 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from batch_git import read_json, report_sha256, wire
 import repair_replay_receipt as receipts
-from repair_replay_relay import relay
+from repair_replay_relay import relay, run_reserved
 from s713_backend import binary, isolated as local_path, same_json_value
 from s715_boundary import isolated
 from s719_handoff import reports
 from s719_plan import frozen
 from s720_packet import bad_digest, expected, link, register_reports
 from s722_replay import UNRESOLVED, cards, cold_audit, persist, projection, restart, stop
+from smoke import request
 from test_revision_inspection import snapshot
 
 
@@ -30,7 +31,15 @@ def directory_bytes(directory):
     return {path.name: path.read_bytes() for path in directory.iterdir()}
 
 
-def exercise(p, material, engine, engine_digest, host_digest, version, location, *, divergent):
+def reject_run(callback):
+    try:
+        callback()
+    except ValueError:
+        return
+    raise AssertionError('guarded replay unexpectedly ran')
+
+
+def exercise(p, material, engine, engine_digest, host_digest, version, location, *, divergent, fixture):
     source, repo, good, failed, revised = material
     alternate = deepcopy(revised)
     if divergent:
@@ -41,8 +50,6 @@ def exercise(p, material, engine, engine_digest, host_digest, version, location,
     assert (fields['next_sha256'] != observed) is divergent
     link(p, failed, alternate)
     prior = frozen(p)
-    _, unresolved = persist(p, fields, UNRESOLVED, prior)
-    initial = cards(p, fields, prior, unresolved)
     initial_git = snapshot(repo, source)
     input_proofs = wire([failed, revised, alternate])
 
@@ -71,6 +78,18 @@ def exercise(p, material, engine, engine_digest, host_digest, version, location,
         queries.append(deepcopy(frame))
         return result
 
+    original_location = set(location.iterdir())
+    with patch.object(receipts, 'run_worker', side_effect=AssertionError('unreported replay must not run')) as worker:
+        reject_run(lambda: run_reserved(repo, failed, alternate, query=query, pilot_root=pilot_root,
+                                        status=p.status, **options))
+        worker.assert_not_called()
+    assert set(location.iterdir()) == original_location
+    assert not directory_bytes(directory) and not directory_bytes(outbox)
+    assert frozen(p) == prior and snapshot(repo, source) == initial_git
+    queries.clear()
+
+    _, unresolved = persist(p, fields, UNRESOLVED, prior)
+    initial = cards(p, fields, prior, unresolved)
     label = 'different' if divergent else 'matched'
     history = dict(**fields, observed_sha256=observed, state=label, source='history')
     observation = dict(kind='observed', observed_sha256=observed)
@@ -79,12 +98,43 @@ def exercise(p, material, engine, engine_digest, host_digest, version, location,
     expected_state = 'confirmed' if divergent else 'pending'
 
     with patch.object(receipts, 'run_worker', wraps=receipts.run_worker) as worker:
-        assert same_json_value(receipts.resume(repo, failed, alternate, query=query, **options),
-                               dict(history, source='fresh'))
+        assert same_json_value(
+            run_reserved(repo, failed, alternate, query=query, pilot_root=pilot_root,
+                         status=p.status, **options), dict(history, source='fresh'))
         worker.assert_called_once()
     assert queries == [packet_frame, packet_frame] and frozen(p) == initial
     prior_receipt = directory_bytes(directory)
     assert not directory_bytes(outbox)
+    if divergent:
+        before_original = frozen(p)
+        before_parent = set(location.iterdir())
+        with isolated(p.exe, fixture, 'pilot', host_digest) as (other, _):
+            assert other.status()['version'] == version
+            other_root = Path(other.status()['root']).resolve(strict=True)
+            assert other_root != pilot_root
+            _, other_fields = register_reports(other, good, failed, alternate)
+            assert same_json_value(other_fields, fields)
+            link(other, failed, alternate)
+            other_prior = frozen(other)
+            _, other_unresolved = persist(other, other_fields, UNRESOLVED, other_prior)
+            assert same_json_value(other_unresolved, unresolved)
+            before_other = cards(other, fields, other_prior, unresolved)
+
+            def other_query(frame):
+                assert frame == packet_frame
+                result = other.call('team', frame)['result']
+                assert same_json_value(result, packet)
+                return result
+
+            forbidden_send = Mock(side_effect=AssertionError('another Pilot must not transmit'))
+            reject_run(lambda: relay(repo, failed, alternate, query=other_query, status=other.status,
+                                     send=forbidden_send, outbox=outbox, pilot_root=other_root, **options))
+            forbidden_send.assert_not_called()
+            assert frozen(other) == before_other and frozen(p) == before_original
+            assert not directory_bytes(outbox) and set(location.iterdir()) == before_parent
+            assert directory_bytes(directory) == prior_receipt
+            stop(other)
+        assert frozen(p) == before_original
 
     def read_status():
         live = p.status()
@@ -174,6 +224,65 @@ def exercise(p, material, engine, engine_digest, host_digest, version, location,
     assert snapshot(repo, source) == initial_git and wire([failed, revised, alternate]) == input_proofs
 
 
+def drift_after_reservation(p, material, engine, engine_digest, location):
+    source, repo, good, failed, revised = material
+    _, fields = register_reports(p, good, failed, revised)
+    link(p, failed, revised)
+    prior = frozen(p)
+    _, unresolved = persist(p, fields, UNRESOLVED, prior)
+    before = cards(p, fields, prior, unresolved)
+    before_git = snapshot(repo, source)
+    directory = location / 'receipt'
+    directory.mkdir()
+    pilot_root = Path(p.status()['root']).resolve(strict=True)
+    intent = receipts.intent_path(directory, fields)
+    packet = expected(fields, failed, revised)
+    frame = dict(area='integration_query', body=dict(op='verification_packet', **fields))
+    query_calls = []
+    observed_versions = []
+
+    def query(incoming):
+        assert incoming == frame
+        query_calls.append(deepcopy(incoming))
+        result = p.call('team', incoming)['result']
+        assert same_json_value(result, packet)
+        return result
+
+    def drift_status():
+        live = p.status()
+        if (directory / receipts.RESERVATION).is_file() and not observed_versions:
+            assert intent.is_file() and not (directory / receipts.OUTCOME).exists()
+            result = p.call('team', request(p, 'command_center', 'ask', job=fields['issue'],
+                                           text='原故障为什么还不能签收？'))['result']
+            assert result['linked'] is None
+            changed = p.status()
+            observed_versions.extend([live['team']['version'], changed['team']['version']])
+            assert observed_versions[1] > observed_versions[0]
+            return changed
+        return live
+
+    options = dict(issue=fields['issue'], query=query, engine=engine,
+                   engine_sha256=engine_digest, directory=directory)
+    with patch.object(receipts, 'run_worker', side_effect=AssertionError('version drift must not run')) as worker:
+        reject_run(lambda: run_reserved(repo, failed, revised, pilot_root=pilot_root,
+                                        status=drift_status, **options))
+        assert len(observed_versions) == 2 and query_calls
+        assert set(directory_bytes(directory)) == receipts.RESERVED and intent.is_file()
+        reserved = directory_bytes(directory)
+        reserved_intent = intent.read_bytes()
+        assert receipts.recover(repo, failed, revised, **options) == dict(
+            **fields, state='unresolved', source='history')
+        reject_run(lambda: run_reserved(repo, failed, revised, pilot_root=pilot_root,
+                                        status=p.status, **options))
+        worker.assert_not_called()
+
+    after = frozen(p)
+    assert after[1:3] == before[1:3] and after[4] == before[4]
+    assert after[3]['operations'] == before[3]['operations']
+    assert directory_bytes(directory) == reserved and intent.read_bytes() == reserved_intent
+    assert snapshot(repo, source) == before_git
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('host', type=Path)
@@ -201,8 +310,14 @@ def main():
                 with isolated(host, fixture, 'pilot', digests[0]) as (p, _):
                     assert p.status()['version'] == args.expected_version
                     exercise(p, material, engine, digests[1], digests[0], args.expected_version, location,
-                             divergent=divergent)
+                             divergent=divergent, fixture=fixture)
                     stop(p)
+            drift = work / 'drift'
+            drift.mkdir()
+            with isolated(host, fixture, 'pilot', digests[0]) as (p, _):
+                assert p.status()['version'] == args.expected_version
+                drift_after_reservation(p, material, engine, digests[1], drift)
+                stop(p)
         assert [binary(path, synthetic=path == fixture) for path in programs] == digests
     except Exception as exc:
         trace = exc.__traceback__
@@ -214,6 +329,7 @@ def main():
         print(f'S7.22d replay relay failed at line {line}', file=sys.stderr)
         return 1
     print('PASS S7.22d replay relay: different confirmed, matched pending, restart without resend')
+    print('PASS S7.22i guarded replay: unresolved required, version drift retains reservation without worker')
     return 0
 
 

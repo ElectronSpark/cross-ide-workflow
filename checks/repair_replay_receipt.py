@@ -99,10 +99,11 @@ def resume(repo, failed, revised, *, issue, query, engine, engine_sha256, direct
                     engine_sha256=engine_sha256, directory=directory, history_only=False)
 
 
-def recover(repo, failed, revised, *, issue, query, engine, engine_sha256, directory):
+def recover(repo, failed, revised, *, issue, query, engine, engine_sha256, directory, pilot_identity=None, pilot_version=None):
     """Inspect an existing reservation or outcome without creating evidence or replaying."""
     return _receipt(repo, failed, revised, issue=issue, query=query, engine=engine,
-                    engine_sha256=engine_sha256, directory=directory, history_only=True)
+                    engine_sha256=engine_sha256, directory=directory, history_only=True,
+                    pilot_identity=pilot_identity, pilot_version=pilot_version)
 
 
 def intent_path(directory, fields):
@@ -128,7 +129,11 @@ def _fresh_parent(directory):
         require(not entries(relay), 'new replay requires an empty relay directory')
 
 
-def _receipt(repo, failed, revised, *, issue, query, engine, engine_sha256, directory, history_only):
+def _receipt(repo, failed, revised, *, issue, query, engine, engine_sha256, directory, history_only,
+             fresh_guard=None, pilot_identity=None, pilot_version=None):
+    require((pilot_identity is None and pilot_version is None)
+            or (digest64(pilot_identity) and type(pilot_version) is int and 0 < pilot_version < 2**64),
+            'invalid replay Pilot identity or version')
     require(callable(query), 'verification query required')
     failed, revised = deepcopy(failed), deepcopy(revised)
     fields, expected = bindings(failed, revised, issue)
@@ -138,6 +143,8 @@ def _receipt(repo, failed, revised, *, issue, query, engine, engine_sha256, dire
     spec = revised['report']['batch']
     binding = dict(fields=fields, suite=suite, engine_sha256=engine_sha256, **identity)
     original_entries = entries(directory)
+    if fresh_guard is not None:
+        require(not history_only and not original_entries, 'reserved replay must start with no local receipt')
     allowed = (RESERVED, COMPLETE) if history_only else (set(), COMPLETE)
     require(original_entries in allowed, 'replay receipt is incomplete or has unknown files')
     lock_path = directory / LOCK
@@ -148,8 +155,22 @@ def _receipt(repo, failed, revised, *, issue, query, engine, engine_sha256, dire
         stored_binding = reservation.get('binding') if type(reservation) is dict else None
         require(type(stored_binding) is dict, 'invalid replay reservation binding')
         guarded = 'parent' in stored_binding
+        if 'pilot_root_sha256' in stored_binding or 'pilot_version' in stored_binding:
+            recorded_pilot = stored_binding.get('pilot_root_sha256')
+            recorded_version = stored_binding.get('pilot_version')
+            require(guarded and digest64(recorded_pilot)
+                    and type(recorded_version) is int and 0 < recorded_version < 2**64,
+                    'invalid recorded replay Pilot identity or version')
+            require(pilot_identity is None or recorded_pilot == pilot_identity,
+                    'original replay belongs to a different Pilot')
+            require(pilot_version is None or recorded_version == pilot_version,
+                    'original replay belongs to a different collaboration version')
+            binding.update(pilot_root_sha256=recorded_pilot, pilot_version=recorded_version)
     else:
         guarded = True
+        if fresh_guard is not None:
+            require(pilot_identity is not None, 'reserved replay requires a Pilot identity')
+            binding.update(pilot_root_sha256=pilot_identity, pilot_version=pilot_version)
     if guarded:
         binding['parent'] = _intent_context(repo, directory, identity)
 
@@ -193,6 +214,8 @@ def _receipt(repo, failed, revised, *, issue, query, engine, engine_sha256, dire
     validate_source(repo, expected)
     fresh = not original_entries
     if fresh:
+        if fresh_guard is not None:
+            fresh_guard()
         require(_intent_context(repo, directory, identity) == binding['parent']
                 and not entries(directory) and not os.path.lexists(intent),
                 'replay directory or intent changed before reservation')
@@ -217,6 +240,10 @@ def _receipt(repo, failed, revised, *, issue, query, engine, engine_sha256, dire
             require(state == {LOCK}, 'unexpected files in new replay receipt')
             check_intent()
             persist(directory / RESERVATION, 'reservation', binding)
+            if fresh_guard is not None:
+                fresh_guard()
+                validate_source(repo, expected)
+                validate_engine(engine, engine_sha256)
             check_records(RESERVED, locked)
             observed = run_worker(repo, spec, suite, engine, engine_sha256)
             require(digest64(observed), 'invalid independent replay digest')
@@ -232,6 +259,8 @@ def _receipt(repo, failed, revised, *, issue, query, engine, engine_sha256, dire
             source = 'history'
 
         read()
+        if fresh_guard is not None:
+            fresh_guard()
         require(locations(repo, directory) == identity, 'replay directory identity changed')
         validate_source(repo, expected)
         validate_engine(engine, engine_sha256)

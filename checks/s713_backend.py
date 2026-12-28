@@ -45,7 +45,8 @@ REPAIR_SUITE_DEPENDENCIES = ('repair_receipt.py', 's4_web.py', 'rollout_drill.py
                              's77_repair.py', 's77_wake.py', 's79_browser.py')
 REPLAY_SCRIPTS = ('s720_packet.py', 's720_replay.py', 's720_resume.py')
 REPLAY_DEPENDENCIES = (*REPAIR_DEPENDENCIES, 'repair_replay.py', 'repair_replay_receipt.py', 's719_handoff.py')
-REPORT_SCRIPTS = ('s722_replay.py', 's722_dispute.py', 'test_replay_relay.py', 's722_relay.py')
+REPORT_SCRIPTS = ('s722_replay.py', 's722_dispute.py', 'test_replay_relay.py',
+                  'test_reserved_replay.py', 's722_relay.py')
 REPORT_DEPENDENCIES = ('s712_escalation.py', 's76.py', 'test_revision_inspection.py', 'repair_replay_relay.py',
                        's715_boundary.py', 's719_plan.py', 's714_handoff.py', 's715_roles.py',
                        's77.py', 'smoke.py', 'test_repair_binding.py', 's4_web.py', 's4b_web.py',
@@ -480,8 +481,11 @@ def replay_phases(checks, programs, version):
                            'matched permits explicit acceptance',), exact_markers=True, timeout=600),
             Phase('replay-relay-tests', (*python, checks / REPORT_SCRIPTS[2]), (),
                   test_count=10),
-            Phase('s722-relay', (*python, checks / REPORT_SCRIPTS[3], *common), inputs,
-                  markers=('PASS S7.22d replay relay: different confirmed, matched pending, restart without resend',),
+            Phase('replay-reserved-tests', (*python, checks / REPORT_SCRIPTS[3]), (),
+                  test_count=11),
+            Phase('s722-relay', (*python, checks / REPORT_SCRIPTS[4], *common), inputs,
+                  markers=('PASS S7.22d replay relay: different confirmed, matched pending, restart without resend',
+                           'PASS S7.22i guarded replay: unresolved required, version drift retains reservation without worker'),
                   exact_markers=True, timeout=600),
         )
     return selected
