@@ -106,14 +106,19 @@ def atomic_json(target, value, replace):
         path.unlink(missing_ok=True)
 
 
-def git(root, *args, data=None, conflict=False, binary=False, deadline=None):
+def git(root, *args, data=None, conflict=False, binary=False, deadline=None, isolated=False):
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_')}
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1', GIT_ATTR_NOSYSTEM='1',
                GIT_TERMINAL_PROMPT='0', GIT_ALLOW_PROTOCOL='file', GIT_NO_REPLACE_OBJECTS='1',
                GIT_AUTHOR_DATE='2001-01-01T00:00:00Z', GIT_COMMITTER_DATE='2001-01-01T00:00:00Z')
-    proc = subprocess.run(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
+    safe = ()
+    if isolated:
+        env.update(GIT_ALLOW_PROTOCOL='', GIT_NO_LAZY_FETCH='1', GIT_OPTIONAL_LOCKS='0')
+        safe = ('--no-pager', '--no-optional-locks', '-c', 'core.attributesFile=/dev/null',
+                '-c', 'maintenance.auto=false', '-c', 'gc.auto=0')
+    proc = subprocess.run(['git', '-c', 'core.longpaths=true', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
                            '-c', 'core.autocrlf=false', '-c', 'user.name=Integration',
-                           '-c', 'user.email=fixture@example.invalid', *args], input=data, cwd=root,
+                           '-c', 'user.email=fixture@example.invalid', *safe, *args], input=data, cwd=root,
                           capture_output=True, env=env, timeout=remaining(120, deadline))
     if conflict and proc.returncode == 1:
         return None
@@ -298,7 +303,7 @@ def loose_refs_directory(repo, parts):
     return directory
 
 
-def direct_ref(repo, ref, deadline=None):
+def direct_ref(repo, ref, deadline=None, *, isolated=False):
     require(re.fullmatch(r'refs/workflow/(?:candidates/[0-9a-f]{64}|repair-reports/[0-9a-f]{64}/[0-9a-f]{64})', ref),
             'invalid batch reference path')
     parts = ref.split('/')
@@ -306,10 +311,11 @@ def direct_ref(repo, ref, deadline=None):
     if directory is not None:
         physical(directory / parts[-1], stat.S_ISREG, optional=True)
     # --no-recurse also detects symbolic refs whose destination is missing.
-    require(git(repo, 'symbolic-ref', '-q', '--no-recurse', ref, conflict=True, deadline=deadline) is None,
+    require(git(repo, 'symbolic-ref', '-q', '--no-recurse', ref, conflict=True, deadline=deadline,
+                isolated=isolated) is None,
             'symbolic batch reference is not allowed')
     rows = git(repo, 'for-each-ref', '--format=%(refname) %(objectname) %(symref)',
-               ref, deadline=deadline)
+               ref, deadline=deadline, isolated=isolated)
     if not rows:
         return None
     fields = rows.split()
@@ -404,13 +410,40 @@ def integrate(bin_path, repo, batch, checker, timeout=240, suite=None, checkpoin
                 worker.wait()
 
 
+def revision_original(repo, report, pr, receipt_id, *, isolated=False):
+    require(type(pr) is int and 0 < pr < 2**64, 'invalid revision PR')
+    require(repo.is_dir() and repo.resolve() == repo and (repo / '.git').is_dir()
+            and physical(repo / '.git', stat.S_ISDIR) and not git(repo, 'remote', isolated=isolated),
+            'private branch only')
+    digest = report_sha256(report)
+    batch = normalized_batch(report['batch'])
+    identity = batch_id(batch, report['suite'])
+    require(receipt_id is None or (digest64(receipt_id) and receipt_id == identity),
+            'wrong batch receipt identity')
+    tip = check_report(dict(id=identity, report=report), batch, report['suite'], report['attempts'])
+    require(report['diagnosis'] and pr in report['excluded'], 'not excluded by a diagnosed report')
+    require(direct_ref(repo, 'refs/workflow/candidates/' + identity, isolated=isolated) == tip,
+            'original candidate missing or changed')
+    require(direct_ref(repo, f'refs/workflow/repair-reports/{identity}/{digest}', isolated=isolated) == tip,
+            'exact repair report proof missing or changed; re-integrate from trusted original input')
+    change = next(row for row in batch['changes'] if row['pr'] == pr)
+    require(not set(change.get('needs', [])).intersection(report['excluded']), 'unresolved prerequisite')
+    base, head = batch['base'], change['head']
+    for commit in (base, head, tip):
+        require(git(repo, 'rev-parse', '--verify', commit + '^{commit}', isolated=isolated) == commit,
+                'missing original revision commit')
+    return identity, digest, base, head, tip
+
+
+def revision_branch(pr, tip, head):
+    return f'revise-{pr}-{tip[:12]}-{head[:8]}'
+
+
 def revise(repo, report, pr, destination, *, receipt_id=None):
     """Start a new branch on the successful batch; leave failed hunks for the owning agent."""
-    require(type(pr) is int and 0 < pr < 2**64, 'invalid revision PR')
     require(isinstance(repo, Path) and isinstance(destination, Path), 'repository and destination paths required')
     repo, destination = repo.absolute(), destination.absolute()
-    require(repo.is_dir() and repo.resolve() == repo and (repo / '.git').is_dir()
-            and physical(repo / '.git', stat.S_ISDIR) and not git(repo, 'remote'), 'private branch only')
+    _, _, base, head, tip = revision_original(repo, report, pr, receipt_id)
     require(destination.resolve() == destination and destination.parent.is_dir()
             and not os.path.lexists(destination), 'fresh revision destination required')
     for parent in destination.parents:
@@ -422,27 +455,33 @@ def revise(repo, report, pr, destination, *, receipt_id=None):
                     for entry in worktrees.split(b'\0') if entry.startswith(b'worktree ')),
             'revision destination overlaps a worktree')
 
-    digest = report_sha256(report)
-    batch = normalized_batch(report['batch'])
-    identity = batch_id(batch, report['suite'])
-    require(receipt_id is None or (digest64(receipt_id) and receipt_id == identity),
-            'wrong batch receipt identity')
-    tip = check_report(dict(id=identity, report=report), batch, report['suite'], report['attempts'])
-    require(report['diagnosis'] and pr in report['excluded'], 'not excluded by a diagnosed report')
-    require(direct_ref(repo, 'refs/workflow/candidates/' + identity) == tip, 'original candidate missing or changed')
-    require(direct_ref(repo, f'refs/workflow/repair-reports/{identity}/{digest}') == tip,
-            'exact repair report proof missing or changed; re-integrate from trusted original input')
-    change=next(c for c in batch['changes'] if c['pr']==pr)
-    require(not set(change.get('needs',[])).intersection(report['excluded']), 'unresolved prerequisite')
-    head=oid(change['head'])
-    require(git(repo,'rev-parse',tip+'^{commit}')==tip, 'missing merged base')
     # The original commit is not rebased or force-pushed. Restore the delta with a three-way apply.
-    base=batch['base']
     patch=git(repo,'diff','--no-ext-diff','--no-textconv','--binary',base,head,binary=True)
-    git(repo,'worktree','add','-b',f'revise-{pr}-{tip[:12]}-{head[:8]}',str(destination),tip)
+    git(repo,'worktree','add','-b',revision_branch(pr, tip, head),str(destination),tip)
     if patch:
         git(destination,'apply','--3way','--index','-',data=patch,conflict=True)
     return git(destination,'status','--porcelain')
+
+
+def inspect_revision(repo, report, pr, destination, *, receipt_id=None):
+    """Classify an existing isolated repair checkout without writing to it."""
+    require(isinstance(repo, Path) and isinstance(destination, Path), 'repository and destination paths required')
+    repo, destination = repo.absolute(), destination.absolute()
+    original = revision_original(repo, report, pr, receipt_id, isolated=True)
+    identity, digest, base, head, tip = original
+    # The CLI also runs with Python -I, so make the trusted sibling module available.
+    scripts = str(Path(__file__).resolve().parent)
+    if not sys.path or sys.path[0] != scripts:
+        sys.path.insert(0, scripts)
+    from batch_revision_scan import classify
+
+    state = classify(git, repo, destination, revision_branch(pr, tip, head), base, head, tip)
+    try:
+        if revision_original(repo, report, pr, receipt_id, isolated=True) != original:
+            state = 'preserve'
+    except (OSError, ValueError, subprocess.SubprocessError):
+        state = 'preserve'
+    return dict(id=identity, report_sha256=digest, pr=pr, tip=tip, state=state)
 
 
 UNPUBLISHED = object()
@@ -678,11 +717,12 @@ def main():
     branch.add_argument('destination',type=Path)
     branch.add_argument('base')
     branch.add_argument('jobs',nargs='+',type=int)
-    repair=sub.add_parser('revise')
-    repair.add_argument('repo',type=Path)
-    repair.add_argument('report',type=Path)
-    repair.add_argument('pr',type=int)
-    repair.add_argument('destination',type=Path)
+    for op in ('revise', 'inspect-revision'):
+        repair=sub.add_parser(op)
+        repair.add_argument('repo',type=Path)
+        repair.add_argument('report',type=Path)
+        repair.add_argument('pr',type=int)
+        repair.add_argument('destination',type=Path)
     for op in ['run','watch']:
         run=sub.add_parser(op)
         for name in ['repo','engine','checker','input','out']:
@@ -696,11 +736,16 @@ def main():
     args=parser.parse_args()
     if args.op=='branches':
         provision(args.source.resolve(),args.destination.resolve(),args.base,args.jobs)
-    elif args.op=='revise':
+    elif args.op in ('revise', 'inspect-revision'):
         proof = read_json(read_regular(args.report))
         require(type(proof) is dict and set(proof) == {'id', 'report'} and digest64(proof['id']),
                 'invalid batch receipt envelope')
-        print(revise(args.repo, proof['report'], args.pr, args.destination, receipt_id=proof['id']))
+        if args.op == 'inspect-revision':
+            result = inspect_revision(args.repo, proof['report'], args.pr, args.destination,
+                                      receipt_id=proof['id'])
+            print(wire(result).decode('utf-8'))
+        else:
+            print(revise(args.repo, proof['report'], args.pr, args.destination, receipt_id=proof['id']))
     else:
         require(args.timeout>0 and args.out.is_dir(),'invalid timeout or missing output directory')
         if args.op=='run':
