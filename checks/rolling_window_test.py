@@ -43,6 +43,56 @@ class Window(unittest.TestCase):
         probes['stages'][1].update(start_monotonic_ns=8*10**6, end_monotonic_ns=9*10**6)
         self.assertEqual(w.measure(run, work, probes)['observed_ms'], 0)
 
+    def test_two_clocks_choose_one_test_and_separate_builds(self):
+        def stage(label, x, y, a, b):
+            return dict(stage=label, start_ms=x, end_ms=y,
+                        start_monotonic_ns=a*10**6, end_monotonic_ns=b*10**6)
+
+        samples = [dict(request_ms=i, response_ms=i+1, revision=1,
+                        request_monotonic_ns=i*10**6, response_monotonic_ns=(i+1)*10**6)
+                   for i in (1, 99)]
+        work = dict(identity=dict(operation=7), start_ms=2, end_ms=99, samples=samples)
+        calls = []
+
+        def run(key, args, code, output):
+            calls.append((key, args, code, output))
+            if key == 'overlap':
+                a, b, x, y = map(int, args)
+                self.assertLess(x, y)
+                self.assertEqual(int(output), max(0, min(b, y) - max(a, x)))
+            return output
+
+        # The longest UTC test fits in one coarse Windows monotonic tick.
+        tests = [stage('boundary', 4, 15, 1, 16), stage('unit', 18, 32, 16, 16)]
+        builds = [stage('build-tests', 34, 62, 32, 63), stage('build-cli', 65, 83, 64, 80)]
+        result = w.measure(run, work, dict(stages=tests + builds))
+        self.assertEqual((result['stage_index'], result['utc_ms'], result['monotonic_ns'],
+                          result['observed_ms']), (0, 11, 14_000_000, 11))
+        self.assertEqual((result['test_stages'], result['positive_test_stages']), (2, 1))
+        self.assertEqual(result['builds']['build-tests']['observed_ms'], 28)
+        self.assertEqual(result['builds']['build-cli']['observed_ms'], 16)
+        self.assertEqual([row[3] for row in calls], ['2 99', '11', '14000000', 'PASS'])
+
+        # Positive build intervals alone can never satisfy test coverage.
+        for probes in (builds, tests[1:] + builds, builds + [stage('unit', 99, 117, 99, 115)]):
+            calls.clear()
+            result = w.measure(run, work, dict(stages=probes))
+            self.assertEqual(result['observed_ms'], 0)
+            self.assertEqual(result['positive_test_stages'], 0)
+            self.assertEqual(result['builds']['build-tests']['observed_ms'], 28)
+            self.assertNotIn('PASS', [row[3] for row in calls])
+        # Neither a maximum from another test nor sub-ms rounding can inflate the score.
+        stages = [stage('unit', 3, 23, 3, 5), stage('boundary', 24, 28, 6, 26)]
+        stages[1]['end_monotonic_ns'] = 9_999_999
+        result = w.measure(run, work, dict(stages=stages))
+        self.assertEqual((result['stage_index'], result['observed_ms']), (1, 3))
+        stages[1]['end_monotonic_ns'] = 6_999_999
+        result = w.measure(run, work, dict(stages=stages))
+        self.assertEqual((result['stage_index'], result['observed_ms']), (0, 2))
+        stages[1]['end_monotonic_ns'] = 100_000_000
+        self.assertRaises(c.Blocked, w.measure, run, work, dict(stages=stages))
+        self.assertRaises(c.Blocked, w.measure, run, work, dict(stages=builds * 2))
+
     def test_window_cases(self):
         cases = list(w.cases())
         self.assertEqual(len(cases), len({tuple(args) for args, _, _ in cases}))

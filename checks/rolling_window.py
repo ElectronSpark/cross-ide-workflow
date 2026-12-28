@@ -11,6 +11,8 @@ source and add "operation" (review number) and "window" (source SHA256) to the
 pin to compile. Use private, isolated directories and atomic pin replacements.
 Exit 0 is a tool pass only. Sample intersections describe host observations,
 never CPU execution, target acceptance or authorization. Exit 3 means pending.
+Only unit or boundary stages count toward observed_ms. Compile overlaps are
+reported under builds. Replay older records with their original tool digests.
 """
 import argparse
 from http.client import HTTPException
@@ -253,36 +255,69 @@ def cases():
         yield args, 2, 'INVALID'
 
 
+def intersections(samples, report):
+    """Compute per-process evidence without running candidates or writing reports."""
+    left, right = samples['start_ms'], samples['end_ms']
+    first, last = samples['samples'][0], samples['samples'][-1]
+    begin, end = first['response_monotonic_ns'], last['request_monotonic_ns']
+    need(left == first['response_ms'] < last['request_ms'] == right and begin < end,
+         'bad sample window')
+    builds = {}
+    tests = positive = 0
+    winner = None
+    for i, event in enumerate(report['stages']):
+        kind = event['stage']
+        if kind not in ('unit', 'boundary', 'build-tests', 'build-cli'):
+            continue
+        x, y = event['start_ms'], event['end_ms']
+        a, b = event['start_monotonic_ns'], event['end_monotonic_ns']
+        need(x <= y and a <= b, 'reversed stage')
+        need(abs((x - left) * 1_000_000 - (a - begin)) <= 50_000_000
+             and abs((y - right) * 1_000_000 - (b - end)) <= 50_000_000,
+             'different time bases')
+        utc = max(0, min(right, y) - max(left, x))
+        mono = max(0, min(end, b) - max(begin, a))
+        hit = dict(stage_index=i, stage=kind, utc_ms=utc, monotonic_ns=mono,
+                   observed_ms=min(utc, mono // 1_000_000))
+        if kind in ('unit', 'boundary'):
+            tests += 1
+            positive += int(hit['observed_ms'] > 0)
+            # A very short test can fit in one coarse Windows clock tick.
+            # Never feed a zero-length interval to the overlap executable.
+            if x < y and a < b and (winner is None or hit['observed_ms'] > winner['observed_ms']):
+                winner = hit
+        else:
+            need(kind not in builds, 'duplicate build stage')
+            builds[kind] = hit
+    return dict(winner or dict(reason='no positive test stage', observed_ms=0),
+                builds=builds, test_stages=tests, positive_test_stages=positive)
+
+
 def measure(run, samples, report):
     if not samples or 'start_ms' not in samples:
         return dict(reason='no positive dual sample')
     if not report:
         return dict(reason='no first verification')
+    result = intersections(samples, report)
     op = str(samples['identity']['operation'])
+    result.update(work=op, sample_sha256=d.digest(encode(samples)),
+                  report_sha256=d.digest(encode(report)))
     left, right = samples['start_ms'], samples['end_ms']
-    args = [v for s in (samples['samples'][0], samples['samples'][-1])
+    first, last = samples['samples'][0], samples['samples'][-1]
+    args = [v for s in (first, last)
             for v in (op, 'running', str(s['request_ms']), str(s['response_ms']), str(s['revision']))]
     window = run('window', args, 0, f'{left} {right}').split()
-    # Select one actual subprocess, never the envelope of disjoint probes.
-    stages = [(max(0, min(right, e['end_ms']) - max(left, e['start_ms'])), i, e)
-              for i, e in enumerate(report['stages'])
-              if e['stage'] in ('unit', 'boundary') and e['end_ms'] > e['start_ms']]
-    if not stages:
-        return dict(reason='no positive test stage')
-    ms, i, event = max(stages)
-    first = samples['samples'][0]['response_monotonic_ns']
-    last = samples['samples'][-1]['request_monotonic_ns']
-    a, b = event['start_monotonic_ns'], event['end_monotonic_ns']
-    mono = max(0, min(last, b) - max(first, a))
-    need(abs((event['start_ms'] - left) * 1_000_000 - (a - first)) <= 50_000_000,
-         'different time bases')
-    run('overlap', window + [str(event['start_ms']), str(event['end_ms'])], int(ms == 0), str(ms))
-    run('overlap', list(map(str, (first, last, a, b))), int(mono == 0), str(mono))
-    ms = min(ms, mono // 1_000_000)
+    if 'stage_index' not in result:
+        return result
+    event = report['stages'][result['stage_index']]
+    utc, mono, ms = result['utc_ms'], result['monotonic_ns'], result['observed_ms']
+    run('overlap', window + [str(event['start_ms']), str(event['end_ms'])], int(utc == 0), str(utc))
+    clocks = (first['response_monotonic_ns'], last['request_monotonic_ns'],
+              event['start_monotonic_ns'], event['end_monotonic_ns'])
+    run('overlap', list(map(str, clocks)), int(mono == 0), str(mono))
     run('coverage', ['intersection', 'intersection' if ms else ''], int(ms == 0),
         'PASS' if ms else 'intersection')
-    return dict(work=op, stage_index=i, stage=event['stage'], observed_ms=ms,
-                sample_sha256=d.digest(encode(samples)), report_sha256=d.digest(encode(report)))
+    return result
 
 
 def verify(report, cwd, execute, source, files, bins, pairs):
