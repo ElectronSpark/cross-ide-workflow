@@ -95,6 +95,10 @@ impl Repository {
         self.root.path().join("source")
     }
 
+    pub(super) fn fixture_root(&self) -> &Path {
+        self.root.path()
+    }
+
     fn invoke(&self, cwd: &Path, args: &[&str], input: Option<&str>) -> Check<Output> {
         let mut cmd = Command::new("git");
         // Only use direct children of our private directory. Never inherit a user's Git settings.
@@ -264,7 +268,16 @@ impl Repository {
         require(
             self.git(dir, &["rev-parse", "HEAD"])? == commit
                 && self
-                    .git(dir, &["status", "--porcelain=v1", "--ignored", "-uall"])?
+                    .git(
+                        dir,
+                        &[
+                            "--no-optional-locks",
+                            "status",
+                            "--porcelain=v1",
+                            "--ignored",
+                            "-uall",
+                        ],
+                    )?
                     .is_empty(),
             "workspace drift",
         )?;

@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod inspection;
+
 #[derive(Clone, Copy)]
 struct Holder {
     owner: u64,
@@ -275,6 +277,8 @@ pub(super) fn exercise(repo: &mut Repository, branch: &str) -> Check<()> {
         owner: 4,
         ..claim(other, Part::Right)
     })?;
+    let first_snapshot = inspection::freeze(&lab, first)?;
+    let second_snapshot = inspection::freeze(&lab, second)?;
     let right_edit = |before: &[u8], after: &[u8]| Edit {
         part: Part::Right,
         before: before.to_vec(),
@@ -388,6 +392,7 @@ pub(super) fn exercise(repo: &mut Repository, branch: &str) -> Check<()> {
     )?;
     blocked(lab.claim(claim(other, Part::Right)), "lease overlap")?;
     let renewed = lab.claim(claim(branch, Part::Left))?;
+    let renewed_snapshot = inspection::freeze(&lab, renewed)?;
     require(renewed.fence > second.fence, "stale fence reused")?;
     blocked(lab.write(first, 2, edit(&before, b"8\n")), "invalid holder")?;
     lab.release(renewed, 1, true)?;
@@ -397,11 +402,24 @@ pub(super) fn exercise(repo: &mut Repository, branch: &str) -> Check<()> {
         "receipt lost",
     )?;
     // The new registry reuses the fence sequence, owner and job.
+    lab.leases.stopped = true;
+    let first_stopped = inspection::stopped(&lab, first)?;
+    let second_stopped = inspection::stopped(&lab, second)?;
+    let renewed_stopped = inspection::stopped(&lab, renewed)?;
     let mut next_lab = Lab::new(lab.repo)?;
     let next = next_lab.claim(claim(branch, Part::Left))?;
     require(
         next.fence == first.fence && next.owner == first.owner,
         "wrong generation fixture",
+    )?;
+    require(
+        inspection::inspect(&next_lab, &first_snapshot, &first_stopped)
+            == inspection::Finding::Retain
+            && inspection::inspect(&next_lab, &second_snapshot, &second_stopped)
+                == inspection::Finding::Retain
+            && inspection::inspect(&next_lab, &renewed_snapshot, &renewed_stopped)
+                == inspection::Finding::CleanStopped,
+        "lease inventory did not preserve changed checkouts",
     )?;
     blocked(
         next_lab.write(first, 1, edit(&before, b"8\n")),

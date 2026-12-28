@@ -1,5 +1,10 @@
 # Rust 模块划分与接口约定 · 第四版
 
+<a id="s717"></a>
+## S7.17 [工作树中断后的盘点](s717.md)
+
+`workflow-host::integration::leases::inspection` 在首领时冻结原租约，组合停写凭据和新一代登记做只读核验。`integration/git.rs` 在私有 Git 夹具核对原始字节、索引和分离状态。进程中断辅助用例仅在测试构建启用。
+
 <a id="s716"></a>
 ## S7.16 [集成事件持久接续](s716.md)
 
