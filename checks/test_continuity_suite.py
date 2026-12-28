@@ -144,16 +144,14 @@ class ContinuitySuite(unittest.TestCase):
         if phase.name == 's716-pages':
             return ('初始化完成 pilot · http://127.0.0.1:55716\n'
                     'S7.16k 通过 · 双进程按页接续，冷启后核齐 33 条并保留末条冲突，无重发\n', '')
-        strict_counts = {'repair-handoff-tests': 9, 'pr-audit-tests': 5, 'pr-sweep-tests': 9,
-                         'pr-pages-tests': 9, 'replay-relay-tests': 10}
-        if phase.name in strict_counts:
-            count = strict_counts[phase.name]
+        test_counts = {'batch-resume-tests': 11, 'pr-receipt-tests': 17, 'pr-process-tests': 2,
+                       'repair-receipt-tests': 6, 'repair-handoff-tests': 9, 'pr-audit-tests': 5,
+                       'pr-sweep-tests': 9, 'pr-pages-tests': 9, 'replay-relay-tests': 10}
+        if phase.name in test_counts:
+            count = test_counts[phase.name]
             return '', f"{'.' * count}\n{'-' * 70}\nRan {count} tests in 0.230s\n\nOK\n"
         if phase.name in results:
             return '\n'.join(results[phase.name]) + '\n', ''
-        if phase.unit_tests or phase.test_count:
-            count = {'batch-resume-tests': 11, 'pr-receipt-tests': 17, 'pr-process-tests': 2, 'repair-receipt-tests': 6}[phase.name]
-            return ('', f'Ran {count} tests in 0.230s\nOK\n')
         rows = []
         if phase.name == 's714-settle':
             rows.append(dict(synthetic=True, job=1, run=17, attempt=1,
@@ -238,7 +236,7 @@ class ContinuitySuite(unittest.TestCase):
                 good_stdout, good_stderr = self.alter(self.current, good_stdout, good_stderr)
             if self.current.name in (*REPLAY, *REPORT):
                 return int(self.current.name == self.exit_fail), good_stdout, good_stderr
-            if self.current.name in (*REPAIR[-3:], *RECOVERY[-5:]):
+            if self.current.test_count or self.current.name in (*REPAIR[-3:], *RECOVERY[-5:]):
                 return 0, good_stdout, good_stderr
             return 0, good_stdout + PRIVATE + '\n', good_stderr + PRIVATE + '\n'
 
@@ -598,6 +596,33 @@ class ContinuitySuite(unittest.TestCase):
         self.assertEqual([row['phase'] for row in failed], ['s714-receipt-actions'])
         self.assertTrue(failed[0]['exit_ok'])
         self.assertFalse(failed[0]['evidence_ok'])
+
+    def test_legacy_unittest_groups_require_complete_clean_output(self):
+        groups = {
+            'batch-resume-tests': 11, 'pr-receipt-tests': 17,
+            'pr-process-tests': 2, 'repair-receipt-tests': 6,
+        }
+        for suite in ('recovery', 'repair'):
+            result, _, _ = self.cli('--suite', suite)
+            self.assertEqual(result, 0)
+        stages = {phase.name: phase for phase in self.commands if phase.name in groups}
+        self.assertEqual(stages.keys(), groups.keys())
+        for name, count in groups.items():
+            phase = stages[name]
+            self.assertEqual(phase.test_count, count)
+            stdout, stderr = self.produce(phase)
+            with self.subTest(phase=name):
+                self.assertTrue(phase.verified(stdout, stderr.replace('\n', '\r\n')))
+                summary_only = f'Ran {count} tests in 0.230s\nOK\n'
+                for output, verdict in [
+                    ('FAIL\n', summary_only),
+                    (stdout, summary_only),
+                    ('FAIL\n', stderr),
+                    (stdout, stderr.replace('.' * count, '.' * (count - 1), 1)),
+                    (stdout, stderr.replace('OK', 'OK (skipped=1)')),
+                    (stdout, stderr.rstrip()),
+                ]:
+                    self.assertFalse(phase.verified(output, verdict))
 
     def test_recovery_rejects_additional_unittest_summary_or_ending(self):
         for contradicts in ('Ran 1 test in 0.001s', 'OK (skipped=1)', 'FAILED (failures=1)'):

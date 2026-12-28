@@ -176,14 +176,12 @@ class Phase:
     command: tuple
     inputs: tuple
     markers: tuple = ()
-    unit_tests: bool = False
     prefixes: tuple = ()
     timeout: int = 300
     records: tuple = ()
     test_count: int = 0
     exclusive_prefixes: tuple = ()
     terminal_marker: str = ''
-    strict_test_output: bool = False
     pilot_start: bool = False
     exact_markers: bool = False
 
@@ -200,21 +198,13 @@ class Phase:
                     return False
                 lines = lines[1:]
             return lines == [self.terminal_marker] and not stderr
-        if self.unit_tests or self.test_count:
-            output = stderr.splitlines()
-            count = self.test_count or 11
+        if self.test_count:
+            output = [line for line in stderr.splitlines() if line.strip()]
+            count = self.test_count
             pattern = rf'Ran {count} tests in [0-9]+(?:\.[0-9]+)?s'
-            runs = [(i, line) for i, line in enumerate(output) if re.match(r'Ran(?:\s|$)', line)]
-            endings = [(i, line) for i, line in enumerate(output)
-                       if re.match(r'(?:OK|FAILED)(?:\s|\(|$)', line)]
-            if self.strict_test_output:
-                output = [line for line in output if line.strip()]
-                return (not stdout.strip() and len(output) == 4
-                        and output[0] == '.' * count and re.fullmatch(r'-+', output[1]) is not None
-                        and re.fullmatch(pattern, output[2]) is not None and output[3] == 'OK')
-            return (len(runs) == len(endings) == 1
-                    and re.fullmatch(pattern, runs[0][1]) is not None
-                    and endings[0][1] == 'OK' and runs[0][0] < endings[0][0])
+            return (not stdout and stderr.endswith('\n') and len(output) == 4
+                    and output[0] == '.' * count and re.fullmatch(r'-+', output[1]) is not None
+                    and re.fullmatch(pattern, output[2]) is not None and output[3] == 'OK')
         evidence = lines + stderr.splitlines()
         return (all(lines.count(marker) == 1 for marker in self.markers)
                 and all(sum(line.startswith(prefix) for line in lines) == 1 for prefix in self.prefixes)
@@ -261,7 +251,7 @@ def batch_resume_phases(checks, python, host):
             'PASS real Pilot, same green batch ID and different successful probe refuses fresh and pending publication',
         )),
         Phase('batch-resume-tests', (*python, '-m','unittest','discover','-s',checks,'-p',SCRIPTS[2]), ('batch',),
-              unit_tests=True),
+              test_count=11),
     )
 
 
@@ -379,14 +369,14 @@ def recovery_phases(checks, programs, version):
                   'S7.16l 通过 · 查效期间检查点漂移拒写，保留原件并停止查效，无重发',
               ), timeout=600),
         Phase('pr-audit-tests', (*python, checks / RECOVERY_SCRIPTS[6]), (),
-              test_count=5, strict_test_output=True),
+              test_count=5),
         Phase('s716-audit', (*python, checks / RECOVERY_SCRIPTS[7], host, '--expected-version', version),
               ('host', 'batch'), terminal_marker='S7.16f 通过 · 历史回执逐条只读核对，无重发',
               pilot_start=True, timeout=600),
         Phase('pr-sweep-tests', (*python, checks / RECOVERY_SCRIPTS[8]), (),
-              test_count=9, strict_test_output=True),
+              test_count=9),
         Phase('pr-pages-tests', (*python, checks / RECOVERY_SCRIPTS[9]), (),
-              test_count=9, strict_test_output=True),
+              test_count=9),
         Phase('s716-pages', (*python, checks / RECOVERY_SCRIPTS[10], host, '--expected-version', version),
               ('host', 'batch'), terminal_marker='S7.16k 通过 · 双进程按页接续，冷启后核齐 33 条并保留末条冲突，无重发',
               pilot_start=True, timeout=600),
@@ -435,7 +425,7 @@ def repair_phases(checks, programs, version):
               timeout=600),
         Phase('repair-handoff-tests',
               (*python, '-m', 'unittest', 'discover', '-s', checks, '-p', REPAIR_SCRIPTS[6]), (),
-              test_count=9, strict_test_output=True),
+              test_count=9),
         Phase('s719-handoff', (*python, checks / REPAIR_SCRIPTS[7], host, fixture, *version_args),
               ('host', 'batch', 'fixture'),
               markers=(
@@ -479,7 +469,7 @@ def replay_phases(checks, programs, version):
                   markers=(f'PASS S7.22b {version}: unresolved and different block acceptance, '
                            'matched permits explicit acceptance',), exact_markers=True, timeout=600),
             Phase('replay-relay-tests', (*python, checks / REPORT_SCRIPTS[2]), (),
-                  test_count=10, strict_test_output=True),
+                  test_count=10),
             Phase('s722-relay', (*python, checks / REPORT_SCRIPTS[3], *common), inputs,
                   markers=('PASS S7.22d replay relay: different confirmed, matched pending, restart without resend',),
                   exact_markers=True, timeout=600),
@@ -495,7 +485,7 @@ def run_phase(phase, directory, programs, pinned):
         error = 'program digest changed before launch'
     else:
         env = child_environment(directory)
-        if phase.unit_tests:
+        if phase.test_count and 'batch' in phase.inputs:
             env['WORKFLOW_BATCH_TEST_ENGINE'] = str(programs['batch'])
         try:
             code, stdout, stderr = launch(phase.command, directory, env, phase.timeout)

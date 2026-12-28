@@ -1,4 +1,5 @@
 """Offline Git worktrees and synthetic protocol; no host, remote or provider."""
+from contextlib import redirect_stdout
 import hashlib
 import http.client
 import io
@@ -94,8 +95,20 @@ class ResumeTest(unittest.TestCase):
     def count(self):
         return len(self.counter.read_text().splitlines()) if self.counter.exists() else 0
 
-    def run_batch(self, manifest=None):
-        return runner.process(self.args, manifest or self.args.input)
+    def run_batch(self, manifest=None, *, deadline=None):
+        stdout = io.StringIO()
+        try:
+            with redirect_stdout(stdout):
+                proof = runner.process(self.args, manifest or self.args.input, deadline=deadline)
+        except Exception:
+            self.assertEqual(stdout.getvalue(), '')
+            raise
+        report = proof['report']
+        summary = f"report {proof['id']} passed {report['passed']} held {report['excluded']}\n"
+        if self.args.office is not None:
+            summary = 'office issue None\n' + summary
+        self.assertEqual(stdout.getvalue(), summary)
+        return proof
 
     def test_restart_and_missing_export_reuse_verified_report(self):
         proof = self.run_batch()
@@ -300,7 +313,7 @@ class ResumeTest(unittest.TestCase):
         self.args.timeout = 20
         start = time.monotonic()
         with self.assertRaises(subprocess.TimeoutExpired):
-            runner.process(self.args, self.args.input, deadline=start+4)
+            self.run_batch(deadline=start+4)
         self.assertEqual(self.count(), 1)
         self.assertLess(time.monotonic()-start, 8)
 
@@ -313,7 +326,11 @@ class ResumeTest(unittest.TestCase):
                 patch.object(runner.time, 'sleep', side_effect=sleep), \
                 patch.object(runner, 'process', side_effect=[http.client.IncompleteRead(b''),
                                                              {'report': {'excluded': []}}]) as run:
-            self.assertFalse(runner.watch(self.args))
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                result = runner.watch(self.args)
+            self.assertFalse(result)
+        self.assertEqual(stdout.getvalue(), 'blocked "batch.json" IncompleteRead\n')
         self.assertEqual(run.call_count, 2)
 
     def test_watch_does_not_retry_permanent_input_failure(self):
@@ -324,7 +341,11 @@ class ResumeTest(unittest.TestCase):
         with patch.object(runner.time, 'monotonic', side_effect=lambda: clock[0]), \
                 patch.object(runner.time, 'sleep', side_effect=sleep), \
                 patch.object(runner, 'process', side_effect=ValueError('invalid manifest')) as run:
-            self.assertTrue(runner.watch(self.args))
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                result = runner.watch(self.args)
+            self.assertTrue(result)
+        self.assertEqual(stdout.getvalue(), 'blocked "batch.json" invalid manifest\n')
         self.assertEqual(run.call_count, 1)
 
 
