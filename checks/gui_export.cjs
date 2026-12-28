@@ -13,6 +13,7 @@ const stamp = value => sha(JSON.stringify(value));
 const viewports = [{ width: 320, height: 640 }, { width: 1280, height: 800 }];
 const contract = 'workflow-design-feedback/v1';
 const design = '第四版设计稿';
+const pageTitle = 'KMOrchestrator（KanaMemoryOrchestrator）· 设计评审';
 const assertion = 'feedback-topic-vote-note';
 const inputs = Object.freeze([
   Object.freeze({ topic: '优先级', vote: '建议采用', note: '合成甲：先处理紧急项。\n保留原队列。' }),
@@ -116,7 +117,7 @@ async function run(browser, source, viewport, repeat = false) {
     });
     check(await page.evaluate(() => !navigator.onLine), 'offline');
     await page.setContent(source);
-    check(await page.title() === '跨 IDE 协作框架 · 设计评审', 'page-title');
+    check(await page.title() === pageTitle, 'page-title');
     await page.getByRole('button', { name: /^工单与协作/ }).click();
     await page.getByRole('button', { name: /调度与资源/ }).click();
     const subject = page.getByRole('combobox', { name: '反馈主题' });
@@ -155,7 +156,7 @@ async function main() {
   check(process.argv.length === 2 && expected.size === topics.length, 'arguments');
   const { original, injected, restored } = copies();
   const scriptDigest = sha(fs.readFileSync(__filename));
-  const testPlan = stamp({ assertion, scriptDigest, topics, viewports, contract, design });
+  const testPlan = stamp({ assertion, scriptDigest, topics, viewports, contract, design, pageTitle });
   const paths = [process.env.ProgramFiles, process.env['ProgramFiles(x86)']].filter(Boolean)
     .map(dir => path.join(dir, 'Google/Chrome/Application/chrome.exe'));
   const executablePath = [...paths, '/usr/bin/google-chrome',
