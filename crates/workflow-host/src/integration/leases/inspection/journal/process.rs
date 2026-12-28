@@ -19,6 +19,7 @@ mod replacement;
 const MODE: &str = "WORKFLOW_S717B_FIXTURE_CHILD";
 const CHALLENGE: &str = "lease-journal-test-challenge";
 const RESUME_CHALLENGE: &str = "lease-journal-test-resume-challenge";
+const RELEASE_LAUNCH: &str = "lease-journal-test-release-launch";
 const READY: &str = "s717b-fixture-ready:";
 const INTENT_PERSISTED: &str = "intent-persisted";
 const WAIT: Duration = Duration::from_secs(10);
@@ -47,6 +48,14 @@ struct Replace {
 
 thread_local! {
     static REPLACEMENT_POINT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    static WAIT_FOR_LAUNCH_RELEASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplacementMode {
+    Start,
+    Resume,
+    ObstructLaunch,
 }
 
 fn crash_point(point: &str) -> Check<&'static str> {
@@ -62,6 +71,18 @@ fn crash_point(point: &str) -> Check<&'static str> {
 pub(super) fn replacement_checkpoint(point: &str) {
     if REPLACEMENT_POINT.with(|selected| selected.get() == Some(point)) {
         if announce(point).is_ok() {
+            if WAIT_FOR_LAUNCH_RELEASE.with(|selected| selected.get()) {
+                let deadline = Instant::now() + Duration::from_secs(45);
+                while Instant::now() < deadline {
+                    if regular_bytes(Path::new(RELEASE_LAUNCH), 16).as_deref()
+                        == Ok(b"release".as_slice())
+                    {
+                        return;
+                    }
+                    thread::sleep(POLL);
+                }
+                std::process::exit(1);
+            }
             thread::sleep(Duration::from_secs(45));
         }
         std::process::exit(1);
@@ -72,7 +93,7 @@ pub(super) fn claim_checkpoint(stage: &str, generation: u64) {
     claim::checkpoint(stage, generation);
 }
 
-fn replace_child(root: &Path, resume: bool) -> Check<()> {
+fn replace_child(root: &Path, mode: ReplacementMode) -> Check<()> {
     let mut wire = Vec::new();
     io::stdin()
         .take(4097)
@@ -82,9 +103,15 @@ fn replace_child(root: &Path, resume: bool) -> Check<()> {
     let packet: Replace =
         serde_json::from_slice(&wire).map_err(|_| "invalid fixture replacement packet")?;
     let point = crash_point(&packet.point)?;
+    let resume = mode != ReplacementMode::Start;
+    let obstruct = mode == ReplacementMode::ObstructLaunch;
     require(
         !resume || point != "intent",
         "resume requires a later crash point",
+    )?;
+    require(
+        !obstruct || point == "launch",
+        "obstruction requires launch checkpoint",
     )?;
     let challenge_file = if resume { RESUME_CHALLENGE } else { CHALLENGE };
     let Begin {
@@ -111,6 +138,7 @@ fn replace_child(root: &Path, resume: bool) -> Check<()> {
         .filter_map(|(mask, part)| (original.parts & mask != 0).then_some(part))
         .collect();
     REPLACEMENT_POINT.with(|selected| selected.set(Some(point)));
+    WAIT_FOR_LAUNCH_RELEASE.with(|selected| selected.set(obstruct));
     let claim = Claim {
         job: original.job,
         owner: 42,
@@ -120,7 +148,22 @@ fn replace_child(root: &Path, resume: bool) -> Check<()> {
         until: Instant::now() + Duration::from_secs(120),
     };
     if resume {
-        journal.resume_prepared_replacement(&mut lab, &ticket, request, &packet.stopped, claim)?;
+        let result =
+            journal.resume_prepared_replacement(&mut lab, &ticket, request, &packet.stopped, claim);
+        if obstruct
+            && matches!(
+                result.as_ref().err().map(String::as_str),
+                Some(
+                    "unexpected child checkout fixture layout"
+                        | "fixture checkout site is occupied or inaccessible"
+                )
+            )
+        {
+            // The parent closed the readiness pipe after the launch signal.
+            // Report the confirmed checkout refusal using the process status.
+            std::process::exit(0);
+        }
+        result?;
     } else {
         journal.replace_once(&mut lab, &ticket, request, &packet.stopped, claim)?;
     }
@@ -195,8 +238,11 @@ fn journal_child() -> Check<()> {
             thread::sleep(limit);
             drop(journal);
         }
-        Ok("replacement") => return replace_child(&root, false),
-        Ok("replacement-resume") => return replace_child(&root, true),
+        Ok("replacement") => return replace_child(&root, ReplacementMode::Start),
+        Ok("replacement-resume") => return replace_child(&root, ReplacementMode::Resume),
+        Ok("replacement-obstruction") => {
+            return replace_child(&root, ReplacementMode::ObstructLaunch);
+        }
         Ok("claim") => return claim::run_child(&root),
         Ok("writer") => {
             // The writer knows no worktree or ledger path. The parent hands in an empty lock file.
@@ -244,7 +290,10 @@ impl FixtureChild {
                 command.env(key, value);
             }
         }
-        if matches!(role, "replacement" | "replacement-resume" | "claim") {
+        if matches!(
+            role,
+            "replacement" | "replacement-resume" | "replacement-obstruction" | "claim"
+        ) {
             for key in ["PATH", "ComSpec"] {
                 if let Some(value) = std::env::var_os(key) {
                     command.env(key, value);
@@ -264,17 +313,18 @@ impl FixtureChild {
         request: u64,
         stopped: &StopProof,
         point: &str,
-        resume: bool,
+        mode: ReplacementMode,
     ) -> Check<Self> {
         crash_point(point)?;
+        let resume = mode != ReplacementMode::Start;
         require(
             !resume || point != "intent",
             "resume requires a later crash point",
         )?;
-        let (role, challenge_file) = if resume {
-            ("replacement-resume", RESUME_CHALLENGE)
-        } else {
-            ("replacement", CHALLENGE)
+        let (role, challenge_file) = match mode {
+            ReplacementMode::Start => ("replacement", CHALLENGE),
+            ReplacementMode::Resume => ("replacement-resume", RESUME_CHALLENGE),
+            ReplacementMode::ObstructLaunch => ("replacement-obstruction", RESUME_CHALLENGE),
         };
         let challenge = parent_challenge_at(root, challenge_file)?;
         let mut child = Self::spawn(root, role, Stdio::piped())?;

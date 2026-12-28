@@ -95,6 +95,7 @@ enum Scenario {
     ResumeInParent,
     ResumeInChild,
     ResumeAfterIndependentWrite,
+    ObstructResumedLaunch,
 }
 
 fn crash_at(point: &str, scenario: Scenario) -> Check<()> {
@@ -142,7 +143,10 @@ fn crash_at(point: &str, scenario: Scenario) -> Check<()> {
     drop(old);
     drop(journal);
 
-    let resume_in_child = matches!(scenario, Scenario::ResumeInChild);
+    let obstruct_launch = matches!(scenario, Scenario::ObstructResumedLaunch);
+    let resume_in_child = matches!(scenario, Scenario::ResumeInChild) || obstruct_launch;
+    let obstruction = child_tree.join("outside-original");
+    let obstruction_bytes = b"outside worktree data retained after launch\n";
     let initial_point = if resume_in_child { "intent" } else { point };
     let mut child = FixtureChild::replace(
         &root,
@@ -151,7 +155,7 @@ fn crash_at(point: &str, scenario: Scenario) -> Check<()> {
         REQUEST,
         &stop,
         initial_point,
-        false,
+        ReplacementMode::Start,
     )?;
     assert_eq!(child.ready()?, initial_point);
     assert!(Journal::open(&repo, &anchor).is_err());
@@ -184,11 +188,33 @@ fn crash_at(point: &str, scenario: Scenario) -> Check<()> {
         assert_eq!(head(&journal)?, prepared_head);
         drop(journal);
 
+        let mode = if obstruct_launch {
+            ReplacementMode::ObstructLaunch
+        } else {
+            ReplacementMode::Resume
+        };
         let mut resumed =
-            FixtureChild::replace(&root, &anchor, &ticket, REQUEST, &stop, point, true)?;
+            FixtureChild::replace(&root, &anchor, &ticket, REQUEST, &stop, point, mode)?;
         assert_eq!(resumed.ready()?, point);
         assert!(Journal::open(&repo, &anchor).is_err());
-        resumed.interrupt()?;
+        if obstruct_launch {
+            fs::create_dir(&child_tree).map_err(io_error)?;
+            let mut outside = File::create_new(&obstruction).map_err(io_error)?;
+            outside.write_all(obstruction_bytes).map_err(io_error)?;
+            outside.sync_all().map_err(io_error)?;
+            drop(outside);
+            let mut release = File::create_new(root.join(RELEASE_LAUNCH)).map_err(io_error)?;
+            release.write_all(b"release").map_err(io_error)?;
+            release.sync_all().map_err(io_error)?;
+            drop(release);
+            assert!(
+                resumed.wait_for_exit()?.success(),
+                "checkout must reject the obstruction"
+            );
+            assert_eq!(fs::read(&obstruction).map_err(io_error)?, obstruction_bytes);
+        } else {
+            resumed.interrupt()?;
+        }
         Some(first_generation)
     } else {
         None
@@ -227,7 +253,7 @@ fn crash_at(point: &str, scenario: Scenario) -> Check<()> {
     } else {
         assert_eq!(crash_status, ReplacementStatus::Pending);
     }
-    assert_eq!(child_tree.exists(), has_tree);
+    assert_eq!(child_tree.exists(), has_tree || obstruct_launch);
     assert_eq!(refs(&repo)?, original_refs);
     let crashed_registration = worktrees(&repo)?;
     if has_tree {
@@ -272,7 +298,9 @@ fn crash_at(point: &str, scenario: Scenario) -> Check<()> {
     } else {
         None
     };
-    let expected = if has_tree {
+    let expected = if obstruct_launch {
+        ReplacementSite::Retain
+    } else if has_tree {
         ReplacementSite::RegisteredAtBase
     } else {
         ReplacementSite::Absent
@@ -569,6 +597,9 @@ fn crash_at(point: &str, scenario: Scenario) -> Check<()> {
         } else {
             current.repo.unchanged(&child_tree, &base)?;
         }
+    } else if obstruct_launch {
+        assert_eq!(fs::read(&obstruction).map_err(io_error)?, obstruction_bytes);
+        assert_eq!(fs::read_dir(&child_tree).map_err(io_error)?.count(), 1);
     } else {
         assert!(!child_tree.exists());
     }
@@ -625,6 +656,13 @@ fn crash_at(point: &str, scenario: Scenario) -> Check<()> {
             journal.resume_prepared_replacement(&mut cold, &ticket, REQUEST, &stop, successor())?;
         let completed = head(&journal)?;
         assert_eq!(completed.revision, custody.revision + 2);
+        let resumed_record = persisted_replacement(&journal, &ticket)?;
+        assert_eq!(resumed_record["resumed_from"].as_u64(), Some(generation));
+        assert!(
+            resumed_record["generation"]
+                .as_u64()
+                .is_some_and(|next| next > generation)
+        );
         let ReplacementStatus::Recorded(receipt) = journal.replacement_status(&ticket, REQUEST)?
         else {
             panic!("late use of the reserved slot has no durable receipt");
@@ -663,6 +701,7 @@ fn crash_at(point: &str, scenario: Scenario) -> Check<()> {
             journal.replacement_status(&ticket, REQUEST)?,
             ReplacementStatus::Recorded(receipt)
         );
+        assert_eq!(persisted_replacement(&journal, &ticket)?, resumed_record);
         assert_eq!(journal.replacement_prepared(&ticket, REQUEST)?, None);
         assert_eq!(
             journal.replacement_site(cold.repo, &ticket, REQUEST)?,
@@ -715,6 +754,11 @@ fn replacement_receipt_survives_process_exit_before_return() -> Check<()> {
 #[test]
 fn resumed_replacement_launch_exit_cannot_be_resumed_again() -> Check<()> {
     crash_at("launch", Scenario::ResumeInChild)
+}
+
+#[test]
+fn resumed_replacement_launch_rejects_a_new_obstruction_and_retains_it() -> Check<()> {
+    crash_at("launch", Scenario::ObstructResumedLaunch)
 }
 
 #[test]
