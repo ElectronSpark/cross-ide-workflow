@@ -726,7 +726,6 @@ impl Journal {
             let exact_generation = matches!(search, ClaimSearch::Exact(_));
             let no_registered_trees = state.rows.is_empty() && state.replacements.is_empty();
             let single_intent = state.meta.pending.len() == 1;
-            let all_prepared = state.meta.pending.iter().all(|intent| intent.prepared);
             let mut pending = state
                 .meta
                 .pending
@@ -776,7 +775,7 @@ impl Journal {
                 }
                 // Preserve the original first-slot observation for launched and old intents.
                 let allow_missing_admin =
-                    no_registered_trees && (all_prepared || (single_intent && intent.tree == 1));
+                    no_registered_trees && (intent.prepared || (single_intent && intent.tree == 1));
                 return Ok(Some(ClaimRecord::Pending {
                     intent,
                     allow_missing_admin,

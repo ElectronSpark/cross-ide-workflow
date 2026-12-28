@@ -72,19 +72,21 @@ pub(super) fn run_child(root: &Path) -> Check<()> {
             && regular_bytes(&root.join(CHALLENGE), 64)? == packet.challenge.as_bytes(),
         "fixture parent challenge does not match",
     )?;
-    let cold_part = match packet.stage.as_str() {
-        "empty-left" => Some(Part::Left),
-        "empty-right" => Some(Part::Right),
+    let cold_stage = match packet.stage.as_str() {
+        "empty-left" => Some((Part::Left, "intent")),
+        "empty-right" => Some((Part::Right, "intent")),
+        "empty-left-launch" => Some((Part::Left, "launch")),
+        "empty-right-launch" => Some((Part::Right, "launch")),
         _ => None,
     };
-    if let Some(part) = cold_part {
+    if let Some((part, stage)) = cold_stage {
         let mut repo = Repository::borrow_empty_child_source()?;
         let journal = Journal::open(&repo, &packet.anchor)?;
         let base = repo.oid(MAIN)?;
         let mut lab = Lab::new(&mut repo)?;
-        STAGE.with(|selected| selected.set(Some("intent")));
+        STAGE.with(|selected| selected.set(Some(stage)));
         journal.claim_new(&mut lab, cold_proposal(&base, part))?;
-        return Err("fixture missed the empty-source intent checkpoint".into());
+        return Err("fixture missed the empty-source claim checkpoint".into());
     }
     let mut repo = Repository::borrow_child_checkout()?;
     let journal = Journal::open(&repo, &packet.anchor)?;
@@ -144,6 +146,7 @@ fn interrupt_claim(
     drop(input);
     let expected = match stage {
         "empty-left" | "empty-right" => "intent",
+        "empty-left-launch" | "empty-right-launch" => "launch",
         _ => stage,
     };
     assert_eq!(child.ready()?, expected);
@@ -269,6 +272,155 @@ fn two_cold_children_stop_before_git_and_each_original_can_settle() -> Check<()>
                 .unchanged(&root.join(format!("tree-{tree}")), &base)?;
         }
         assert_eq!(lab.repo.run(REFS)?, initial_refs);
+        assert_eq!(
+            fs::read(root.join("source/.git/index")).map_err(io_error)?,
+            source_index
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn mixed_cold_children_only_allow_prepared_original_to_settle() -> Check<()> {
+    for (stages, prepared_part, prepared_tree, unknown_part, unknown_tree) in [
+        (
+            ["empty-left", "empty-right-launch"],
+            Part::Left,
+            1,
+            Part::Right,
+            2,
+        ),
+        (
+            ["empty-left-launch", "empty-right"],
+            Part::Right,
+            2,
+            Part::Left,
+            1,
+        ),
+    ] {
+        let mut repo = Repository::new(MAIN)?;
+        let base = repo.oid(MAIN)?;
+        repo.run(&["update-ref", INDEPENDENT, &base, ""])?;
+        let root = repo.fixture_root().to_path_buf();
+        let challenge = parent_challenge(&root)?;
+        let refs = repo.run(REFS)?;
+        let worktrees = repo.run(LIST)?;
+        let source_index = fs::read(root.join("source/.git/index")).map_err(io_error)?;
+        let admin = root.join("source/.git/worktrees");
+        let unknown_dir = root.join(format!("tree-{unknown_tree}"));
+        let unknown_admin = admin.join(format!("tree-{unknown_tree}"));
+        let (journal, anchor) = Journal::create(&repo)?;
+        let initial = head(&journal)?;
+        drop(journal);
+
+        for stage in stages {
+            interrupt_claim(&repo, &root, &anchor, &challenge, stage)?;
+            assert!(!admin.try_exists().map_err(io_error)?);
+            assert!(!root.join("tree-1").try_exists().map_err(io_error)?);
+            assert!(!root.join("tree-2").try_exists().map_err(io_error)?);
+            assert_eq!(repo.run(LIST)?, worktrees);
+        }
+
+        let journal = Journal::open(&repo, &anchor)?;
+        let before = head(&journal)?;
+        assert_eq!(before.revision, initial.revision + 3);
+        let prepared = cold_proposal(&base, prepared_part);
+        let unknown = cold_proposal(&base, unknown_part);
+        let prepared_generation = journal
+            .claim_generation(&prepared)?
+            .ok_or("prepared intent missing")?;
+        let unknown_generation = journal
+            .claim_generation(&unknown)?
+            .ok_or("launched intent missing")?;
+        assert_ne!(prepared_generation, unknown_generation);
+        assert_eq!(
+            journal.claim_prepared(prepared_generation, &prepared)?,
+            Some(true)
+        );
+        assert_eq!(
+            journal.claim_prepared(unknown_generation, &unknown)?,
+            Some(false)
+        );
+        assert_eq!(
+            journal.claim_site(&repo, unknown_generation, &unknown)?,
+            Some(ReplacementSite::Retain)
+        );
+        assert!(
+            journal
+                .settle_unstarted(&repo, unknown_generation, &unknown)
+                .is_err()
+        );
+        assert!(
+            journal
+                .registered_ticket(unknown_generation, &unknown)
+                .is_err()
+        );
+        assert_eq!(head(&journal)?, before);
+        assert_eq!(
+            journal.claim_site(&repo, prepared_generation, &prepared)?,
+            Some(ReplacementSite::Absent)
+        );
+        assert!(journal.settle_unstarted(&repo, prepared_generation, &prepared)?);
+        let settled = head(&journal)?;
+        assert_eq!(settled.revision, before.revision + 1);
+        assert_eq!(repo.run(LIST)?, worktrees);
+        assert_eq!(repo.next_checkout_number()?, 1);
+        assert!(!admin.try_exists().map_err(io_error)?);
+        drop(journal);
+
+        let journal = Journal::open(&repo, &anchor)?;
+        assert!(!journal.settle_unstarted(&repo, prepared_generation, &prepared)?);
+        assert!(
+            journal
+                .settle_unstarted(&repo, unknown_generation, &unknown)
+                .is_err()
+        );
+        assert_eq!(
+            journal.claim_generation_after(prepared_generation, &prepared)?,
+            None
+        );
+        let mut lab = Lab::new(&mut repo)?;
+        assert!(
+            journal
+                .claim_new(&mut lab, cold_proposal(&base, unknown_part))
+                .is_err()
+        );
+        assert_eq!(head(&journal)?, settled);
+
+        let fresh = journal.claim_new(&mut lab, cold_proposal(&base, prepared_part))?;
+        assert!(fresh.generation > prepared_generation);
+        assert_eq!(
+            journal.claim_generation_after(prepared_generation, &prepared)?,
+            Some(fresh.generation)
+        );
+        assert_eq!(
+            journal
+                .registered_ticket(fresh.generation, &prepared)?
+                .ok_or("new ticket missing")?
+                .tree,
+            prepared_tree
+        );
+        let fresh_dir = root.join(format!("tree-{prepared_tree}"));
+        assert_eq!(lab.leases.held(fresh)?.dir, fresh_dir);
+        lab.repo.unchanged(&fresh_dir, &base)?;
+        assert!(!unknown_dir.try_exists().map_err(io_error)?);
+        assert!(!unknown_admin.try_exists().map_err(io_error)?);
+        assert_eq!(
+            journal.claim_prepared(unknown_generation, &unknown)?,
+            Some(false)
+        );
+        assert!(
+            journal
+                .settle_unstarted(lab.repo, unknown_generation, &unknown)
+                .is_err()
+        );
+        assert!(!journal.settle_unstarted(lab.repo, prepared_generation, &prepared)?);
+        assert_eq!(
+            journal.registered_ticket(prepared_generation, &prepared)?,
+            None
+        );
+        assert_eq!(head(&journal)?.revision, settled.revision + 3);
+        assert_eq!(lab.repo.run(REFS)?, refs);
         assert_eq!(
             fs::read(root.join("source/.git/index")).map_err(io_error)?,
             source_index
