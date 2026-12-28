@@ -102,5 +102,172 @@
       }
     ],
     "note": "5.0.1 纠正单工程席位与派发资格显示，无跨工程证据。"
+  },
+  {
+    "group": 89,
+    "hash": "802b52f1bfd8b01c459177131e18a0b994b09fb304ab2d25c0fc906e80f3efb5",
+    "kind": "independent",
+    "links": [
+      {
+        "job": 89,
+        "plan": ""
+      }
+    ],
+    "note": "新增的可选接入需求，不顶替其他适配器验收。"
+  },
+  {
+    "group": 90,
+    "hash": "c25f06e2da48907eddf5b4cf55db9c99121ce69b0f605f2fa9e4727da53de4ae",
+    "kind": "maintenance",
+    "links": [
+      {
+        "job": 90,
+        "plan": "S79B"
+      }
+    ],
+    "note": "核对项目登记及历史追溯，不替代 S7.9 原计划。"
+  },
+  {
+    "group": 91,
+    "hash": "4c2db8dbfbd62f3e108b2f4033233827df91226672b0d725ccd4417eccfc9235",
+    "kind": "followup",
+    "links": [
+      {
+        "job": 91,
+        "plan": "S4A-BOARD",
+        "design": 9
+      }
+    ],
+    "note": "回查需求 #9 第一版。工单登记不替代补证。"
+  },
+  {
+    "group": 92,
+    "hash": "5507c718133abbc92ee2808fb4c5bea25d8027ffafe56922e3eb24c96c9d5286",
+    "kind": "followup",
+    "links": [
+      {
+        "job": 92,
+        "plan": "S4B-EXT",
+        "design": 10
+      }
+    ],
+    "note": "回查需求 #10 第一版。工单登记不替代补证。"
+  },
+  {
+    "group": 93,
+    "hash": "7514543153971de5818bff1e13f41d1c71930bb7ffb1c4550e664fd7a33492e1",
+    "kind": "followup",
+    "links": [
+      {
+        "job": 93,
+        "plan": "S4B-ROUTE",
+        "design": 11
+      }
+    ],
+    "note": "回查需求 #11 第一版。工单登记不替代补证。"
+  },
+  {
+    "group": 94,
+    "hash": "e81fa57454185f745ba9fdf3c4e6bddd11ca13ed7544ca1ae99e6bdad6895642",
+    "kind": "followup",
+    "links": [
+      {
+        "job": 94,
+        "plan": "S5A-POOL",
+        "design": 12
+      }
+    ],
+    "note": "回查需求 #12 第一版。工单登记不替代补证。"
+  },
+  {
+    "group": 95,
+    "hash": "9bfe58eb065fbf806d5569c545d3bc5eafaaa356921203e71e0a0b9785bb5422",
+    "kind": "followup",
+    "links": [
+      {
+        "job": 95,
+        "plan": "S5B-BASE",
+        "design": 13
+      }
+    ],
+    "note": "回查需求 #13 第一版。工单登记不替代补证。"
+  },
+  {
+    "group": 96,
+    "hash": "e5a312edb742a8dce84f703da6e17a5a4a6261170584b9f229d78628fb578d48",
+    "kind": "followup",
+    "links": [
+      {
+        "job": 96,
+        "plan": "S5C-MOVE",
+        "design": 14
+      }
+    ],
+    "note": "回查需求 #14 第一版。工单登记不替代补证。"
+  },
+  {
+    "group": 97,
+    "hash": "3d2b2b0b9f9c25fa0b2ca6d2cbe52f9068d63bad4a414697ed244250e8f80a0a",
+    "kind": "followup",
+    "links": [
+      {
+        "job": 97,
+        "plan": "S5D-HANDOFF",
+        "design": 15
+      }
+    ],
+    "note": "回查需求 #15 第一版。工单登记不替代补证。"
+  },
+  {
+    "group": 98,
+    "hash": "1213edcb74edff7c9b7cb4f7f9d9255e46913be387bced5efae89cbe07f8dd6c",
+    "kind": "followup",
+    "links": [
+      {
+        "job": 98,
+        "plan": "S5D-DRILLS",
+        "design": 16
+      }
+    ],
+    "note": "回查需求 #16 第一版。工单登记不替代补证。"
+  },
+  {
+    "group": 99,
+    "hash": "5ece60de0356be01048564ec0fa694550a9005a81b944d5aae66bc1a5e8d414d",
+    "kind": "followup",
+    "links": [
+      {
+        "job": 99,
+        "plan": "S6B-UI",
+        "design": 17
+      }
+    ],
+    "note": "回查需求 #17 第一版。工单登记不替代补证。"
+  },
+  {
+    "group": 100,
+    "hash": "decc671ac47d9f961f4a166429de6d316e443700e666571a7ef408e1e142ec23",
+    "kind": "followup",
+    "links": [
+      {
+        "job": 100,
+        "plan": "S6C-REVERT",
+        "design": 18
+      }
+    ],
+    "note": "回查需求 #18 第一版。工单登记不替代补证。"
+  },
+  {
+    "group": 101,
+    "hash": "39fe251f60dac6978038881870ef18933bbcbc10ea13ae325200ac13ecbb5717",
+    "kind": "followup",
+    "links": [
+      {
+        "job": 101,
+        "plan": "S7F",
+        "design": 19
+      }
+    ],
+    "note": "回查需求 #19 第一版。工单登记不替代补证。"
   }
 ]
