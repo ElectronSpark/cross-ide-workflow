@@ -573,18 +573,21 @@ pub fn plan(s: &Value, policy: &Value) -> Result<Value, String> {
         SprintPlan::Active(id) => Some(id),
         _ => None,
     };
+    // A disjoint continuous job keeps its own scope on RETURN. Never move
+    // it into the other Sprint or resume a parked backlog item here.
     if let Some(id) = head
-        && office.items[&id]["state"] == "blocked"
-        && office.command["audit"]["operations"]
-            .as_array()
-            .is_some_and(|rows| {
-                rows.iter().any(|row| {
-                    row["event"] == "cost_pending"
-                        && row["job"] == id
-                        && row["run"] == office.items[&id]["run"]
-                        && row["attempt"] == office.items[&id]["attempt"]
-                })
-            })
+        && (office.items[&id]["state"] == "returned"
+            || (office.items[&id]["state"] == "blocked"
+                && office.command["audit"]["operations"]
+                    .as_array()
+                    .is_some_and(|rows| {
+                        rows.iter().any(|row| {
+                            row["event"] == "cost_pending"
+                                && row["job"] == id
+                                && row["run"] == office.items[&id]["run"]
+                                && row["attempt"] == office.items[&id]["attempt"]
+                        })
+                    })))
         && office.selected(id)
         && office.group_selected(number(office.items[&id], "group")?)
         && office.by_job[&id]["selected"] == true
@@ -595,22 +598,15 @@ pub fn plan(s: &Value, policy: &Value) -> Result<Value, String> {
         && office.by_job[&id]["sprint_blocked"] != true
         && match office.mappings[&id]["line"].as_str() {
             Some("member") => active.is_some_and(|sid| office.mappings[&id]["sprint"] == sid),
-            Some("unmapped" | "continuous") => !office.in_other_draft(id, None),
+            Some("unmapped" | "continuous") => {
+                !office.in_other_draft(id, None)
+                    && (office.items[&id]["state"] == "blocked"
+                        || (office.mappings[&id].get("sprint") == Some(&Value::Null)
+                            && office.mappings[&id]["renew"] == false
+                            && !office.batch_jobs.contains(&id)))
+            }
             _ => false,
         }
-    {
-        return Ok(job_action(id, "repair"));
-    }
-    if let Some(id) = head
-        && office.items[&id]["state"] == "returned"
-        && office.selected(id)
-        && office.by_job[&id]["selected"] == true
-        && scheduler["item"] == id
-        && office.dependencies[&id].is_empty()
-        && office.resource_ready(id)
-        && active.is_some_and(|sid| {
-            office.mappings[&id]["sprint"] == sid && office.mappings[&id]["line"] == "member"
-        })
     {
         return Ok(job_action(id, "repair"));
     }
@@ -760,6 +756,57 @@ mod tests {
 
     fn first_batch() -> Value {
         json!({"name":"批次一","goal":"原单条款","jobs":[89]})
+    }
+
+    #[test]
+    fn independent_return_and_acceptance_leave_manual_sprint_untouched() {
+        let mut p = policy(&[122, 110], json!([]));
+        p["local_wait"] = json!([110]);
+        let mut s = status(&[
+            (122, 122, "returned"),
+            (110, 110, "acceptance"),
+            (60, 60, "queued"),
+        ]);
+        s["team"]["sprint"]["rows"] = json!([{"id":5,"state":"active","jobs":[110]}]);
+        s["team"]["sprint"]["mapping"][1] =
+            json!({"job":110,"sprint":5,"line":"member","renew":false});
+        s["team"]["command_center"]["next"]["122"] = json!({"kind":"blocked","reason":"独验退回"});
+        s["items"][0]["attempt"] = json!(1);
+        s["items"][0]["run"] = json!(862);
+        s["scheduler"]["state"] = json!("returned");
+        for line in ["unmapped", "continuous"] {
+            s["team"]["sprint"]["mapping"][0]["line"] = json!(line);
+            assert_eq!(plan(&s, &p).unwrap(), job_action(122, "repair"));
+        }
+        for (path, value) in [
+            ("/team/sprint/mapping/0/renew", json!(true)),
+            ("/team/sprint/mapping/0/sprint", json!(5)),
+            ("/team/sprint/mapping/0/line", json!("backlog")),
+            ("/team/sprint/mapping/0/line", json!("member")),
+            ("/team/sprint/rows", json!([{"state":"draft","jobs":[122]}])),
+            ("/team/resource_center/queue/0/after", json!([110])),
+            (
+                "/team/resource_center/dependencies/current",
+                json!([{"job":122,"phase":"work","ready":false}]),
+            ),
+            ("/team/gateway/codex/enabled", json!(true)),
+            ("/scheduler/item", json!(110)),
+            ("/items/0/plan/held", json!(true)),
+        ] {
+            let mut bad = s.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(plan(&bad, &p).unwrap()["wait"].is_string(), "{path}");
+        }
+        for field in ["scope_conflict", "sprint_blocked"] {
+            let mut bad = s.clone();
+            bad["team"]["resource_center"]["queue"][0][field] = json!(true);
+            assert!(plan(&bad, &p).unwrap()["wait"].is_string());
+        }
+        s["items"][0]["state"] = json!("acceptance");
+        s["team"]["resource_center"]["queue"][0]["state"] = json!("acceptance");
+        s["team"]["command_center"]["next"]["122"]["kind"] = json!("acceptance");
+        s["scheduler"]["state"] = json!("acceptance");
+        assert_eq!(plan(&s, &p).unwrap(), job_action(122, "accept"));
     }
 
     #[test]

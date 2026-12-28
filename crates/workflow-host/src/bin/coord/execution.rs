@@ -1606,6 +1606,70 @@ mod tests {
     }
 
     #[test]
+    fn preflight_pin_cannot_reopen_paid_work_after_a_verified_return() {
+        let mut p = policy();
+        p["routine"] = json!({"preflight_resume":{"job":88,"permit":97,"until":NOW-1}});
+        p["jobs"][0]["paid"] = json!(true);
+        p["jobs"][0]["repair_return"] = json!(true);
+        p["jobs"][0]["fingerprint"] = json!(hash("original"));
+        let mut s = reviewed();
+        let note = "fixture|expected|observed";
+        let review = format!("RETURN\n{note}");
+        let card = &mut s["items"][0];
+        card["state"] = json!("returned");
+        card["phase"] = json!("work");
+        card["checks"] = json!(1);
+        card["binding"] = Value::Null;
+        card["error"] = json!("");
+        card["review"] = json!(review);
+        card["reason"] = json!(note);
+        card["prior"] = json!([{"attempt":1,"candidate":"original case","author":AUTHOR,
+            "reviewer":REVIEWER,"reason":note,"review":review}]);
+        s["team"]["gateway"]["codex"]["enabled"] = json!(false);
+        s["team"]["gateway"]["codex"]["same_epoch"] = json!(true);
+        let c = &mut s["team"]["command_center"];
+        c["next"]["88"]["reason"] = json!("独验退回");
+        c["permits"] = json!([{"id":97,"groups":[88],"epoch":"old","op":"activate"},
+            {"id":98,"groups":[88],"op":"activate","limit":3,"epoch":"epoch","until":NOW+60,
+             "models":{"job":88,"paid_calls":1,"allow_revision":false}}]);
+        let ops = &mut c["audit"]["operations"];
+        for row in ops.as_array_mut().unwrap() {
+            row["permit"] = json!(98);
+        }
+        ops[0]["facts"]["executor"] = json!("deepseek-harness");
+        ops[0]["facts"]["selection"] =
+            json!({"executor":"deepseek-harness","model":DEEPSEEK,"tier":"standard"});
+        ops[2]["facts"]["provider"] = json!({"model":DEEPSEEK});
+        ops[8]["facts"]["binding"] = Value::Null;
+        ops[8]["facts"]["digest"] = json!(hash(&review));
+        ops[8]["facts"]["next_state"] = json!("returned");
+        let retry = step(&s, &p, 88, NOW).unwrap();
+        assert_eq!(retry["body"]["op"], "retry", "{retry}");
+        assert!(step(&s, &p, 88, NOW + 60).unwrap()["wait"].is_string());
+        let mut bad = s.clone();
+        bad["team"]["command_center"]["audit"]["operations"][2]["permit"] = json!(97);
+        waiting(&bad, &p);
+        s["items"][0]["state"] = json!("queued");
+        s["items"][0]["reason"] = json!(format!(
+            "{note}\n{}",
+            retry["body"]["reason"].as_str().unwrap()
+        ));
+        let c = &mut s["team"]["command_center"];
+        c["next"]["88"] = json!({"kind":"approval","request":12,"key":"current"});
+        c["requests"][0]["attempt"] = json!(1);
+        c["requests"][0]["run"] = json!(106);
+        let ballot = step(&s, &p, 88, NOW).unwrap();
+        assert_eq!(ballot["body"]["op"], "ballot", "{ballot}");
+        answered(&mut s, &ballot);
+        let activation = step(&s, &p, 88, NOW).unwrap();
+        assert_eq!(activation["body"]["op"], "activate", "{activation}");
+        for grant in [&ballot["body"]["answers"][0], &activation["body"]] {
+            assert_eq!(grant["limit"], 3);
+            assert!(grant["models"].is_null() && grant["route"].is_null());
+        }
+    }
+
+    #[test]
     fn accepts_existing_candidate_only_with_three_bound_proofs() {
         let s = reviewed();
         let policy = policy();
