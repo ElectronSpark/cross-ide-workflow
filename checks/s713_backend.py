@@ -16,6 +16,7 @@ import time
 
 MARKER = b'WORKFLOW_S7_SYNTHETIC_EXECUTOR_ONLY_V1'
 SCRIPTS = ('s712_escalation.py', 'batch_resume_pilot.py', 'test_batch_git_resume.py', 'smoke.py', 'remote_events.py')
+DEFAULT_DEPENDENCIES = ('batch_git.py', 's4_web.py', 's4b_web.py', 's76.py', 's79_browser.py', 's7_native.py')
 CONTINUITY_SCRIPTS = ('s714_handoff.py', 's714_settle.py', 's715_roles.py', 's715_delegate.py',
                       's715_boundary.py', 's715_discover.py', 's77.py')
 CONTINUITY_DEPENDENCIES = (
@@ -44,16 +45,17 @@ REPAIR_SUITE_DEPENDENCIES = ('repair_receipt.py', 's4_web.py', 'rollout_drill.py
                              's79_roles.py', 's77_admit.py', 's77_fair.py', 's77_recovery.py',
                              's77_repair.py', 's77_wake.py', 's79_browser.py')
 REPLAY_SCRIPTS = ('s720_packet.py', 's720_replay.py', 's720_resume.py')
-REPLAY_DEPENDENCIES = (*REPAIR_DEPENDENCIES, 'repair_replay.py', 'repair_replay_receipt.py', 's719_handoff.py')
+REPLAY_DEPENDENCIES = (
+    *REPAIR_DEPENDENCIES, 'repair_replay.py', 'repair_replay_receipt.py', 's719_handoff.py',
+    'test_revision_inspection.py', 's715_boundary.py', 's719_plan.py', 's714_handoff.py',
+    's715_roles.py', 's77.py', 'smoke.py', 'test_repair_binding.py', 's4_web.py', 's4b_web.py',
+    's79_roles.py', 's7_native.py', 'rollout_drill.py', 'verify_snapshot.py', 's79_browser.py',
+    's77_admit.py', 's77_fair.py', 's77_recovery.py', 's77_repair.py', 's77_wake.py',
+)
 REPORT_SCRIPTS = ('s722_replay.py', 's722_dispute.py', 'test_replay_relay.py',
                   'test_reserved_replay.py', 'test_replay_start.py', 's722_relay.py')
-REPORT_DEPENDENCIES = ('s712_escalation.py', 's76.py', 'test_revision_inspection.py', 'repair_replay_relay.py',
-                       'repair_replay_start.py', 'repair_replay_follow.py',
-                       's715_boundary.py', 's719_plan.py', 's714_handoff.py', 's715_roles.py',
-                       's77.py', 'smoke.py', 'test_repair_binding.py', 's4_web.py', 's4b_web.py',
-                       's79_roles.py', 's7_native.py', 'rollout_drill.py', 'verify_snapshot.py',
-                       's79_browser.py', 's77_admit.py', 's77_fair.py', 's77_recovery.py',
-                       's77_repair.py', 's77_wake.py')
+REPORT_DEPENDENCIES = ('s712_escalation.py', 's76.py', 'repair_replay_relay.py',
+                       'repair_replay_start.py', 'repair_replay_follow.py')
 PREVIOUS_REPAIR_VERSION = '5.47.0'
 PREVIOUS_REPLAY_VERSION = '5.49.0'
 PREVIOUS_REPORT_VERSION = '5.50.0'
@@ -113,24 +115,58 @@ def digest_matches(programs, pinned, names):
         return False
 
 
-def checks_directory(continuity=False, recovery=False, repair=False, replay=False, replay_reports=False):
-    checks = Path(__file__).resolve(strict=True).parent
-    scripts = SCRIPTS
+def script_groups(continuity=False, recovery=False, repair=False, replay=False, replay_reports=False):
+    scripts = (*SCRIPTS, *DEFAULT_DEPENDENCIES)
     if repair:
         scripts = (*SCRIPTS[1:3], *REPAIR_SCRIPTS, *REPAIR_DEPENDENCIES, *REPAIR_SUITE_DEPENDENCIES)
     if replay:
         scripts = (*REPLAY_SCRIPTS, *REPLAY_DEPENDENCIES)
     if replay_reports:
         scripts += (*REPORT_SCRIPTS, *REPORT_DEPENDENCIES)
-    require(all((checks / script).is_file() for script in scripts), 'Required sibling backend check scripts are unavailable')
+    yield 'backend', (Path(__file__).name, *scripts)
     if continuity or recovery:
-        require(all((checks / script).is_file()
-                    for script in (*CONTINUITY_SCRIPTS, *CONTINUITY_DEPENDENCIES)),
-                'Required sibling continuity check scripts are unavailable')
+        yield 'continuity', (*CONTINUITY_SCRIPTS, *CONTINUITY_DEPENDENCIES)
     if recovery:
-        require(all((checks / script).is_file() for script in (*RECOVERY_SCRIPTS, *RECOVERY_DEPENDENCIES)),
-                'Required sibling recovery check scripts are unavailable')
+        yield 'recovery', (*RECOVERY_SCRIPTS, *RECOVERY_DEPENDENCIES)
+
+
+def selected_scripts(continuity=False, recovery=False, repair=False, replay=False, replay_reports=False):
+    groups = script_groups(continuity, recovery, repair, replay, replay_reports)
+    return tuple(dict.fromkeys(name for _, names in groups for name in names))
+
+
+def checks_directory(continuity=False, recovery=False, repair=False, replay=False, replay_reports=False):
+    entry = isolated(Path(__file__))
+    checks = entry.parent
+    for group, names in script_groups(continuity, recovery, repair, replay, replay_reports):
+        try:
+            for name in names:
+                expect(checks / name, stat.S_ISREG)
+        except OSError:
+            raise InvalidInput(f'Required sibling {group} check scripts are unavailable') from None
     return checks
+
+
+def script_digest(checks, names):
+    checks = isolated(checks)
+    expect(checks, stat.S_ISDIR)
+    digest = hashlib.sha256()
+    for name in names:
+        path = checks / name
+        expect(path, stat.S_ISREG)
+        content = hashlib.sha256()
+        with path.open('rb') as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b''):
+                content.update(block)
+        digest.update(name.encode('utf-8') + b'\0' + content.digest())
+    return digest.hexdigest()
+
+
+def scripts_match(checks, names, pinned):
+    try:
+        return script_digest(checks, names) == pinned
+    except (InvalidInput, OSError):
+        return False
 
 
 def child_environment(directory):
@@ -593,6 +629,8 @@ def run(args):
         require(replay and previous_report.is_absolute(),
                 '--previous-report requires replay and an absolute path')
     checks = checks_directory(continuity, recovery, repair, replay, replay_reports=previous_report is not None)
+    script_names = selected_scripts(continuity, recovery, repair, replay, replay_reports=previous_report is not None)
+    scripts_sha256 = script_digest(checks, script_names)
     host = isolated(args.host)
     expected = 'workflow.exe' if os.name == 'nt' else 'workflow'
     require(host.name.casefold() == expected, 'Specify the prebuilt workflow executable')
@@ -677,6 +715,7 @@ def run(args):
         if recovery:
             phases_to_run += recovery_phases(checks, programs, version)
         results = []
+        scripts_unchanged = True
         for index, phase in enumerate(phases_to_run, 1):
             if continuity or repair or replay:
                 progress = f'[{index}/{len(phases_to_run)}] {phase.name}'
@@ -684,46 +723,64 @@ def run(args):
                 print(f'{progress} started', file=sys.stderr, flush=True)
             row = None
             try:
-                work = root / str(index)
-                work.mkdir()
-                row = run_phase(phase, work, programs, pinned)
+                if not scripts_match(checks, script_names, scripts_sha256):
+                    row = dict(phase=phase.name, started=False, exit_ok=False, evidence_ok=False,
+                               programs_unchanged=digest_matches(programs, pinned, phase.inputs),
+                               scripts_unchanged=False, passed=False, seconds=0)
+                else:
+                    work = root / str(index)
+                    work.mkdir()
+                    row = run_phase(phase, work, programs, pinned)
+                    row['scripts_unchanged'] = scripts_match(checks, script_names, scripts_sha256)
+                scripts_unchanged = row['scripts_unchanged']
+                if not scripts_unchanged:
+                    row['passed'] = False
+                    print(f'{phase.name}: check script digest changed', file=sys.stderr, flush=True)
                 results.append(row)
             finally:
                 if continuity or repair or replay:
                     elapsed = time.monotonic() - phase_start
                     outcome = 'passed' if row is not None and row['passed'] else 'failed'
                     print(f'{progress} {outcome} in {elapsed:.3f}s', file=sys.stderr, flush=True)
-            if replay and not row['passed']:
+            if not scripts_unchanged or (replay and not row['passed']):
                 break
         if replay:
             stable_programs = {name: digest_matches(programs, pinned, (name,)) for name in programs}
             stable = all(stable_programs.values())
         else:
             stable = digest_matches(programs, pinned, programs)
+        final_scripts_match = scripts_match(checks, script_names, scripts_sha256)
+        if scripts_unchanged and not final_scripts_match:
+            results[-1].update(scripts_unchanged=False, passed=False)
+            print('check script digest changed by the end of acceptance', file=sys.stderr, flush=True)
+        scripts_unchanged = scripts_unchanged and final_scripts_match
     if not stable:
         print('program digest changed by the end of acceptance', file=sys.stderr, flush=True)
     result = {'version':version, 'sha256':pinned, 'phases':results, 'programs_unchanged':stable,
-              'passed':stable and all(row['passed'] for row in results), 'seconds':round(time.monotonic()-start, 3)}
+              'scripts_sha256':scripts_sha256, 'scripts_unchanged':scripts_unchanged,
+              'passed':stable and scripts_unchanged and all(row['passed'] for row in results),
+              'seconds':round(time.monotonic()-start, 3)}
     if continuity:
         result.update(suite=suite, cross_version='skipped')
         if 'previous' in programs:
             cross_phases = {row['phase']: row['passed'] for row in results}
-            cross_ok = (cross_phases['s714-handoff'] and cross_phases['s715-delegate']
+            cross_ok = (scripts_unchanged and cross_phases.get('s714-handoff', False)
+                        and cross_phases.get('s715-delegate', False)
                         and digest_matches(programs, pinned, ('host', 'previous')))
             result.update(cross_version='passed' if cross_ok else 'failed', previous_version=PREVIOUS_VERSION)
             result['passed'] = result['passed'] and cross_ok
     if recovery:
         result['pr_cross_version'] = 'skipped'
         if 'previous_pr' in programs:
-            inbox_ok = next(row['passed'] for row in results if row['phase'] == 's716-inbox')
-            pr_cross_ok = inbox_ok and digest_matches(programs, pinned, ('host', 'previous_pr'))
+            inbox_ok = next((row['passed'] for row in results if row['phase'] == 's716-inbox'), False)
+            pr_cross_ok = scripts_unchanged and inbox_ok and digest_matches(programs, pinned, ('host', 'previous_pr'))
             result['pr_cross_version'] = 'passed' if pr_cross_ok else 'failed'
             result['passed'] = result['passed'] and pr_cross_ok
     if repair:
         result.update(suite='repair', repair_cross_version='skipped')
         if 'previous_repair' in programs:
-            receipt_ok = next(row['passed'] for row in results if row['phase'] == 's718-receipt')
-            cross_ok = receipt_ok and digest_matches(programs, pinned, ('host', 'previous_repair'))
+            receipt_ok = next((row['passed'] for row in results if row['phase'] == 's718-receipt'), False)
+            cross_ok = scripts_unchanged and receipt_ok and digest_matches(programs, pinned, ('host', 'previous_repair'))
             result.update(repair_cross_version='passed' if cross_ok else 'failed',
                           previous_repair_version=PREVIOUS_REPAIR_VERSION)
             result['passed'] = result['passed'] and cross_ok
@@ -737,7 +794,9 @@ def run(args):
         ):
             if f'previous_{kind}' in programs:
                 result[f'previous_{kind}_version'] = old_version
-                if comparison in passed_phases:
+                if not scripts_unchanged:
+                    result[f'{kind}_cross_version'] = 'failed'
+                elif comparison in passed_phases:
                     cross_ok = passed_phases[comparison] and all(stable_programs[name] for name in phase_inputs[comparison])
                     result[f'{kind}_cross_version'] = 'passed' if cross_ok else 'failed'
     if destination is not None:

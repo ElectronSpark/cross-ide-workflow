@@ -79,7 +79,11 @@ class ContinuitySuite(unittest.TestCase):
                                      self.bin / ('workflow-lab' + ext))):
             tag = MARKER if path == self.fixture else b'ordinary'
             path.write_bytes(self.signature + bytes([index]) + tag)
-        for script in (*runner.SCRIPTS, *runner.REPORT_SCRIPTS):
+        for script in (
+            *runner.selected_scripts(continuity=True, recovery=True),
+            *runner.selected_scripts(repair=True),
+            *runner.selected_scripts(replay=True, replay_reports=True),
+        ):
             (self.checks / script).touch()
         self.commands = []
         self.versions = []
@@ -267,7 +271,7 @@ class ContinuitySuite(unittest.TestCase):
         argv = [str(Path(runner.__file__)), str(self.host), str(self.fixture), *map(str, options)]
         with (
             patch.object(sys, 'argv', argv),
-            patch.object(runner, 'checks_directory', return_value=self.checks),
+            patch.object(runner, '__file__', str(self.checks / 's713_backend.py')),
             patch.object(runner.tempfile, 'gettempdir', return_value=str(self.root)),
             patch.object(runner, 'run_phase', side_effect=mock_phase),
             patch.object(runner, 'launch', side_effect=mock_launch),
@@ -363,6 +367,93 @@ class ContinuitySuite(unittest.TestCase):
         result, output, _ = self.cli('--suite', 'continuity')
         self.assertNotEqual(result, 0)
         self.assertFalse(output or self.commands)
+
+    def test_script_replacement_stops_remaining_phases(self):
+        target = self.checks / runner.SCRIPTS[3]
+
+        def replace_script(phase, stdout, stderr):
+            if phase.name == 's712-escalation':
+                replacement = target.with_suffix('.new')
+                replacement.write_text(PRIVATE, encoding='utf-8')
+                replacement.replace(target)
+            return stdout, stderr
+
+        self.alter = replace_script
+        result, output, errors = self.cli('--suite', 'continuity', '--previous', self.previous)
+        self.assertEqual(result, 1)
+        report = json.loads(output)
+        self.assertEqual([phase.name for phase in self.commands], ['s712-escalation'])
+        self.assertFalse(report['passed'])
+        self.assertFalse(report['scripts_unchanged'])
+        self.assertTrue(report['programs_unchanged'])
+        self.assertRegex(report['scripts_sha256'], r'^[a-f0-9]{64}$')
+        self.assertFalse(report['phases'][0]['passed'])
+        self.assertFalse(report['phases'][0]['scripts_unchanged'])
+        self.assertEqual(report['cross_version'], 'failed')
+        self.assertNotIn(str(target), output + errors)
+
+    def test_no_report_replay_ignores_unselected_report_script(self):
+        target = self.checks / runner.REPORT_SCRIPTS[-1]
+
+        def replace_script(phase, stdout, stderr):
+            if phase.name == REPLAY[0]:
+                target.write_text(PRIVATE, encoding='utf-8')
+            return stdout, stderr
+
+        self.alter = replace_script
+        result, output, _ = self.cli('--suite', 'replay', '--previous-replay', self.previous_replay)
+        self.assertEqual(result, 0)
+        report = json.loads(output)
+        self.assertTrue(report['scripts_unchanged'])
+        self.assertTrue(all(phase['scripts_unchanged'] for phase in report['phases']))
+        self.assertEqual(report['replay_cross_version'], 'passed')
+        self.assertEqual(report['report_cross_version'], 'skipped')
+        self.assertEqual(tuple(phase.name for phase in self.commands), REPLAY)
+
+    def test_report_dependency_removal_invalidates_cross_version_evidence(self):
+        self.replay_version = '5.51.0'
+        target = self.checks / 'repair_replay_follow.py'
+
+        def remove_dependency(phase, stdout, stderr):
+            if phase.name == 'replay-start-tests':
+                target.unlink()
+            return stdout, stderr
+
+        self.alter = remove_dependency
+        result, output, errors = self.cli(
+            '--suite', 'replay', '--previous-replay', self.previous_replay,
+            '--previous-report', self.previous_report)
+        self.assertEqual(result, 1)
+        report = json.loads(output)
+        self.assertEqual(tuple(phase.name for phase in self.commands), REPLAY + REPORT[:-1])
+        self.assertEqual(report['replay_cross_version'], 'failed')
+        self.assertEqual(report['report_cross_version'], 'failed')
+        self.assertFalse(report['phases'][-1]['scripts_unchanged'])
+        self.assertNotIn(str(target), errors)
+
+    def test_missing_selected_script_prevents_launch(self):
+        cases = (
+            ('s713', runner.SCRIPTS[3], ()),
+            ('s713', 's76.py', ()),
+            ('continuity', runner.CONTINUITY_SCRIPTS[0], ()),
+            ('recovery', runner.RECOVERY_SCRIPTS[0], ()),
+            ('repair', runner.REPAIR_SCRIPTS[0], ()),
+            ('replay', runner.REPLAY_SCRIPTS[0], ()),
+            ('replay', 's719_plan.py', ()),
+            ('replay', runner.REPORT_SCRIPTS[-1], ('--previous-report', self.previous_report)),
+            ('s713', 's713_backend.py', ()),
+        )
+        for suite, name, extra in cases:
+            with self.subTest(suite=suite, missing=name):
+                target = self.checks / name
+                target.unlink()
+                try:
+                    result, output, errors = self.cli('--suite', suite, *extra)
+                    self.assertEqual(result, 2)
+                    self.assertFalse(output or self.commands or self.versions)
+                    self.assertNotIn(str(target), errors)
+                finally:
+                    target.touch()
 
     def test_lab_requires_complete_ordered_git_evidence(self):
         phase = runner.Phase('s5b', (), ())
@@ -498,7 +589,7 @@ class ContinuitySuite(unittest.TestCase):
             (self.checks / name).touch()
         for name, suite in (
             ('s716_audit.py', 'recovery'), ('s79_trust.py', 'recovery'),
-            ('s4b_web.py', 'continuity'), ('s714_snapshot.py', 'continuity'),
+            ('s4b_web.py', 'backend'), ('s714_snapshot.py', 'continuity'),
             ('verify_snapshot.py', 'continuity'),
         ):
             with self.subTest(missing=name), patch.object(runner, '__file__', str(entry)):
@@ -509,12 +600,16 @@ class ContinuitySuite(unittest.TestCase):
                     pattern = f'Required sibling {suite} check scripts'
                     with self.assertRaisesRegex(ValueError, pattern):
                         runner.checks_directory(continuity=True, recovery=True)
-                    if suite == 'continuity':
+                    if suite != 'recovery':
                         with self.assertRaisesRegex(ValueError, pattern):
                             runner.checks_directory(continuity=True)
                     else:
                         self.assertEqual(runner.checks_directory(continuity=True), self.checks)
-                    self.assertEqual(runner.checks_directory(), self.checks)
+                    if suite == 'backend':
+                        with self.assertRaisesRegex(ValueError, pattern):
+                            runner.checks_directory()
+                    else:
+                        self.assertEqual(runner.checks_directory(), self.checks)
                 finally:
                     path.touch()
 
@@ -527,6 +622,8 @@ class ContinuitySuite(unittest.TestCase):
                  *runner.REPAIR_SUITE_DEPENDENCIES, *runner.REPLAY_SCRIPTS,
                  *runner.REPLAY_DEPENDENCIES)
         omitted = {'s4_mcp.py', 'batch_revision_scan.py'}
+        for name in omitted:
+            (self.checks / name).unlink(missing_ok=True)
         for name in set(files) - omitted:
             (self.checks / name).touch()
         with patch.object(runner, '__file__', str(entry)):
