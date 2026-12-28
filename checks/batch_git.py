@@ -132,6 +132,14 @@ def oid(value):
     return value
 
 
+def check_worktree_path(destination):
+    # Git for Windows 2.42 can create the branch before rejecting a checkout
+    # above 215 UTF-8 bytes, even with core.longpaths. Check before mutation.
+    if os.name == 'nt':
+        require(len(str(destination).encode('utf-8')) <= 215,
+                'Git for Windows worktree destination exceeds 215 UTF-8 bytes; use a shorter path')
+
+
 def provision(source, destination, base, jobs):
     """One new offline copy, with distinct branches that agents can use concurrently."""
     require(source.is_dir() and source.resolve()==source and not destination.exists(), 'fresh lab required')
@@ -140,6 +148,8 @@ def provision(source, destination, base, jobs):
     require(0<len(jobs)<=16 and len(set(jobs))==len(jobs) and
             all(type(j) is int and j>0 for j in jobs), 'distinct jobs')
     oid(base)
+    for job in jobs:
+        check_worktree_path(destination / str(job))
     destination.mkdir()
     repo = destination/'repo'
     git(destination,'clone','--template=','--no-checkout','--no-local','--',str(source),str(repo))
@@ -164,6 +174,7 @@ def probe(repo, base, changes, ids, checker, suite, timeout, deadline=None):
     require(sha(checker.read_bytes())==suite, 'changed suite')
     with tempfile.TemporaryDirectory(prefix='integration-test-') as tmp:
         work = Path(tmp).resolve()/'snapshot'
+        check_worktree_path(work)
         try:
             git(repo,'worktree','add','--detach',str(work),current,deadline=deadline)
             # Only a locally reviewed, pinned checker can choose the test commands.
@@ -455,6 +466,7 @@ def revise(repo, report, pr, destination, *, receipt_id=None):
                     for entry in worktrees.split(b'\0') if entry.startswith(b'worktree ')),
             'revision destination overlaps a worktree')
 
+    check_worktree_path(destination)
     # The original commit is not rebased or force-pushed. Restore the delta with a three-way apply.
     patch=git(repo,'diff','--no-ext-diff','--no-textconv','--binary',base,head,binary=True)
     git(repo,'worktree','add','-b',revision_branch(pr, tip, head),str(destination),tip)
