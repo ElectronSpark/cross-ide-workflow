@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) mod plan;
+pub(super) mod replay;
 
 pub(super) type Entries<'a> = BTreeMap<String, &'a Entry>;
 const LINK_SOURCE: &str = "controller_linked_evidence";

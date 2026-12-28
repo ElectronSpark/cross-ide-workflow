@@ -1097,6 +1097,10 @@ pub(super) fn command(home: &Path, cfg: &Config, db: &SqliteLedger, bytes: &[u8]
                             acceptance_error = Some(reason);
                             return Err(Error::Pending);
                         }
+                        if let Err(reason) = super::batches::before_accept(tx, &s, job)? {
+                            acceptance_error = Some(reason);
+                            return Err(Error::Pending);
+                        }
                     }
                 }
                 if matches!(d.op.as_str(), "accept" | "return") {

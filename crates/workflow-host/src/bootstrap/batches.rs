@@ -5,6 +5,8 @@ use crate::batch::remote::{Binding, Event};
 pub(super) mod pr_inbox;
 mod repair;
 pub(super) use repair::plan::query as repair_plan;
+pub(super) use repair::replay::{KEY as REPLAY_KEY, before_accept, verify as verify_replays};
+use repair::replay::{Observation, Replay};
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -25,6 +27,14 @@ enum Command {
         report_sha256: String,
         binding: Binding,
         reason: String,
+    },
+    ReportReplay {
+        id: String,
+        report_sha256: String,
+        issue: u64,
+        next: String,
+        next_sha256: String,
+        observation: Observation,
     },
     ObservePr {
         binding: String,
@@ -53,19 +63,28 @@ pub(super) fn check_call(bytes: &[u8], body: &Value, pilot: bool) -> R<()> {
         serde_json::from_slice(bytes).map_err(|_| "集成操作格式或字段无效".to_string())?;
     let object = match request.body {
         Command::BindPr { .. } => Some("binding"),
+        Command::ReportReplay { .. } => Some("observation"),
         Command::ObservePr { .. } => Some("event"),
         _ => None,
     };
     if let Some(field) = object {
         if !pilot {
-            return Err("合成 PR 观察仅可在 Pilot 使用".into());
+            return Err(if field == "observation" {
+                "复验回报仅可在 Pilot 使用".into()
+            } else {
+                "合成 PR 观察仅可在 Pilot 使用".into()
+            });
         }
         team::filter::strict(bytes)?;
         if !serde_json::from_slice::<Value>(bytes).is_ok_and(|value| value.is_object())
             || !body.is_object()
             || !body[field].is_object()
         {
-            return Err("合成 PR 观察请求及收件字段必须为对象".into());
+            return Err(if field == "observation" {
+                "复验回报请求及观察字段必须为对象".into()
+            } else {
+                "合成 PR 观察请求及收件字段必须为对象".into()
+            });
         }
     }
     Ok(())
@@ -89,6 +108,7 @@ fn card(entry: &Entry) -> Result<Value, Error> {
 pub(super) fn view(tx: &dyn Tx, s: &Office) -> Result<Value, Error> {
     let entries = load(tx)?;
     let repairs = repair::projections(tx, s, &entries)?;
+    let replays = repair::replay::projections(tx, s, &entries)?;
     let mut observations = pr_inbox::projections(tx, s, &entries)?;
     let mut seen = std::collections::BTreeSet::new();
     let mut out = vec![];
@@ -114,6 +134,9 @@ pub(super) fn view(tx: &dyn Tx, s: &Office) -> Result<Value, Error> {
         if let Some(link) = repairs.get(&r.id()) {
             projected["repair"] = link.clone();
         }
+        if let Some(replay) = replays.get(&r.id()) {
+            projected["replay"] = replay.clone();
+        }
         if let Some(rows) = observations.remove(&r.id()) {
             projected["pr_observations"] = Value::Array(rows);
         }
@@ -138,6 +161,25 @@ pub(super) fn apply(tx: &mut dyn Tx, s: &mut Office, b: &Value) -> Result<R<Valu
             binding,
             reason,
         } => pr_inbox::bind(tx, s, id, report_sha256, binding, &reason),
+        Command::ReportReplay {
+            id,
+            report_sha256,
+            issue,
+            next,
+            next_sha256,
+            observation,
+        } => repair::replay::apply(
+            tx,
+            s,
+            Replay {
+                id,
+                report_sha256,
+                issue,
+                next,
+                next_sha256,
+                observation,
+            },
+        ),
         Command::ObservePr { binding, event } => pr_inbox::observe(tx, s, &binding, event),
     }
 }

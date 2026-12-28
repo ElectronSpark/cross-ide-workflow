@@ -34,7 +34,7 @@ mod web;
 mod workflow;
 
 const PROJECT: &str = "workflow-35";
-const BUILD: &str = "5.50.0";
+const BUILD: &str = "5.51.0";
 const ORDER_FLOOR: &[u8] = b"1+order";
 // Resource layout 1 with a reader requirement. A 5.25 reader would silently
 // discard a seat withdrawal and could permit an obsolete decision to pass.
@@ -200,6 +200,12 @@ fn reader_features(tx: &dyn Tx, trust: bool, delivery: bool, stages: bool) -> Re
         }
         features.push("batch-repairs-v1");
     }
+    if tx.get("office", batches::REPLAY_KEY)?.is_some() {
+        if !features.contains(&"batch-repairs-v1") {
+            return Err(Error::InvalidData);
+        }
+        features.push("batch-replay-reports-v1");
+    }
     if let Some(version) = tx.get("office", batches::pr_inbox::KEY)? {
         if version != b"1" || !features.contains(&"batches-v1") {
             return Err(Error::InvalidData);
@@ -316,6 +322,7 @@ impl Office {
         if state.has_order() != (floor.as_deref() == Some(ORDER_FLOOR)) || !state.check_orders() {
             return Err(Error::InvalidData);
         }
+        batches::verify_replays(tx, &state)?;
         Ok(state)
     }
     fn put(&mut self, tx: &mut dyn Tx) -> Result<(), Error> {
