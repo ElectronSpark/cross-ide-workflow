@@ -28,6 +28,7 @@ REPAIR = ('batch-resume-pilot', 'batch-resume-tests', 'repair-receipt-tests',
           's718-receipt', 's718-parallel', 's719-plan', 'repair-binding',
           'revision-inspection', 'repair-handoff-tests', 's719-handoff')
 REPLAY = ('s720-packet', 's720-replay', 's720-resume')
+REPORT = ('s722-replay', 's722-dispute')
 MARKER = b'WORKFLOW_S7_SYNTHETIC_EXECUTOR_ONLY_V1'
 PRIVATE = 'private-child-output-must-not-leak'
 OLD_VERSION = '5.45.0'
@@ -47,6 +48,7 @@ class ContinuitySuite(unittest.TestCase):
         (self.bin / 'old-pr').mkdir()
         (self.bin / 'old-repair').mkdir()
         (self.bin / 'old-replay').mkdir()
+        (self.bin / 'old-report').mkdir()
         self.checks = self.root / 'checkout' / 'checks'
         self.checks.mkdir(parents=True)
         ext = '.exe' if os.name == 'nt' else ''
@@ -56,14 +58,16 @@ class ContinuitySuite(unittest.TestCase):
         self.previous_pr = self.bin / 'old-pr' / ('workflow' + ext)
         self.previous_repair = self.bin / 'old-repair' / ('workflow' + ext)
         self.previous_replay = self.bin / 'old-replay' / ('workflow' + ext)
+        self.previous_report = self.bin / 'old-report' / ('workflow' + ext)
+        self.report_version = '5.50.0'
         self.signature = b'MZ\0\0' if ext else b'\x7fELF'
         for index, path in enumerate((self.host, self.fixture, self.previous, self.previous_pr, self.previous_repair,
-                                     self.previous_replay,
+                                     self.previous_replay, self.previous_report,
                                      self.bin / ('workflow-batch' + ext),
                                      self.bin / ('workflow-lab' + ext))):
             tag = MARKER if path == self.fixture else b'ordinary'
             path.write_bytes(self.signature + bytes([index]) + tag)
-        for script in runner.SCRIPTS:
+        for script in (*runner.SCRIPTS, *runner.REPORT_SCRIPTS):
             (self.checks / script).touch()
         self.commands = []
         self.versions = []
@@ -97,6 +101,14 @@ class ContinuitySuite(unittest.TestCase):
             return '\n'.join(lines) + '\n', ''
         results = {
             's720-replay': ['PASS Pilot replay: isolated revision, divergence, restart and no dispatch'],
+            's722-replay': [
+                'PASS Pilot replay report: unresolved, matched, divergent, restart and no dispatch',
+                'PASS replay report boundaries: selfhost refusal and 5.50.0 offline reader rejection',
+            ],
+            's722-dispute': [
+                f'PASS S7.22b {self.replay_version}: unresolved and different block acceptance, '
+                'matched permits explicit acceptance',
+            ],
             's720-resume': ['PASS Pilot replay receipt: lost final read, cold history and no rerun'],
             's718-parallel': [
                 'S7.18b 通过 · 同岗双故障分别查效，原查无未重发，两池分步恢复，无派发',
@@ -194,7 +206,8 @@ class ContinuitySuite(unittest.TestCase):
                 executable = Path(command[0])
                 self.versions.append(executable)
                 version = {self.previous: OLD_VERSION, self.previous_pr: OLD_PR_VERSION,
-                           self.previous_repair: OLD_REPAIR_VERSION, self.previous_replay: NEW_VERSION}.get(
+                           self.previous_repair: OLD_REPAIR_VERSION, self.previous_replay: NEW_VERSION,
+                           self.previous_report: self.report_version}.get(
                     executable, self.replay_version if replay else NEW_VERSION)
                 if self.mode == 'wrong-previous-replay' and executable == self.previous_replay:
                     version = OLD_REPAIR_VERSION
@@ -211,7 +224,7 @@ class ContinuitySuite(unittest.TestCase):
             good_stdout, good_stderr = self.produce(self.current)
             if self.alter:
                 good_stdout, good_stderr = self.alter(self.current, good_stdout, good_stderr)
-            if self.current.name in REPLAY:
+            if self.current.name in (*REPLAY, *REPORT):
                 return int(self.current.name == self.exit_fail), good_stdout, good_stderr
             if self.current.name in (*REPAIR[-3:], *RECOVERY[-3:]):
                 return 0, good_stdout, good_stderr
@@ -915,6 +928,80 @@ class ContinuitySuite(unittest.TestCase):
         self.assertFalse(summary['programs_unchanged'])
         self.assertEqual([phase.name for phase in self.commands], ['s720-packet'])
 
+
+
+    def test_replay_report_has_independent_baseline_and_terminal_evidence(self):
+        self.replay_version = '5.51.0'
+        result, output, _ = self.cli('--suite', 'replay', '--previous-report', self.previous_report,
+                                     '--previous-replay', self.previous_replay)
+        self.assertEqual(result, 0)
+        self.assertEqual(tuple(phase.name for phase in self.commands), REPLAY + REPORT)
+        self.assertIn(self.previous_report, self.versions)
+        self.assertIn(self.previous_replay, self.versions)
+        report, dispute = self.commands[-2:]
+        self.assertIn(self.previous_report, report.command)
+        self.assertNotIn(self.previous_report, dispute.command)
+        self.assertNotIn(self.previous_report, self.commands[0].command)
+        summary = json.loads(output)
+        self.assertEqual(summary['report_cross_version'], 'passed')
+        self.assertEqual(summary['replay_cross_version'], 'passed')
+
+    def test_report_baseline_rejects_old_host_wrong_version_and_alias(self):
+        for host_version, baseline_version, baseline, suite in (
+            ('5.50.0', '5.50.0', self.previous_report, 'replay'),
+            ('5.51.0', '5.49.0', self.previous_report, 'replay'),
+            ('5.51.0', '5.50.0', self.host, 'replay'),
+            ('5.51.0', '5.50.0', 'relative/workflow', 'replay'),
+            ('5.51.0', '5.50.0', self.previous_report, 'repair'),
+        ):
+            with self.subTest(host_version=host_version, baseline_version=baseline_version, suite=suite):
+                self.replay_version, self.report_version = host_version, baseline_version
+                result, _, _ = self.cli('--suite', suite, '--previous-report', baseline)
+                self.assertEqual(result, 2)
+                self.assertEqual(self.commands, [])
+        self.replay_version, self.report_version = '5.51.0', '5.50.0'
+        self.previous_report.write_bytes(self.host.read_bytes())
+        result, _, _ = self.cli('--suite', 'replay', '--previous-report', self.previous_report)
+        self.assertEqual(result, 2)
+        self.assertEqual(self.commands, [])
+
+    def test_replay_report_rejects_extra_output_and_baseline_drift_before_dispute(self):
+        self.replay_version = '5.51.0'
+        original = self.previous_report.read_bytes()
+        for damaged in ('duplicate', 'stderr', 'baseline'):
+            with self.subTest(damaged=damaged):
+                self.commands.clear()
+                self.previous_report.write_bytes(original)
+
+                def alter(phase, stdout, stderr):
+                    if phase.name != 's722-replay':
+                        return stdout, stderr
+                    if damaged == 'duplicate':
+                        return stdout + stdout.splitlines()[-1] + '\n', stderr
+                    if damaged == 'stderr':
+                        return stdout, PRIVATE + '\n'
+                    self.previous_report.write_bytes(original + b'changed')
+                    return stdout, stderr
+
+                self.alter = alter
+                result, output, _ = self.cli('--suite', 'replay', '--previous-report', self.previous_report)
+                self.assertEqual(result, 1)
+                self.assertEqual(json.loads(output)['report_cross_version'], 'failed')
+                self.assertEqual(tuple(phase.name for phase in self.commands), REPLAY + REPORT[:1])
+
+    def test_report_status_is_independent_of_dispute_and_skips_after_prior_failure(self):
+        self.replay_version = '5.51.0'
+        self.exit_fail = 's722-dispute'
+        result, output, _ = self.cli('--suite', 'replay', '--previous-report', self.previous_report)
+        self.assertEqual(result, 1)
+        self.assertEqual(json.loads(output)['report_cross_version'], 'passed')
+        self.assertEqual(tuple(phase.name for phase in self.commands), REPLAY + REPORT)
+        self.commands.clear()
+        self.exit_fail = 's720-replay'
+        result, output, _ = self.cli('--suite', 'replay', '--previous-report', self.previous_report)
+        self.assertEqual(result, 1)
+        self.assertNotEqual(json.loads(output)['report_cross_version'], 'passed')
+        self.assertEqual(tuple(phase.name for phase in self.commands), REPLAY[:2])
 
 
 if __name__ == '__main__':

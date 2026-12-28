@@ -32,8 +32,11 @@ REPAIR_SCRIPTS = ('test_repair_receipt.py', 's718_receipt.py', 's718_parallel.py
 REPAIR_DEPENDENCIES = ('batch_revision_scan.py', 'repair_handoff.py', 'batch_git.py')
 REPLAY_SCRIPTS = ('s720_packet.py', 's720_replay.py', 's720_resume.py')
 REPLAY_DEPENDENCIES = (*REPAIR_DEPENDENCIES, 'repair_replay.py', 'repair_replay_receipt.py', 's719_handoff.py')
+REPORT_SCRIPTS = ('s722_replay.py', 's722_dispute.py')
+REPORT_DEPENDENCIES = ('s712_escalation.py', 'test_revision_inspection.py')
 PREVIOUS_REPAIR_VERSION = '5.47.0'
 PREVIOUS_REPLAY_VERSION = '5.49.0'
+PREVIOUS_REPORT_VERSION = '5.50.0'
 PREVIOUS_VERSION = '5.45.0'
 PREVIOUS_PR_VERSION = '5.46.0'
 SYSTEM_ENV = {'PATH', 'SYSTEMROOT', 'WINDIR', 'SYSTEMDRIVE', 'COMSPEC', 'PATHEXT',
@@ -90,13 +93,15 @@ def digest_matches(programs, pinned, names):
         return False
 
 
-def checks_directory(continuity=False, recovery=False, repair=False, replay=False):
+def checks_directory(continuity=False, recovery=False, repair=False, replay=False, replay_reports=False):
     checks = Path(__file__).resolve(strict=True).parent
     scripts = SCRIPTS
     if repair:
         scripts = (*SCRIPTS[1:3], *REPAIR_SCRIPTS, *REPAIR_DEPENDENCIES)
     if replay:
         scripts = (*REPLAY_SCRIPTS, *REPLAY_DEPENDENCIES)
+    if replay_reports:
+        scripts += (*REPORT_SCRIPTS, *REPORT_DEPENDENCIES)
     require(all((checks / script).is_file() for script in scripts), 'Required sibling backend check scripts are unavailable')
     if continuity:
         require(all((checks / script).is_file() for script in CONTINUITY_SCRIPTS),
@@ -424,7 +429,7 @@ def replay_phases(checks, programs, version):
         packet_inputs += ('previous_replay',)
         labels += ('baseline',)
     packet = tuple(f'S7.20a {label} 通过 · 独立 Pilot/自托管边界，无派发' for label in labels)
-    return (
+    selected = (
         Phase('s720-packet', (*python, checks / REPLAY_SCRIPTS[0], *common, *baseline),
               packet_inputs, markers=packet, exact_markers=True, timeout=600),
         Phase('s720-replay', (*python, checks / REPLAY_SCRIPTS[1], *common), inputs,
@@ -434,6 +439,19 @@ def replay_phases(checks, programs, version):
               markers=('PASS Pilot replay receipt: lost final read, cold history and no rerun',),
               exact_markers=True, timeout=600),
     )
+    if 'previous_report' in programs:
+        selected += (
+            Phase('s722-replay', (*python, checks / REPORT_SCRIPTS[0], *common,
+                                  '--baseline', programs['previous_report']), (*inputs, 'previous_report'),
+                  markers=(
+                      'PASS Pilot replay report: unresolved, matched, divergent, restart and no dispatch',
+                      'PASS replay report boundaries: selfhost refusal and 5.50.0 offline reader rejection',
+                  ), exact_markers=True, timeout=600),
+            Phase('s722-dispute', (*python, checks / REPORT_SCRIPTS[1], *common), inputs,
+                  markers=(f'PASS S7.22b {version}: unresolved and different block acceptance, '
+                           'matched permits explicit acceptance',), exact_markers=True, timeout=600),
+        )
+    return selected
 
 
 def run_phase(phase, directory, programs, pinned):
@@ -496,6 +514,7 @@ def run(args):
     continuity = suite in ('continuity', 'recovery')
     previous_repair = getattr(args, 'previous_repair', None)
     previous_replay = getattr(args, 'previous_replay', None)
+    previous_report = getattr(args, 'previous_report', None)
     previous_pr = getattr(args, 'previous_pr', None)
     previous = getattr(args, 'previous', None)
     if previous is not None:
@@ -509,7 +528,10 @@ def run(args):
     if previous_replay is not None:
         require(replay and previous_replay.is_absolute(),
                 '--previous-replay requires replay and an absolute path')
-    checks = checks_directory(continuity, recovery, repair, replay)
+    if previous_report is not None:
+        require(replay and previous_report.is_absolute(),
+                '--previous-report requires replay and an absolute path')
+    checks = checks_directory(continuity, recovery, repair, replay, replay_reports=previous_report is not None)
     host = isolated(args.host)
     expected = 'workflow.exe' if os.name == 'nt' else 'workflow'
     require(host.name.casefold() == expected, 'Specify the prebuilt workflow executable')
@@ -530,10 +552,14 @@ def run(args):
     if previous_replay is not None:
         programs['previous_replay'] = isolated(previous_replay)
         require(programs['previous_replay'] != host, 'Specify a distinct trusted 5.49.0 replay host')
+    if previous_report is not None:
+        programs['previous_report'] = isolated(previous_report)
+        require(programs['previous_report'] not in (host, programs.get('previous_replay')),
+                'Specify a distinct trusted 5.50.0 report host')
     pinned = {name: binary(path, synthetic=name == 'fixture') for name, path in programs.items()}
     require(len(set(pinned.values())) == len(programs),
             'Supply distinct compiled executables including the previous host' if any(
-                item is not None for item in (previous, previous_pr, previous_repair, previous_replay))
+                item is not None for item in (previous, previous_pr, previous_repair, previous_replay, previous_report))
             else ('Supply distinct compiled repair executables' if repair
                   else 'Supply distinct compiled replay executables' if replay
                   else 'Supply four different compiled executables'))
@@ -548,7 +574,10 @@ def run(args):
         version = read_version(host, root, strict=True) if replay else read_version(host, root)
         require(version is not None, 'Could not read the local host version')
         if replay:
-            require(tuple(map(int, version.split('.'))) >= (5, 50, 0), 'Replay requires host version 5.50.0 or later')
+            numbers = tuple(map(int, version.split('.')))
+            require(numbers >= (5, 50, 0), 'Replay requires host version 5.50.0 or later')
+            if previous_report is not None:
+                require(numbers >= (5, 51, 0), 'Replay reports require host version 5.51.0 or later')
             require(digest_matches(programs, pinned, ('host',)), 'Candidate host changed during the version check')
             phases_to_run = replay_phases(checks, programs, version)
         else:
@@ -573,13 +602,15 @@ def run(args):
                     'Previous repair host must report version 5.47.0')
             require(digest_matches(programs, pinned, ('previous_repair',)),
                     'Previous repair host changed during the version check')
-        if 'previous_replay' in programs:
-            require(digest_matches(programs, pinned, ('previous_replay',)),
-                    'Previous replay host changed before the version check')
-            require(read_version(programs['previous_replay'], root, strict=True) == PREVIOUS_REPLAY_VERSION,
-                    'Previous replay host must report version 5.49.0')
-            require(digest_matches(programs, pinned, ('previous_replay',)),
-                    'Previous replay host changed during the version check')
+        for previous_kind, expected_version in (('replay', PREVIOUS_REPLAY_VERSION), ('report', PREVIOUS_REPORT_VERSION)):
+            baseline = f'previous_{previous_kind}'
+            if baseline in programs:
+                require(digest_matches(programs, pinned, (baseline,)),
+                        f'Previous {previous_kind} host changed before the version check')
+                require(read_version(programs[baseline], root, strict=True) == expected_version,
+                        f'Previous {previous_kind} host must report version {expected_version}')
+                require(digest_matches(programs, pinned, (baseline,)),
+                        f'Previous {previous_kind} host changed during the version check')
         if continuity:
             phases_to_run += continuity_phases(checks, programs, pinned, version)
         if recovery:
@@ -603,7 +634,11 @@ def run(args):
                     print(f'{progress} {outcome} in {elapsed:.3f}s', file=sys.stderr, flush=True)
             if replay and not row['passed']:
                 break
-        stable = digest_matches(programs, pinned, programs)
+        if replay:
+            stable_programs = {name: digest_matches(programs, pinned, (name,)) for name in programs}
+            stable = all(stable_programs.values())
+        else:
+            stable = digest_matches(programs, pinned, programs)
     if not stable:
         print('program digest changed by the end of acceptance', file=sys.stderr, flush=True)
     result = {'version':version, 'sha256':pinned, 'phases':results, 'programs_unchanged':stable,
@@ -632,11 +667,18 @@ def run(args):
                           previous_repair_version=PREVIOUS_REPAIR_VERSION)
             result['passed'] = result['passed'] and cross_ok
     if replay:
-        result.update(suite='replay', replay_cross_version='skipped')
-        if 'previous_replay' in programs:
-            packet_ok = results[0]['passed'] and stable
-            result.update(replay_cross_version='passed' if packet_ok else 'failed',
-                          previous_replay_version=PREVIOUS_REPLAY_VERSION)
+        result.update(suite='replay', replay_cross_version='skipped', report_cross_version='skipped')
+        passed_phases = {row['phase']: row['passed'] for row in results}
+        phase_inputs = {phase.name: phase.inputs for phase in phases_to_run}
+        for kind, comparison, old_version in (
+            ('replay', 's720-packet', PREVIOUS_REPLAY_VERSION),
+            ('report', 's722-replay', PREVIOUS_REPORT_VERSION),
+        ):
+            if f'previous_{kind}' in programs:
+                result[f'previous_{kind}_version'] = old_version
+                if comparison in passed_phases:
+                    cross_ok = passed_phases[comparison] and all(stable_programs[name] for name in phase_inputs[comparison])
+                    result[f'{kind}_cross_version'] = 'passed' if cross_ok else 'failed'
     if destination is not None:
         with report_destination(destination, checks).open('x', encoding='ascii', newline='\n') as report:
             json.dump(result, report, ensure_ascii=True, indent=2)
@@ -657,6 +699,8 @@ def main():
                         help='absolute path to a trusted 5.47.0 host for repair checks')
     parser.add_argument('--previous-replay', type=Path,
                         help='absolute path to a trusted 5.49.0 host for replay checks')
+    parser.add_argument('--previous-report', type=Path,
+                        help='absolute path to a trusted 5.50.0 host to add the replay report and dispute checks')
     args = parser.parse_args()
     try:
         return run(args)
