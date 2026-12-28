@@ -352,8 +352,12 @@ pub(super) fn run(
         return Err("制作许可不匹配或已过期".into());
     }
     let h = if cfg.mode == "pilot" {
-        if dir.parent().and_then(Path::parent).is_some_and(|home|home.join("cost-exhausted").is_file()){
-            return save_exhaustion(dir,t);
+        if dir
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(|home| home.join("cost-exhausted").is_file())
+        {
+            return save_exhaustion(dir, t);
         }
         Handoff {
             operation: t.operation.clone(),
