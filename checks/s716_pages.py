@@ -191,6 +191,37 @@ def reject_supplied(read, originals):
     raise AssertionError('unexpected page was accepted')
 
 
+def pending_window(cases):
+    accepted, = (original for original, _, decision, _ in cases if decision is True)
+    repo, delivery = ids(accepted)
+    assert delivery > 100 + PAGE_SIZE
+    synthetic = []
+    for number in range(100, 100 + PAGE_SIZE):
+        body = dict(accepted['body'], event=dict(accepted['body']['event'], repo_id=repo, delivery=number))
+        synthetic.append((dict(accepted, request=str(uuid4()), body=body), 'pending', None, 'unverified'))
+    return [*synthetic, (accepted, 'pending', True, 'matched')]
+
+
+def window_reader(directory, *, cursor=None):
+    def read(originals, query):
+        originals_by_id = {ids(original): original for original in originals}
+        expected_ids = list(originals_by_id)
+        loaded = []
+
+        def load_original(repo_id, delivery):
+            identity = repo_id, delivery
+            assert identity == expected_ids[len(loaded)]
+            loaded.append(identity)
+            return originals_by_id[identity]
+
+        result = pr_receipt.sweep_window(directory, INSTANCE, load_original=load_original,
+                                         query=query, cursor=cursor)
+        assert loaded == expected_ids
+        return result
+
+    return read
+
+
 def exercise(p, engine, root, version, host_digest):
     repo, proof, binding, key, opened, _ = setup(p, engine, root)
     batch = proof['id']
@@ -260,6 +291,23 @@ def exercise(p, engine, root, version, host_digest):
     assert progress_file.read_bytes() == saved_progress and progress_file.stat().st_mtime_ns == saved_mtime
     assert ledger(p, batch) == before and read_files(directory) == file_before
 
+    window = root / 'synthetic-pending-window'
+    window_cases = pending_window(cases)
+    window_first, window_last = window_cases[:PAGE_SIZE], window_cases[PAGE_SIZE:]
+    window_originals = pr_receipt.wire([case[0] for case in window_cases])
+    write_checkpoint(window, window_cases)
+    window_before = read_files(window)
+    initial_window = query_cases(p, window_first, window_reader(window))
+    window_cursor = initial_window['next_cursor']
+    assert window_cursor is not None
+    assert same_json_value(initial_window, dict(
+        summary=dict(total=33, confirmed=0, rejected=0, pending=33, pending_ids=page_ids(window_cases)),
+        missing=[], next_cursor=window_cursor,
+    ))
+    window_cursor_bytes = pr_receipt.wire(window_cursor)
+    assert read_files(window) == window_before
+    assert ledger(p, batch) == before and snapshot(repo, root / 'source') == git_before
+
     stopped = p.p
     p.action('stop')
     assert stopped.wait(15) == 0
@@ -309,6 +357,24 @@ def exercise(p, engine, root, version, host_digest):
 
     assert pr_audit.resume(directory, INSTANCE, completed) is None
     assert progress_file.read_bytes() == saved_progress and progress_file.stat().st_mtime_ns == saved_mtime
+    assert read_files(window) == window_before
+    restored_cursor = json.loads(window_cursor_bytes)
+    completed_window = query_cases(p, window_last, window_reader(window, cursor=restored_cursor))
+    assert same_json_value(completed_window, dict(
+        summary=dict(total=33, confirmed=1, rejected=0, pending=32, pending_ids=page_ids(window_first)),
+        missing=[], next_cursor=None,
+    ))
+    expected_window = json.loads(window_before[pr_receipt.CHECKPOINT][0])
+    final_original = window_last[0][0]
+    final_repo, final_delivery = ids(final_original)
+    expected_window['receipts'][f'{final_repo}/{final_delivery}']['state'] = 'confirmed'
+    window_after = read_files(window)
+    assert window_after.keys() == window_before.keys()
+    assert window_after[pr_receipt.LOCK] == window_before[pr_receipt.LOCK]
+    assert same_json_value(json.loads(window_after[pr_receipt.CHECKPOINT][0]), expected_window)
+    assert pr_receipt.summary(window, INSTANCE) == completed_window['summary']
+    assert pr_receipt.wire([case[0] for case in window_cases]) == window_originals
+    assert pr_receipt.wire(restored_cursor) == window_cursor_bytes
     assert ledger(p, batch) == cold and projections(p, batch)[key] == card
     assert read_files(directory) == file_before and pr_receipt.wire([case[0] for case in cases]) == originals_before
     assert snapshot(repo, root / 'source') == git_before
@@ -341,9 +407,9 @@ def main():
             if trace.tb_frame.f_code.co_filename == __file__:
                 line = trace.tb_lineno
             trace = trace.tb_next
-        print(f'S7.16o 失败 · 第 {line} 行', file=sys.stderr)
+        print(f'S7.16p 失败 · 第 {line} 行', file=sys.stderr)
         return 1
-    print('S7.16o 通过 · 首批落盘后中断，冷启仅查末条，核齐 33 条并保留冲突，无重发')
+    print('S7.16p 通过 · 分页落盘冷启保留冲突，未决窗口先查 32 条，冷启只确认末条，无重发')
     return 0
 
 

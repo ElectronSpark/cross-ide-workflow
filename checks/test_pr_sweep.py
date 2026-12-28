@@ -255,5 +255,110 @@ class ReceiptSweepTests(unittest.TestCase):
         self.assertEqual(self.checkpoint.read_bytes(), replacement)
 
 
+    def test_windows_skip_a_missing_prefix_and_hold_the_round_upper_bound(self):
+        records = [original(i) for i in range(1, 33)]
+        final = original(1, request_id=70, repo_id=900)
+        self.seed(final, *reversed(records))
+        load = Mock(return_value=None)
+        query = Mock()
+        first = pr_receipt.sweep_window(self.directory, INSTANCE, load_original=load, query=query)
+        self.assertEqual(load.call_args_list, [call(808, i) for i in range(1, 33)])
+        self.assertEqual(first['missing'], [dict(repo_id=808, delivery=i) for i in range(1, 33)])
+        self.assertEqual(first['summary']['pending'], 33)
+        query.assert_not_called()
+        cursor = json.loads(pr_receipt.wire(first['next_cursor']))
+
+        late = original(2, request_id=71, repo_id=900)
+        self.seed(late)
+        load.reset_mock(return_value=True)
+        load.return_value = final
+        query.return_value = query_result(final, True)
+        second = pr_receipt.sweep_window(
+            self.directory, INSTANCE, load_original=load, query=query, cursor=cursor)
+        load.assert_called_once_with(900, 1)
+        query.assert_called_once_with(query_call(final).args[0])
+        self.assertEqual(second['summary']['confirmed'], 1)
+        self.assertIn(dict(repo_id=900, delivery=2), second['summary']['pending_ids'])
+        self.assertEqual(second['missing'], [])
+        self.assertIsNone(second['next_cursor'])
+
+    def test_window_rejects_wrong_instance_keys_and_changed_immutable_anchor(self):
+        records = [original(i) for i in range(1, 34)]
+        self.seed(*records)
+        load = Mock(return_value=None)
+        query = Mock()
+        first = pr_receipt.sweep_window(self.directory, INSTANCE, load_original=load, query=query)
+        cursor = first['next_cursor']
+        load.reset_mock()
+        for instance, altered in [
+            ('another-instance', cursor), (INSTANCE, dict(cursor, last=[808, True])),
+            (INSTANCE, dict(cursor, last=[808, 31])), (INSTANCE, dict(cursor, upper=[808, 34])),
+            (INSTANCE, dict(cursor, extra=True)),
+        ]:
+            with self.subTest(instance=instance, cursor=altered), self.assertRaises(ValueError):
+                pr_receipt.sweep_window(
+                    self.directory, instance, load_original=load, query=query, cursor=altered)
+        data = json.loads(self.checkpoint.read_bytes())
+        data['receipts']['808/32']['envelope_sha256'] = '0' * 64
+        changed = pr_receipt.wire(data)
+        self.checkpoint.write_bytes(changed)
+        with self.assertRaises(ValueError):
+            pr_receipt.sweep_window(
+                self.directory, INSTANCE, load_original=load, query=query, cursor=cursor)
+        load.assert_not_called()
+        query.assert_not_called()
+        self.assertEqual(self.checkpoint.read_bytes(), changed)
+
+    def test_window_verifies_all_loaded_originals_before_starting_queries(self):
+        first, second = original(1), original(2)
+        self.seed(first, second)
+        before = self.checkpoint.read_bytes()
+        for invalid in (first, original(3), dict(second, expected=8)):
+            with self.subTest(invalid=invalid):
+                load, query = Mock(side_effect=[first, invalid]), Mock()
+                with self.assertRaises(ValueError):
+                    pr_receipt.sweep_window(self.directory, INSTANCE, load_original=load, query=query)
+                query.assert_not_called()
+                self.assertEqual(self.checkpoint.read_bytes(), before)
+
+    def test_window_preserves_external_drift_during_load_and_stops(self):
+        first, second, third = (original(i) for i in range(1, 4))
+        self.seed(first, second, third)
+        data = json.loads(self.checkpoint.read_bytes())
+        data['receipts']['808/3']['state'] = 'rejected'
+        changed = pr_receipt.wire(data)
+
+        def drift(_, delivery):
+            if delivery == 1:
+                return first
+            self.checkpoint.write_bytes(changed)
+            return second
+
+        load, query = Mock(side_effect=drift), Mock()
+        with self.assertRaises(ValueError):
+            pr_receipt.sweep_window(self.directory, INSTANCE, load_original=load, query=query)
+        self.assertEqual(load.call_args_list, [call(808, 1), call(808, 2)])
+        query.assert_not_called()
+        self.assertEqual(self.checkpoint.read_bytes(), changed)
+
+    def test_window_preserves_written_results_after_query_failure(self):
+        first, second, third = (original(i) for i in range(1, 4))
+        self.seed(first, second, third)
+        load = Mock(side_effect=lambda _, delivery: original(delivery))
+        query = Mock(side_effect=[query_result(first, True), RuntimeError('interrupted')])
+        with self.assertRaises(RuntimeError):
+            pr_receipt.sweep_window(self.directory, INSTANCE, load_original=load, query=query)
+        self.assertEqual(query.call_args_list, [query_call(first), query_call(second)])
+        load.reset_mock()
+        query = Mock(side_effect=[query_result(second, False), query_result(third, None)])
+        result = pr_receipt.sweep_window(self.directory, INSTANCE, load_original=load, query=query)
+        self.assertEqual(load.call_args_list, [call(808, 2), call(808, 3)])
+        self.assertEqual(result, dict(
+            summary=dict(total=3, confirmed=1, rejected=1, pending=1,
+                         pending_ids=[dict(repo_id=808, delivery=3)]),
+            missing=[], next_cursor=None,
+        ))
+
+
 if __name__ == '__main__':
     unittest.main()

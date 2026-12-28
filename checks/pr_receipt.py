@@ -490,35 +490,112 @@ def summary(directory, instance):
         return disposition(data['receipts'])
 
 
+def _verify_sweep_original(rows, original, *, expected=None):
+    encoded = envelope(original)
+    frozen = json.loads(encoded)
+    event = frozen['body']['event']
+    key = f"{event['repo_id']}/{event['delivery']}"
+    row = rows.get(key)
+    if (row is None or (expected is not None and key != expected)
+            or row['request'] != frozen['request']
+            or row['envelope_sha256'] != sha256(encoded).hexdigest()):
+        raise ReceiptConflict('sweep originals do not match the checkpoint')
+    return key, frozen
+
+
+def _sweep_locked(path, read, data, verified, query):
+    rows = data['receipts']
+    reserve_terminal_space(data, sum(rows[key]['state'] == 'pending' for key in verified))
+    for key, frozen in verified.items():
+        row = rows[key]
+        if row['state'] != 'pending':
+            continue
+        expected_request = row['request']
+        lookup = dict(area='receipt_query', body=json.loads(wire(frozen)))
+        try:
+            status, response = invoke(query, lookup)
+        finally:
+            _require_unchanged(read, data)
+        state = queried(status, response, expected_request)
+        if state != 'pending':
+            row['state'] = state
+            atomic_json(path, data)
+    return disposition(rows)
+
+
 def sweep(directory, instance, originals, *, query):
     """Check each supplied pending original once. Only the caller retains original envelopes."""
     require(type(originals) in (list, tuple) and 1 <= len(originals) <= 32 and callable(query),
             'sweep requires 1 to 32 original envelopes and one query callback')
     with _checkpoint_reader(directory, instance) as (path, read):
         data = read()
-        rows = data['receipts']
         verified = {}
         for original in originals:
-            encoded = envelope(original)
-            frozen = json.loads(encoded)
-            event = frozen['body']['event']
-            key = f"{event['repo_id']}/{event['delivery']}"
-            row = rows.get(key)
-            if (key in verified or row is None or row['request'] != frozen['request']
-                    or row['envelope_sha256'] != sha256(encoded).hexdigest()):
+            key, frozen = _verify_sweep_original(data['receipts'], original)
+            if key in verified:
                 raise ReceiptConflict('sweep originals do not match the checkpoint')
             verified[key] = frozen
-        reserve_terminal_space(data, sum(rows[key]['state'] == 'pending' for key in verified))
-        for key, frozen in verified.items():
-            row = rows[key]
-            if row['state'] != 'pending':
-                continue
-            expected_request = row['request']
-            lookup = dict(area='receipt_query', body=json.loads(wire(frozen)))
-            status, response = invoke(query, lookup)
-            _require_unchanged(read, data)
-            state = queried(status, response, expected_request)
-            if state != 'pending':
-                row['state'] = state
-                atomic_json(path, data)
-        return disposition(rows)
+        return _sweep_locked(path, read, data, verified, query)
+
+
+def _window_key(pair):
+    return f'{pair[0]}/{pair[1]}'
+
+
+def _window_cursor(data, last, upper):
+    rows = data['receipts']
+    anchors = [rows.get(_window_key(pair)) for pair in (last, upper)]
+    require(all(row is not None for row in anchors), 'PR sweep cursor anchor is missing')
+    instance = data['instance_sha256']
+    proof = wire([instance, last, upper, [
+        [row['request'], row['envelope_sha256']] for row in anchors
+    ]])
+    return dict(instance_sha256=instance, last=list(last), upper=list(upper),
+                anchors_sha256=sha256(proof).hexdigest())
+
+
+def _window_pair(value):
+    require(type(value) is list and len(value) == 2 and all(map(positive, value)),
+            'invalid PR sweep cursor key')
+    return tuple(value)
+
+
+def sweep_window(directory, instance, *, load_original, query, cursor=None):
+    """Query one bounded window of pending originals.
+
+    Keep and resume the returned cursor as trusted caller state. It bounds a
+    round, but does not attest to checkpoint retention or prevent rollback.
+    The loader receives numeric repository and delivery IDs; None skips a row.
+    """
+    require(callable(load_original) and callable(query), 'invalid PR sweep callbacks')
+    with _checkpoint_reader(directory, instance) as (path, read):
+        data = read()
+        rows = data['receipts']
+        pending = [(row['repo_id'], row['delivery']) for row in disposition(rows)['pending_ids']]
+        if cursor is None:
+            last = (0, 0)
+            upper = pending[-1] if pending else last
+        else:
+            require(shape(cursor, {'instance_sha256', 'last', 'upper', 'anchors_sha256'})
+                    and digest(cursor['anchors_sha256'], 64)
+                    and text_is(cursor['instance_sha256'], data['instance_sha256']),
+                    'invalid PR sweep cursor')
+            last, upper = _window_pair(cursor['last']), _window_pair(cursor['upper'])
+            require(last < upper and cursor == _window_cursor(data, last, upper),
+                    'PR sweep cursor does not match the checkpoint')
+        eligible = [pair for pair in pending if last < pair <= upper]
+        selected = eligible[:32]
+        next_cursor = _window_cursor(data, selected[-1], upper) if len(eligible) > 32 else None
+        verified, missing = {}, []
+        for repo_id, delivery in selected:
+            try:
+                original = load_original(repo_id, delivery)
+            finally:
+                _require_unchanged(read, data)
+            if original is None:
+                missing.append(dict(repo_id=repo_id, delivery=delivery))
+            else:
+                key = _window_key((repo_id, delivery))
+                _, verified[key] = _verify_sweep_original(rows, original, expected=key)
+        return dict(summary=_sweep_locked(path, read, data, verified, query),
+                    missing=missing, next_cursor=next_cursor)
