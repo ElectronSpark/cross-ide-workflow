@@ -1,0 +1,280 @@
+//! One-time replacement for a stopped lease in the private fixture.
+use super::super::super::{Claim, Holder, Instant, Part};
+use super::super::{Allocation, Check, allocation, freeze};
+use super::*;
+
+#[cfg(test)]
+mod tests;
+
+const REPLACEMENTS: &str = "lease-replacements";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::integration::leases) enum ReplacementStatus {
+    Unclaimed,
+    Pending,
+    Recorded(Ticket),
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Replacement {
+    ticket: Ticket,
+    review_request: u64,
+    job: u64,
+    owner: u64,
+    generation: u64,
+    completed: Option<Ticket>,
+}
+
+fn original<'a>(rows: &'a [Entry], ticket: &Ticket, request: u64) -> Result<&'a Entry, Error> {
+    rows.iter()
+        .find(|row| row.ticket == *ticket && row.intent.is_some_and(|i| i.request == request))
+        .ok_or(Error::InvalidData)
+}
+
+fn same_scope(left: &Allocation, right: &Allocation) -> bool {
+    left.job == right.job
+        && left.branch == right.branch
+        && left.base == right.base
+        && left.parts == right.parts
+}
+
+impl Replacement {
+    pub(super) fn load(
+        tx: &dyn Tx,
+        rows: &[Entry],
+        highest: &mut u64,
+    ) -> Result<BTreeMap<usize, Self>, Error> {
+        let stored = tx.scan(REPLACEMENTS, None, MAX_TREES + 1)?;
+        if stored.len() > MAX_TREES {
+            return Err(Error::InvalidData);
+        }
+        let mut replacements = BTreeMap::new();
+        let mut assigned = BTreeSet::new();
+        for (key, bytes) in stored {
+            let intent: Self = decode(&bytes)?;
+            let row = original(rows, &intent.ticket, intent.review_request)?;
+            let old = &row.snapshot.allocation;
+            if key != intent.ticket.tree.to_string()
+                || row.finding != Some(Finding::CleanStopped)
+                || intent.job != old.job
+                || intent.owner == 0
+                || intent.generation <= row.intent.ok_or(Error::InvalidData)?.generation
+                || rows.iter().any(|entry| {
+                    entry
+                        .intent
+                        .is_some_and(|i| i.generation == intent.generation)
+                })
+            {
+                return Err(Error::InvalidData);
+            }
+            if let Some(ticket) = &intent.completed {
+                let new = rows
+                    .iter()
+                    .find(|r| r.ticket == *ticket)
+                    .ok_or(Error::InvalidData)?;
+                let new = &new.snapshot.allocation;
+                if !assigned.insert(ticket.tree)
+                    || ticket.tree == intent.ticket.tree
+                    || new.owner != intent.owner
+                    || new.generation != intent.generation
+                    || !same_scope(old, new)
+                {
+                    return Err(Error::InvalidData);
+                }
+            }
+            *highest = (*highest).max(intent.generation);
+            if replacements.insert(intent.ticket.tree, intent).is_some() {
+                return Err(Error::InvalidData);
+            }
+        }
+        Ok(replacements)
+    }
+
+    fn save(&self, tx: &mut dyn Tx) -> Result<(), Error> {
+        tx.put(REPLACEMENTS, &self.ticket.tree.to_string(), encode(self)?)
+    }
+}
+
+fn no_registered_overlap(state: &State, ticket: &Ticket, old: &Allocation) -> bool {
+    state.rows.iter().all(|row| {
+        let allocation = &row.snapshot.allocation;
+        row.ticket == *ticket
+            || (row.finding == Some(Finding::CleanStopped)
+                && state
+                    .replacements
+                    .get(&row.ticket.tree)
+                    .is_none_or(|r| r.completed.is_some()))
+            || (allocation.job != old.job
+                && allocation.branch != old.branch
+                && allocation.parts & old.parts == 0)
+    })
+}
+
+impl Journal {
+    pub(in crate::integration::leases) fn replacement_status(
+        &self,
+        ticket: &Ticket,
+        review_request: u64,
+    ) -> Check<ReplacementStatus> {
+        self.transact(|_, state| {
+            original(&state.rows, ticket, review_request)?;
+            Ok(match state.replacements.get(&ticket.tree) {
+                None => ReplacementStatus::Unclaimed,
+                Some(intent) => match &intent.completed {
+                    None => ReplacementStatus::Pending,
+                    Some(ticket) => ReplacementStatus::Recorded(ticket.clone()),
+                },
+            })
+        })
+    }
+
+    pub(in crate::integration::leases) fn replace_once(
+        &self,
+        lab: &mut Lab<'_>,
+        ticket: &Ticket,
+        review_request: u64,
+        stopped: &StopProof,
+        claim: Claim<'_>,
+    ) -> Check<Holder> {
+        require(
+            root_id(lab.repo.fixture_root())? == self.anchor.root,
+            "lease journal fixture changed",
+        )?;
+        let generation = lab.leases.generation;
+        let until = claim.until;
+        let snapshot = self.transact(|_, state| {
+            let row = original(&state.rows, ticket, review_request)?;
+            if row.finding != Some(Finding::CleanStopped)
+                || state.replacements.contains_key(&ticket.tree)
+            {
+                return Err(Error::InvalidData);
+            }
+            Ok(row.snapshot.clone())
+        })?;
+        let old = &snapshot.allocation;
+        let parts = u8::from(claim.parts.contains(&Part::Left))
+            | (u8::from(claim.parts.contains(&Part::Right)) << 1);
+        require(
+            claim.job == old.job
+                && claim.branch == old.branch
+                && claim.base == old.base
+                && parts == old.parts
+                && claim.owner != 0
+                && !lab.leases.stopped
+                && Instant::now() < until,
+            "replacement claim differs from the stopped lease",
+        )?;
+        require(
+            lab.leases
+                .rows
+                .values()
+                .filter(|lease| !lease.released)
+                .all(|lease| {
+                    lease.job != claim.job
+                        && lease.branch != claim.branch
+                        && lease.parts.is_disjoint(&claim.parts)
+                }),
+            "replacement overlaps an active lease",
+        )?;
+        require(
+            inspect(lab, &snapshot, stopped) == Finding::CleanStopped,
+            "original worktree no longer qualifies for replacement",
+        )?;
+        let current_allocations = lab
+            .leases
+            .rows
+            .iter()
+            .map(|(&fence, lease)| {
+                allocation(
+                    lab,
+                    Holder {
+                        owner: lease.owner,
+                        generation,
+                        fence,
+                    },
+                )
+                .map(|(row, _)| row)
+            })
+            .collect::<Check<Vec<_>>>()?;
+        let mut intent = Replacement {
+            ticket: ticket.clone(),
+            review_request,
+            job: claim.job,
+            owner: claim.owner,
+            generation,
+            completed: None,
+        };
+        self.transact(|tx, mut state| {
+            let row = original(&state.rows, ticket, review_request)?;
+            if row.snapshot != snapshot
+                || row.finding != Some(Finding::CleanStopped)
+                || state.replacements.contains_key(&ticket.tree)
+                || state.rows.len() >= MAX_TREES
+                || generation < state.meta.generation
+                || (generation == state.meta.generation
+                    && !state
+                        .replacements
+                        .values()
+                        .any(|r| r.generation == generation)
+                    && !state
+                        .rows
+                        .iter()
+                        .any(|r| current_allocations.contains(&r.snapshot.allocation)))
+                || !no_registered_overlap(&state, ticket, old)
+                || lab.leases.stopped
+                || Instant::now() >= until
+            {
+                return Err(Error::InvalidData);
+            }
+            intent.save(tx)?;
+            state.meta.generation = generation;
+            tx.put("office", META, encode(&state.meta)?)
+        })?;
+
+        let holder = lab.claim(claim)?;
+        let handed_back = (|| {
+            require(
+                inspect(lab, &snapshot, stopped) == Finding::CleanStopped,
+                "original worktree changed during replacement",
+            )?;
+            let new = freeze(lab, holder)?;
+            self.transact(|tx, state| {
+                let row = original(&state.rows, ticket, review_request)?;
+                let allocation = &new.allocation;
+                if row.snapshot != snapshot
+                    || row.finding != Some(Finding::CleanStopped)
+                    || state.replacements.get(&ticket.tree) != Some(&intent)
+                    || state.meta.generation != generation
+                    || state.rows.len() >= MAX_TREES
+                    || state.rows.iter().any(|r| r.ticket.tree == allocation.tree)
+                    || !no_registered_overlap(&state, ticket, old)
+                    || !same_scope(old, allocation)
+                    || allocation.owner != intent.owner
+                    || allocation.generation != generation
+                    || lab.leases.stopped
+                    || Instant::now() >= until
+                {
+                    return Err(Error::InvalidData);
+                }
+                let new_ticket = make_ticket(&self.anchor, &new)?;
+                save(
+                    tx,
+                    &Entry {
+                        snapshot: new,
+                        ticket: new_ticket.clone(),
+                        intent: None,
+                        finding: None,
+                    },
+                )?;
+                intent.completed = Some(new_ticket);
+                intent.save(tx)
+            })
+        })();
+        if let Err(error) = handed_back {
+            lab.revoke(holder)?;
+            return Err(error);
+        }
+        Ok(holder)
+    }
+}

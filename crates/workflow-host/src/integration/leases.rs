@@ -426,9 +426,18 @@ pub(super) fn exercise(repo: &mut Repository, branch: &str) -> Check<()> {
                 }),
         "lease journal did not retain the original inspection",
     )?;
-    drop(journal);
     let mut next_lab = Lab::new(lab.repo)?;
-    let next = next_lab.claim(claim(branch, Part::Left))?;
+    let replacement = || claim(branch, Part::Left);
+    let next = journal.replace_once(&mut next_lab, &ticket, 1, &renewed_stopped, replacement())?;
+    require(
+        matches!(
+            journal.replacement_status(&ticket, 1)?,
+            inspection::journal::ReplacementStatus::Recorded(_)
+        ) && journal
+            .replace_once(&mut next_lab, &ticket, 1, &renewed_stopped, replacement())
+            .is_err(),
+        "replacement was not recorded exactly once",
+    )?;
     require(
         next.fence == first.fence && next.owner == first.owner,
         "wrong generation fixture",

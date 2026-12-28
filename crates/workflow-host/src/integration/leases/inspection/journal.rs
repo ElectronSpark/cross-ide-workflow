@@ -13,6 +13,8 @@ use workflow_store::SqliteLedger;
 
 #[cfg(test)]
 mod process;
+mod replacement;
+pub(in crate::integration::leases) use replacement::ReplacementStatus;
 
 const PROJECT: &str = "private-s717";
 const DIRECTORY: &str = "lease-journal";
@@ -69,6 +71,7 @@ struct Entry {
 struct State {
     meta: Meta,
     rows: Vec<Entry>,
+    replacements: BTreeMap<usize, replacement::Replacement>,
 }
 
 pub(in crate::integration::leases) struct Journal {
@@ -183,10 +186,15 @@ impl State {
             }
             rows.push(row);
         }
+        let replacements = replacement::Replacement::load(tx, &rows, &mut highest)?;
         if highest != meta.generation {
             return Err(Error::InvalidData);
         }
-        Ok(Self { meta, rows })
+        Ok(Self {
+            meta,
+            rows,
+            replacements,
+        })
     }
 
     fn row(&mut self, ticket: &Ticket) -> Result<&mut Entry, Error> {
