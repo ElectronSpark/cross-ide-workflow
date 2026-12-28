@@ -204,5 +204,54 @@ class ReceiptSweepTests(unittest.TestCase):
         next_query.assert_called_once_with(query_call(second).args[0])
 
 
+    def test_sweep_preserves_committed_progress_and_stops_after_external_replacement(self):
+        first, second, third = [original(number) for number in (1, 2, 3)]
+        self.seed(first, second, third)
+        replacement = self.directory / 'incoming'
+        evidence = []
+
+        def drift(_):
+            data = json.loads(self.checkpoint.read_bytes())
+            self.assertEqual(data['receipts']['808/1']['state'], 'confirmed')
+            data['receipts']['808/3']['state'] = 'rejected'
+            evidence.append(pr_receipt.wire(data))
+            replacement.write_bytes(evidence[0])
+            replacement.replace(self.checkpoint)
+            return query_result(second, True)
+
+        # Use a callback for the second observation so it changes the actual
+        # checkpoint after the first observation was saved.
+        def lookup(wrapper):
+            if wrapper['body'] == first:
+                return query_result(first, True)
+            return drift(wrapper)
+
+        query = Mock(side_effect=lookup)
+        with self.assertRaises(ValueError):
+            pr_receipt.sweep(self.directory, INSTANCE, [first, second, third], query=query)
+        self.assertEqual(query.call_args_list, [query_call(first), query_call(second)])
+        self.assertEqual(self.checkpoint.read_bytes(), evidence[0])
+        rows = json.loads(evidence[0])['receipts']
+        self.assertEqual([rows[f'808/{i}']['state'] for i in (1, 2, 3)],
+                         ['confirmed', 'pending', 'rejected'])
+
+    def test_sweep_stops_on_checkpoint_drift_even_after_query_disconnect(self):
+        first, second = original(1), original(2)
+        self.seed(first, second)
+        data = json.loads(self.checkpoint.read_bytes())
+        data['receipts']['808/2']['state'] = 'rejected'
+        replacement = pr_receipt.wire(data)
+
+        def drift(_):
+            self.checkpoint.write_bytes(replacement)
+            raise OSError('receipt connection lost during checkpoint replacement')
+
+        query = Mock(side_effect=drift)
+        with self.assertRaises(ValueError):
+            pr_receipt.sweep(self.directory, INSTANCE, [first, second], query=query)
+        query.assert_called_once_with(dict(area='receipt_query', body=first))
+        self.assertEqual(self.checkpoint.read_bytes(), replacement)
+
+
 if __name__ == '__main__':
     unittest.main()

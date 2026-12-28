@@ -141,7 +141,7 @@ class ContinuitySuite(unittest.TestCase):
         if phase.name == 's716-pages':
             return ('初始化完成 pilot · http://127.0.0.1:55716\n'
                     'S7.16k 通过 · 双进程按页接续，冷启后核齐 33 条并保留末条冲突，无重发\n', '')
-        strict_counts = {'repair-handoff-tests': 9, 'pr-audit-tests': 3, 'pr-sweep-tests': 7,
+        strict_counts = {'repair-handoff-tests': 9, 'pr-audit-tests': 3, 'pr-sweep-tests': 9,
                          'pr-pages-tests': 9, 'replay-relay-tests': 10}
         if phase.name in strict_counts:
             count = strict_counts[phase.name]
@@ -149,7 +149,7 @@ class ContinuitySuite(unittest.TestCase):
         if phase.name in results:
             return '\n'.join(results[phase.name]) + '\n', ''
         if phase.unit_tests or phase.test_count:
-            count = {'batch-resume-tests': 11, 'pr-receipt-tests': 14, 'pr-process-tests': 2, 'repair-receipt-tests': 6}[phase.name]
+            count = {'batch-resume-tests': 11, 'pr-receipt-tests': 17, 'pr-process-tests': 2, 'repair-receipt-tests': 6}[phase.name]
             return ('', f'Ran {count} tests in 0.230s\nOK\n')
         rows = []
         if phase.name == 's714-settle':
@@ -576,9 +576,10 @@ class ContinuitySuite(unittest.TestCase):
                 self.assertTrue(failed[0]['exit_ok'])
                 self.assertFalse(failed[0]['evidence_ok'])
 
-    def test_recovery_requires_both_sweep_and_exact_first_receipt_evidence(self):
+    def test_recovery_requires_sweep_exact_receipt_and_checkpoint_drift_evidence(self):
         markers = ('S7.16d 通过 · 批量查效冷重开保留终态，不新增投递',
-                   'S7.16e 通过 · 首次原信封复核拒绝串回的 200 和 409，无重发')
+                   'S7.16e 通过 · 首次原信封复核拒绝串回的 200 和 409，无重发',
+                   'S7.16l 通过 · 查效期间检查点漂移拒写，保留原件并停止查效，无重发')
         for change in ('omit', 'repeat'):
             for marker in markers:
                 def corrupt_sweep(phase, stdout, stderr):
@@ -599,10 +600,12 @@ class ContinuitySuite(unittest.TestCase):
                     self.assertTrue(failed[0]['exit_ok'])
                     self.assertFalse(failed[0]['evidence_ok'])
 
-    def test_recovery_rejects_the_previous_pr_receipt_test_count(self):
+    def test_recovery_rejects_receipt_and_sweep_counts_from_before_the_drift_fix(self):
         def stale_count(phase, stdout, stderr):
             if phase.name == 'pr-receipt-tests':
-                stderr = stderr.replace('Ran 14 tests', 'Ran 9 tests')
+                stderr = stderr.replace('Ran 17 tests', 'Ran 14 tests')
+            if phase.name == 'pr-sweep-tests':
+                stderr = f".......\n{'-' * 70}\nRan 7 tests in 0.230s\n\nOK\n"
             return stdout, stderr
 
         self.alter = stale_count
@@ -611,9 +614,8 @@ class ContinuitySuite(unittest.TestCase):
         report = json.loads(output)
         self.assertEqual(len(report['phases']), len(RECOVERY))
         failed = [row for row in report['phases'] if not row['passed']]
-        self.assertEqual([row['phase'] for row in failed], ['pr-receipt-tests'])
-        self.assertTrue(failed[0]['exit_ok'])
-        self.assertFalse(failed[0]['evidence_ok'])
+        self.assertEqual([row['phase'] for row in failed], ['pr-receipt-tests', 'pr-sweep-tests'])
+        self.assertTrue(all(row['exit_ok'] and not row['evidence_ok'] for row in failed))
 
     def test_previous_pr_binary_drift_invalidates_only_its_comparison(self):
         def change_previous_pr(phase, stdout, stderr):

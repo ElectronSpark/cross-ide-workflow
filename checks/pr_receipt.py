@@ -198,6 +198,32 @@ def load(path, lock, instance_sha256, *, initialize=True):
     return data
 
 
+def _check_lock(path, lock):
+    lock_path = path.parent / LOCK
+    try:
+        physical(lock_path, stat.S_ISREG)
+        current = lock_path.lstat()
+    except FileNotFoundError:
+        raise ReceiptConflict('original PR checkpoint lock disappeared') from None
+    held = os.fstat(lock.fileno())
+    if not held.st_ino or (current.st_dev, current.st_ino) != (held.st_dev, held.st_ino):
+        raise ReceiptConflict('original PR checkpoint lock changed')
+
+
+def _read_locked(path, lock, instance_sha256, *, initialize=False):
+    _check_lock(path, lock)
+    # Invalidate buffered marker bytes before revalidating the held file.
+    lock.seek(0, os.SEEK_END)
+    data = load(path, lock, instance_sha256, initialize=initialize)
+    _check_lock(path, lock)
+    return data
+
+
+def _require_unchanged(read, data):
+    if wire(read()) != wire(data):
+        raise ReceiptConflict('original PR checkpoint changed during the callback')
+
+
 def invoke(callback, payload):
     try:
         response = callback(payload)
@@ -273,7 +299,11 @@ def confirm(directory, instance, original, *, query, send):
     delivery = f"{event['repo_id']}/{event['delivery']}"
 
     with exclusive(root / LOCK) as lock:
-        data = load(path, lock, instance_sha256)
+        data = _read_locked(path, lock, instance_sha256, initialize=True)
+
+        def read():
+            return _read_locked(path, lock, instance_sha256)
+
         rows = data['receipts']
         row = rows.get(delivery)
         sent_result = None
@@ -293,6 +323,7 @@ def confirm(directory, instance, original, *, query, send):
                 os.fsync(lock.fileno())
             atomic_json(path, data)
             status, response = invoke(send, json.loads(encoded))
+            _require_unchanged(read, data)
             sent_result = sent(status, response, original['body'])
             if sent_result == 'pending':
                 return 'pending'
@@ -302,6 +333,7 @@ def confirm(directory, instance, original, *, query, send):
             if row['state'] == 'pending':
                 reserve_terminal_space(data, 1)
         status, response = invoke(query, dict(area='receipt_query', body=json.loads(encoded)))
+        _require_unchanged(read, data)
         result = queried(status, response, request)
         if sent_result is not None and result not in ('pending', sent_result):
             raise ReceiptConflict('original receipt contradicts the observation response')
@@ -323,7 +355,7 @@ def _checkpoint_reader(directory, instance):
     require(physical(root / LOCK, stat.S_ISREG, optional=True), 'no original PR checkpoint')
     with exclusive(root / LOCK, existing=True) as lock:
         def read():
-            return load(path, lock, fingerprint, initialize=False)
+            return _read_locked(path, lock, fingerprint)
 
         yield path, read
 
@@ -357,7 +389,8 @@ def sweep(directory, instance, originals, *, query):
     """Check each supplied pending original once. Only the caller retains original envelopes."""
     require(type(originals) in (list, tuple) and 1 <= len(originals) <= 32 and callable(query),
             'sweep requires 1 to 32 original envelopes and one query callback')
-    with existing_checkpoint(directory, instance) as (path, data):
+    with _checkpoint_reader(directory, instance) as (path, read):
+        data = read()
         rows = data['receipts']
         verified = {}
         for original in originals:
@@ -378,6 +411,7 @@ def sweep(directory, instance, originals, *, query):
             expected_request = row['request']
             lookup = dict(area='receipt_query', body=json.loads(wire(frozen)))
             status, response = invoke(query, lookup)
+            _require_unchanged(read, data)
             state = queried(status, response, expected_request)
             if state != 'pending':
                 row['state'] = state

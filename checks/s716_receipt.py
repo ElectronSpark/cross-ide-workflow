@@ -19,6 +19,7 @@ from remote_events import MAIN, observe
 from s4_web import trial
 from s714_handoff import raw_team
 from s716_inbox import make_report, projections, register_report, request, status
+from test_revision_inspection import snapshot
 
 
 def setup(p, engine, root):
@@ -93,6 +94,70 @@ def crossed_replies(p, batch, root, observed):
     assert pr_receipt.sweep(directory, instance, originals, query=query) == pending
     assert attempts == originals and queries == originals * 2
     assert status(p, batch) == before
+
+
+def checkpoint_drift(p, batch, repo, root, accepted, denied):
+    instance = 'isolated-pr-checkpoint-drift'
+    originals = [accepted, denied]
+    original_wire = pr_receipt.wire(originals)
+    before = status(p, batch)
+    active = p.path / 'ledger' / 'active'
+    head = active.read_bytes()
+    git_before = snapshot(repo, root / 'source')
+
+    def slot(original):
+        event = original['body']['event']
+        return f"{event['repo_id']}/{event['delivery']}"
+
+    rows = {slot(original): dict(request=original['request'], state='pending',
+                                envelope_sha256=sha256(pr_receipt.envelope(original)).hexdigest())
+            for original in originals}
+    initial = dict(version=1, instance_sha256=sha256(instance.encode()).hexdigest(), receipts=rows)
+    updated = dict(rows)
+    rejected_slot = slot(denied)
+    updated[rejected_slot] = dict(rows[rejected_slot], state='rejected')
+    preserved = pr_receipt.wire(dict(initial, receipts=updated))
+
+    for operation in ('confirm', 'sweep'):
+        directory = root / f'drift-{operation}'
+        directory.mkdir()
+        checkpoint = directory / pr_receipt.CHECKPOINT
+        lock = directory / pr_receipt.LOCK
+        checkpoint.write_bytes(pr_receipt.wire(initial))
+        lock.write_bytes(b'1')
+        lookups = []
+        sends = []
+
+        def denied_send(original):
+            sends.append(original)
+            raise AssertionError('checkpoint drift attempted an observe POST')
+
+        def drift_after_lookup(envelope):
+            lookups.append(envelope)
+            assert envelope == dict(area='receipt_query', body=accepted)
+            result = p.call('team', envelope)
+            assert result == dict(ok=True, result=dict(request=accepted['request'], found=True, accepted=True))
+            # A concurrent local update settles the other original while the
+            # exact read for the first original is still returning.
+            checkpoint.write_bytes(preserved)
+            return 200, result
+
+        try:
+            if operation == 'confirm':
+                pr_receipt.confirm(directory, instance, accepted, query=drift_after_lookup, send=denied_send)
+            else:
+                pr_receipt.sweep(directory, instance, originals, query=drift_after_lookup)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f'{operation} accepted a changed PR checkpoint')
+        assert lookups == [dict(area='receipt_query', body=accepted)] and not sends
+        assert {path.name: path.read_bytes() for path in directory.iterdir()} == {
+            pr_receipt.CHECKPOINT: preserved, pr_receipt.LOCK: b'1',
+        }
+        assert status(p, batch) == before and active.read_bytes() == head
+
+    assert pr_receipt.wire(originals) == original_wire and snapshot(repo, root / 'source') == git_before
 
 
 def exercise(p, engine, root):
@@ -280,6 +345,8 @@ def exercise(p, engine, root):
     assert wire_sends == expected_sends
     crossed_replies(p, batch, root, [(item, wire_replies[item['request']]) for item in (repeated_fact, mismatched)])
     assert pr_receipt.summary(directory, instance) == decision
+    checkpoint_drift(p, batch, repo, root, accepted, denied)
+    assert pr_receipt.summary(directory, instance) == decision and wire_sends == expected_sends
     p.action('stop')
     assert p.p.wait(15) == 0
 
@@ -311,6 +378,7 @@ def main():
     print('S7.16b 通过 · 单次发送、断线后原回执查效与冷重开，无派发')
     print('S7.16d 通过 · 批量查效冷重开保留终态，不新增投递')
     print('S7.16e 通过 · 首次原信封复核拒绝串回的 200 和 409，无重发')
+    print('S7.16l 通过 · 查效期间检查点漂移拒写，保留原件并停止查效，无重发')
 
     return 0
 

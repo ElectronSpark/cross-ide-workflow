@@ -4,14 +4,16 @@ python -I -B -X utf8 checks/test_pr_receipt.py
 """
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from contextlib import contextmanager
 from http.client import IncompleteRead, RemoteDisconnected
 import json
 from pathlib import Path
+from os.path import samestat
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -319,6 +321,118 @@ class PrReceiptTest(unittest.TestCase):
                 release.set()
             self.assertEqual(owner.result(timeout=5), 'pending')
 
+
+    def test_initial_send_checkpoint_replacement_blocks_lookup_even_after_disconnect(self):
+        for disconnected in (False, True):
+            with self.subTest(disconnected=disconnected):
+                self.fresh_case(f'send-{disconnected}')
+                replacement = self.directory / 'incoming'
+                evidence = []
+
+                def send(payload):
+                    self.assertEqual(payload, original())
+                    data = self.entry('pending')
+                    data['receipts']['808/701']['state'] = 'rejected'
+                    evidence.append(pr_receipt.wire(data))
+                    replacement.write_bytes(evidence[0])
+                    replacement.replace(self.checkpoint)
+                    if disconnected:
+                        raise RemoteDisconnected('lost first response')
+                    return observation()
+
+                transport = Mock(side_effect=send)
+                query = Mock(return_value=reply())
+                with self.assertRaises(ValueError):
+                    self.confirm(query=query, send=transport)
+                transport.assert_called_once_with(original())
+                query.assert_not_called()
+                self.assertEqual(self.checkpoint.read_bytes(), evidence[0])
+
+    def test_pending_and_terminal_lookup_do_not_accept_checkpoint_drift(self):
+        for state in ('pending', 'confirmed'):
+            with self.subTest(state=state):
+                self.fresh_case(f'query-{state}')
+                self.assertEqual(self.confirm(), 'pending')
+                if state == 'confirmed':
+                    self.assertEqual(self.confirm(query=Mock(return_value=reply())), 'confirmed')
+                other = deepcopy(original())
+                other['request'] = OTHER_REQUEST
+                other['body']['event']['delivery'] = 702
+                self.assertEqual(self.confirm(other), 'pending')
+                data = json.loads(self.checkpoint.read_bytes())
+                data['receipts']['808/702']['state'] = 'rejected'
+                replacement = pr_receipt.wire(data)
+
+                def lookup(_):
+                    self.checkpoint.write_bytes(replacement)
+                    return reply()
+
+                query = Mock(side_effect=lookup)
+                no_send = Mock()
+                with self.assertRaises(ValueError):
+                    self.confirm(query=query, send=no_send)
+                query.assert_called_once_with(dict(area='receipt_query', body=original()))
+                no_send.assert_not_called()
+                self.assertEqual(self.checkpoint.read_bytes(), replacement)
+
+    def test_invalid_lock_marker_after_query_is_not_repaired(self):
+        self.assertEqual(self.confirm(), 'pending')
+        checkpoint = self.checkpoint.read_bytes()
+        lock_path = self.directory / pr_receipt.LOCK
+        original_exclusive = pr_receipt.exclusive
+        held = []
+
+        @contextmanager
+        def watch_lock(*args, **kwargs):
+            with original_exclusive(*args, **kwargs) as lock:
+                held.append(lock)
+                yield lock
+
+        def invalidate(_):
+            try:
+                lock_path.rename(lock_path.with_name('retained-lock'))
+            except PermissionError:
+                # Windows may disallow renaming an open lock. Invalidate its
+                # marker using the held descriptor instead.
+                held[0].seek(0)
+                held[0].truncate(0)
+                held[0].flush()
+            else:
+                lock_path.write_bytes(b'1')
+            return reply()
+
+        query = Mock(side_effect=invalidate)
+        with patch.object(pr_receipt, 'exclusive', side_effect=watch_lock), self.assertRaises(ValueError):
+            self.confirm(query=query, send=Mock())
+        query.assert_called_once_with(dict(area='receipt_query', body=original()))
+        self.assertEqual(self.checkpoint.read_bytes(), checkpoint)
+        displaced = lock_path.with_name('retained-lock')
+        self.assertEqual(lock_path.read_bytes(), b'1' if displaced.exists() else b'')
+        if displaced.exists():
+            self.assertEqual(displaced.read_bytes(), b'1')
+
+        with self.subTest(marker='trailing byte on the same inode'):
+            self.fresh_case('lock-trailing-byte')
+            self.assertEqual(self.confirm(), 'pending')
+            before = self.checkpoint.read_bytes()
+            lock_path = self.directory / pr_receipt.LOCK
+            identity = lock_path.stat()
+
+            def append_marker(_):
+                with lock_path.open('r+b', buffering=0) as independent:
+                    independent.seek(1)
+                    self.assertEqual(independent.write(b'X'), 1)
+                return reply()
+
+            query = Mock(side_effect=append_marker)
+            no_send = Mock()
+            with self.assertRaises(ValueError):
+                self.confirm(query=query, send=no_send)
+            query.assert_called_once_with(dict(area='receipt_query', body=original()))
+            no_send.assert_not_called()
+            self.assertTrue(samestat(identity, lock_path.stat()))
+            self.assertEqual(lock_path.read_bytes(), b'1X')
+            self.assertEqual(self.checkpoint.read_bytes(), before)
 
 if __name__ == '__main__':
     unittest.main()
