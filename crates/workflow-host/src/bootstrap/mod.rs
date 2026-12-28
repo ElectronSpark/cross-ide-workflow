@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -34,7 +35,9 @@ mod web;
 mod workflow;
 
 const PROJECT: &str = "workflow-35";
-const BUILD: &str = "5.51.2";
+const BUILD: &str = "5.51.3";
+const REPLAY_DISPUTE_REASON: &str = "重测摘要不一致，暂停新领取";
+const REPLAY_DISPUTE_ACTION: &str = "保留原回报和两份报告，先核对差异，禁止重复派发";
 const ORDER_FLOOR: &[u8] = b"1+order";
 // Resource layout 1 with a reader requirement. A 5.25 reader would silently
 // discard a seat withdrawal and could permit an obsolete decision to pass.
@@ -139,6 +142,8 @@ struct Job {
 }
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
 struct Office {
+    #[serde(skip)]
+    replay_disputes: BTreeSet<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     orders: Vec<planning::Order>,
     #[serde(default)]
@@ -309,7 +314,7 @@ impl Office {
         {
             return Err(Error::InvalidData);
         }
-        let state: Self = serde_json::from_slice(&data).map_err(|_| Error::InvalidData)?;
+        let mut state: Self = serde_json::from_slice(&data).map_err(|_| Error::InvalidData)?;
         if let Some(version) = state.native.role_policy
             && (version != resource_center::models::ROLE_POLICY_VERSION
                 || tx
@@ -322,7 +327,7 @@ impl Office {
         if state.has_order() != (floor.as_deref() == Some(ORDER_FLOOR)) || !state.check_orders() {
             return Err(Error::InvalidData);
         }
-        batches::verify_replays(tx, &state)?;
+        state.replay_disputes = batches::verify_replays(tx, &state)?;
         Ok(state)
     }
     fn put(&mut self, tx: &mut dyn Tx) -> Result<(), Error> {

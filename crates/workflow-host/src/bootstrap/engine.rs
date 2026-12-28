@@ -217,6 +217,9 @@ fn dispatch_in_tx(
 ) -> E<Option<Request>> {
     let mut s = Office::get(tx)?;
     let original = s.items.get(idx).ok_or(Error::UnknownTask)?;
+    if s.replay_disputes.contains(&original.id) {
+        return Err(Error::Pending);
+    }
     // Use the same queued job and office snapshot for selection and reservation.
     let selection = if let Some(cfg) = preflight {
         let pick = match &s.native.models {

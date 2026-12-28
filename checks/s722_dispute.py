@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from time import monotonic, sleep
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -37,9 +38,12 @@ def synthetic_pilot(host, fixture, digest, scenario):
         trial(host, fixture, digest, scenario)
 
 
-def exercise(p, source, repo, good, failed, revised, engine, digest, directory, *, divergent, version, no_report=False):
+def exercise(p, source, repo, good, failed, revised, engine, digest, directory, *, divergent, version, no_report=False, before_claim=False):
     assert p.status()['version'] == version
-    check_advice = tuple(map(int, version.split('.'))) >= (5, 51, 1)
+    version_parts = tuple(map(int, version.split('.')))
+    check_advice = version_parts >= (5, 51, 1)
+    enforce_dispatch_gate = version_parts >= (5, 51, 3)
+    assert not before_claim or (enforce_dispatch_gate and divergent and not no_report)
     alternate = deepcopy(revised)
     if divergent:
         probe = next(row for row in alternate['report']['attempts'] if row['outcome'] == 'passed')
@@ -86,6 +90,37 @@ def exercise(p, source, repo, good, failed, revised, engine, digest, directory, 
     assert reads == [True, True] and frozen(p) == frozen_initial and snapshot(repo, source) == git
     saved = {path.name: path.read_bytes() for path in directory.iterdir()}
 
+    def dispute_notice(state):
+        hint = state['team']['command_center']['next']['6']
+        assert hint['kind'] == 'blocked' and hint['replay_state'] == 'different'
+        assert hint['reason'] == '重测摘要不一致，暂停新领取'
+        replay_cards(state, observed, 'different')
+
+    def dispatch_held():
+        before = p.status()
+        prior_calls = calls(p)
+        used = native(before)['used']
+        dispute_notice(before)
+        assert before['scheduler']['delay_ms'] != 0
+        scoped_budget(p, 3, groups=[6])
+
+        def verify():
+            state = p.status()
+            assert state['items'] == before['items'] and calls(p) == prior_calls
+            assert native(state)['used'] == used and native(state)['pending'] is None
+            assert not state['busy'] and state['executor_seat']['state'] == 'free'
+            assert state['scheduler']['delay_ms'] != 0
+            dispute_notice(state)
+
+        sleep(1.2)
+        verify()
+        process = p.p
+        p.action('stop')
+        assert process.wait(15) == 0
+        p.start()
+        assert p.p is not process and p.p.poll() is None and p.status()['version'] == version
+        verify()
+
     state = p.status()
     items = state['items']
     assert [job['id'] for job in items] == list(range(1, 7)) and items[-1]['state'] == 'queued'
@@ -93,6 +128,36 @@ def exercise(p, source, repo, good, failed, revised, engine, digest, directory, 
     if state['scheduler']['item'] != 6:
         p.call('team', request(p, 'planning', 'order', version=0, groups=[6, 1, 2, 3, 4, 5],
                                reason='isolated original fault only'))
+    if before_claim:
+        report(dict(kind='observed', observed_sha256=observed), observed, label)
+        dispatch_held()
+
+        # The independent group uses the same synthetic fixture and explicit scope.
+        p.action('new', title='S7-A1', detail='isolated eligible group after disputed issue')
+        current = p.status()
+        assert [job['id'] for job in current['items']] == list(range(1, 8))
+        p.call('team', request(p, 'planning', 'order', version=current['team']['planning']['version'],
+                               groups=[6, 7, 1, 2, 3, 4, 5], reason='isolated adjacent eligible group'))
+        (p.work / 'release-first').touch()
+        scoped_budget(p, 3, groups=[6, 7])
+        deadline = monotonic() + 6
+        state = p.status()
+        while (state['items'][-1]['state'] != 'acceptance' and not state['issue']
+               and monotonic() < deadline):
+            sleep(.08)
+            state = p.status()
+        assert state['items'][-1]['state'] == 'acceptance'
+        assert state['items'][:-1] == items
+        assert [phase for _, phase, _ in calls(p)] == ['work', 'check', 'review']
+        assert native(state)['used'] == 3 and native(state)['pending'] is None
+        assert state['items'][-1]['run'] == calls(p)[-1][0]
+        dispute_notice(state)
+        assert snapshot(repo, source) == git
+        assert {path.name: path.read_bytes() for path in directory.iterdir()} == saved
+        p.action('stop')
+        assert p.p.wait(15) == 0
+        return
+
     ready = p.status()
     assert ready['scheduler']['item'] == 6 and ready['scheduler']['state'] == 'approval'
     assert not calls(p) and native(ready)['used'] == 0
@@ -217,6 +282,10 @@ def exercise(p, source, repo, good, failed, revised, engine, digest, directory, 
         assert returned['prior'][-1] == dict(
             {key: card[key] for key in preserved}, reason=reason,
         )
+        if enforce_dispatch_gate:
+            dispatch_held()
+            assert p.status()['items'][-1] == returned
+
     else:
         advice()
         accepted = accept(p, card)
@@ -249,13 +318,16 @@ def main():
             git_root.mkdir()
 
             material = reports(git_root, engine)
-            for label in ('different', 'matched', 'no-report'):
+            cases = ('different', 'matched', 'no-report')
+            if tuple(map(int, args.expected_version.split('.'))) >= (5, 51, 3):
+                cases += ('different-before-claim',)
+            for label in cases:
                 directory = root / label / 'receipt'
                 directory.mkdir(parents=True)
                 def scenario(p):
                     exercise(p, *material, engine, digests[1], directory,
-                             divergent=label == 'different', version=args.expected_version,
-                             no_report=label == 'no-report')
+                             divergent=label in ('different', 'different-before-claim'), version=args.expected_version,
+                             no_report=label == 'no-report', before_claim=label == 'different-before-claim')
 
                 synthetic_pilot(host, fixture, digests[0], scenario)
         assert [binary(path, synthetic=path == fixture) for path in paths] == digests

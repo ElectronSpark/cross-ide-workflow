@@ -219,7 +219,8 @@ impl Center {
             .collect()
     }
     pub(super) fn eligible(&self, s: &Office, j: &Job, epoch: &str, at: u64) -> bool {
-        self.workflow.reason(j, at).is_none()
+        !s.replay_disputes.contains(&j.id)
+            && self.workflow.reason(j, at).is_none()
             && self.sprint_reason(j, epoch, at).is_none()
             && !self.priority_blocked(j.id, at)
             && self.predecessors(s, j.id).is_empty()

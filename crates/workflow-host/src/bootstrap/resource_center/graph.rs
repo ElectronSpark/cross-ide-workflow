@@ -446,6 +446,39 @@ mod tests {
     }
 
     #[test]
+    fn replay_dispute_blocks_new_work_without_stranding_approved_targets_or_receipts() {
+        let mut s = office();
+        let c = Center::default();
+        let at = now();
+        s.test_order(vec![1, 3, 4]);
+        let grant = json!({"op":"codex_budget","version":0,"groups":[1,3],
+            "limit":9,"until":at+300,"evidence":"isolated"});
+        let order = s.unfinished_groups();
+        s.native
+            .apply_in_order(&grant, "e", at, &order, true)
+            .unwrap();
+
+        assert_eq!(c.choose(&s, "e"), Some(0));
+        s.replay_disputes.insert(1);
+        assert!(!c.eligible(&s, &s.items[0], "e", at));
+        assert_eq!(c.predecessors(&s, 2), [1]);
+        assert!(!c.eligible(&s, &s.items[1], "e", at));
+        assert!(c.eligible(&s, &s.items[2], "e", at));
+        assert_eq!(c.choose(&s, "e"), Some(2));
+
+        for state in ["running", "reviewing", "uncertain"] {
+            s.items[0].state = state.into();
+            assert_eq!(c.choose(&s, "e"), Some(0));
+        }
+        s.items[0].state = "queued".into();
+        s.items[2].state = "done".into();
+        assert!(!Center::queue_open(&s, &s.items[3], "e"));
+        // The fallback position identifies the blocked head for reporting.
+        assert_eq!(c.choose(&s, "e"), Some(0));
+        assert!(!c.eligible(&s, &s.items[0], "e", at));
+    }
+
+    #[test]
     fn explicit_edges_cannot_replace_the_group_chain_or_close_a_cycle() {
         let mut s = office();
         let mut c = Center::default();

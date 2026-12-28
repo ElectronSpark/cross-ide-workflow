@@ -1,5 +1,6 @@
 //! Read-only advice shared by the dashboard, ticket and local conversation.
 use super::*;
+use crate::bootstrap::{REPLAY_DISPUTE_ACTION, REPLAY_DISPUTE_REASON};
 
 const WORKFLOW_BLOCK: &str = "工作流待核";
 
@@ -292,6 +293,16 @@ fn hint(
             "指挥者",
             "核对故障，冷却结束后再查原单",
         );
+    }
+    if s.replay_disputes.contains(&j.id) {
+        let mut advice = show(
+            "blocked",
+            REPLAY_DISPUTE_REASON,
+            "指挥者",
+            REPLAY_DISPUTE_ACTION,
+        );
+        advice["replay_state"] = json!("different");
+        return advice;
     }
     // Answering a channel question cannot settle a dependency or grant pool usage.
     let reason = row["reason"].as_str().unwrap_or("条件待核");

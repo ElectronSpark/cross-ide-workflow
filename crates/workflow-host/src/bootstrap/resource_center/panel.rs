@@ -1,5 +1,6 @@
 //! The resource projection uses one ledger snapshot and never advances the scheduler.
 use super::*;
+use crate::bootstrap::{REPLAY_DISPUTE_ACTION, REPLAY_DISPUTE_REASON};
 
 fn earlier_gate(order: &[u64], target: u64, awaiting: &[u64]) -> Option<u64> {
     let mut seen = std::collections::HashSet::new();
@@ -105,6 +106,9 @@ impl Center {
         if s.paused || j.plan.held || j.plan.cancelled {
             return ("已停派", "指挥者", "核对停令和工单状态");
         }
+        if j.state == "queued" && s.replay_disputes.contains(&j.id) {
+            return (REPLAY_DISPUTE_REASON, "指挥者", REPLAY_DISPUTE_ACTION);
+        }
         if let Some(reason) = self.sprint_reason(j, epoch, at) {
             return (reason, "主控", "核对 Sprint 范围、边界及跨期许可");
         }
@@ -173,6 +177,10 @@ impl Center {
             row["reason"] = json!(reason);
             row["owner"] = json!(owner);
             row["next"] = json!(next);
+            if reason == REPLAY_DISPUTE_REASON {
+                row["kind"] = json!("blocked");
+                row["replay_state"] = json!("different");
+            }
             if j.state == "queued" && self.sprint_reason(j, epoch, at).is_some() {
                 row["sprint_blocked"] = json!(true);
             }

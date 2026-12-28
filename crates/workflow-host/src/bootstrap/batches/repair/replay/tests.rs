@@ -295,6 +295,7 @@ fn two_replays_keep_signoff_and_restored_cards_independent() {
     assert_separate_cards(&db, (&first, &unresolved), (&second, &second_unresolved));
     db.transact(|tx| {
         let office = Office::get(tx)?;
+        assert!(office.replay_disputes.is_empty());
         for request in [&first, &second] {
             let issue = request["issue"].as_u64().unwrap();
             let job = office.items.iter().find(|job| job.id == issue).unwrap();
@@ -309,10 +310,44 @@ fn two_replays_keep_signoff_and_restored_cards_independent() {
     drop(db);
 
     let db = SqliteLedger::open(&root.path().join("db"), PROJECT).unwrap();
+    db.transact(|tx| {
+        assert!(Office::get(tx)?.replay_disputes.is_empty());
+        Ok(())
+    })
+    .unwrap();
     gates(&db, &first, false);
     assert_separate_cards(&db, (&first, &unresolved), (&second, &matched));
     let different = dispatch(&db, &observed(&first, json!("c".repeat(64)))).unwrap();
     assert_eq!(different["state"], "different");
+    let disputed_issue = first["issue"].as_u64().unwrap();
+    db.transact(|tx| {
+        let mut office = Office::get(tx)?;
+        assert_eq!(
+            office.replay_disputes,
+            [disputed_issue].into_iter().collect()
+        );
+        assert!(
+            serde_json::to_value(&office)
+                .unwrap()
+                .get("replay_disputes")
+                .is_none()
+        );
+        office.put(tx)?;
+        let persisted: Value = serde_json::from_slice(&tx.get("office", "v1")?.unwrap()).unwrap();
+        assert!(persisted.get("replay_disputes").is_none());
+        Ok(())
+    })
+    .unwrap();
+    drop(db);
+    let db = SqliteLedger::open(&root.path().join("db"), PROJECT).unwrap();
+    db.transact(|tx| {
+        assert_eq!(
+            Office::get(tx)?.replay_disputes,
+            [disputed_issue].into_iter().collect()
+        );
+        Ok(())
+    })
+    .unwrap();
     gates(&db, &first, false);
     assert_separate_cards(&db, (&first, &different), (&second, &matched));
 

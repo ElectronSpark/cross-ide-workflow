@@ -87,11 +87,15 @@ fn validated_rows(tx: &dyn Tx, office: &Office, entries: &[Entry]) -> Result<Vec
     read(tx, &links)
 }
 
-pub(in crate::bootstrap) fn verify(tx: &dyn Tx, office: &Office) -> Result<(), Error> {
-    if tx.get("office", KEY)?.is_some() {
-        validated_rows(tx, office, &load(tx)?)?;
+pub(in crate::bootstrap) fn verify(tx: &dyn Tx, office: &Office) -> Result<BTreeSet<u64>, Error> {
+    if tx.get("office", KEY)?.is_none() {
+        return Ok(BTreeSet::new());
     }
-    Ok(())
+    Ok(validated_rows(tx, office, &load(tx)?)?
+        .into_iter()
+        .filter(|row| row.state() == "different")
+        .map(|row| row.issue)
+        .collect())
 }
 
 pub(in crate::bootstrap::batches) fn projections(
