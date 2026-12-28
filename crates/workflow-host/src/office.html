@@ -534,6 +534,7 @@ body:has(dialog[open]){overflow:hidden}
       <div class="between"><h1 id="commandTitle">指挥与审批</h1>
         <div class="row">
           <button id="jumpApproval">当前申请</button><button id="jumpPermit">派发授权</button>
+          <button id="jumpEscalations" hidden>升级中心</button>
           <button id="jumpNotices">通知</button><button id="auditOpen" hidden>按原号查审计</button>
         </div>
       </div>
@@ -541,6 +542,11 @@ body:has(dialog[open]){overflow:hidden}
       <div id="auditWarning" class="notice bad" role="alert" hidden>审计校验未通过。请立即停止派发，保留原件并核对操作、预扣和回件。请勿补派。</div>
     </div>
     <div class="stack">
+      <section class="panel padded stack" id="escalationPanel" aria-labelledby="escalationTitle" tabindex="-1" hidden>
+        <div class="between"><h2 id="escalationTitle">升级中心</h2><button id="closeEscalations">收起</button></div>
+        <p class="small">主控沿本机 API 办理裁决、重拟和复验。派发许可在指挥与审批中另行核对。</p>
+        <div id="escalationList" class="stack"></div>
+      </section>
       <div class="panel padded between" id="commandEmpty" hidden>
         <p>当前项目还没有工单。请先新建工单，再沿原号提问。</p>
         <button data-op="new" class="primary">新建工单</button>
@@ -921,6 +927,12 @@ body:has(dialog[open]){overflow:hidden}
     </div>
     <div class="stack">
       <div class="notice warn" id="wfStatus" role="alert" hidden></div>
+      <details class="panel padded revision">
+        <summary>公共异常路径</summary>
+        <p>保留现场 → 按原号查重 → 确定有权办理方 → 裁决或补证 → 核对续办条件。</p>
+        <p>冻结流程保留原节点。普通退回沿原单修订，未明外部效果先核原操作。</p>
+        <button id="wfEscalations" hidden>查看升级记录</button>
+      </details>
       <section class="panel padded stack" aria-label="版本与草案">
         <div class="between"><div class="row"><label>模板<select id="wfTemplates"></select></label><label>版本<select id="wfVersions"></select></label></div>
           <div class="row"><button id="wfFork">以此版修订</button><button id="wfWithdraw">撤回版本</button></div>
@@ -1512,13 +1524,14 @@ function renderWorkDetail(item) {
   const detail = $("workDetail");
   const hint = state.team?.command_center?.next?.[item?.id];
   const guidance = hint?.text || queueGuidance(item);
+  const escalations = relatedEscalations(item?.id);
   const receipt = state.registration?.jobs?.[item?.id];
   const rank=priorityOf(item?.id);
   const verification=state.team?.validation_gates?.find(g=>g.job===item?.id);
   const merges=state.team?.integration?.filter(r=>r.issue===item?.id||r.batch.changes.some(c=>c.jobs.includes(item?.id)))||[];
   const traces=state.team?.portfolio?.reconcile?.traces.filter(t=>t.job===item?.id)||[];
   const key = JSON.stringify([item,merges,receipt,rank,hint,verification,state.team?.command_center?.requests?.filter(r=>r.active&&r.job===item?.id),!!state.team?.resource_center,guidance,state.team?.portfolio?.rows.filter(r=>r.groups.includes(item?.group)).map(r=>r.id),
-    traces.length && [traces,state.team.version]]);
+    traces.length && [traces,state.team.version],escalations.map(row=>[row.id,row.state])]);
   if (detailKey === key) return;
   detailKey = key;
   if (!item) {
@@ -1537,6 +1550,7 @@ function renderWorkDetail(item) {
     copy.append(viewButton("查看批次 "+r.id.slice(0,12),()=>jumpBatch(r.id)));
   }
   if (guidance && !hint) copy.append(el("p",guidance));
+  for (const row of escalations) copy.append(viewButton("查看升级案 #"+row.id,()=>openEscalations(row.id)));
   if (hint?.kind==="approval" || hint?.kind==="activate") {
     const r=state.team.command_center.requests.find(r=>r.active&&r.id===hint.request);
     if(r) copy.append(viewButton(hint.kind==="approval"?"核对申请 #"+r.id:"查看待启用范围",()=>focusApproval(r,hint.kind==="activate")));
@@ -7629,6 +7643,193 @@ $("batchRecord").onclick=()=>{
       {op:"record",id,report},[valReason()],"登记");
   }catch{notice("batchError","请粘贴本工程完整的本地 JSON 报告，并核对关联工单。")}
 };
+
+const escalationStates = {open:"待裁决",planning:"设计单办理中",planned:"子项待集成复验",closed:"已处理"};
+const escalationLevels = ["工程目标与约束","跨模块设计","模块设计","工单","执行证据"];
+const escalationKinds = {complexity:"复杂度变化",scope:"影响范围变化",severity:"严重度变化",design:"设计冲突",blocked:"执行受阻"};
+const escalationDecisions = {raise:"转交上级",supplement:"收到补证",reject:"驳回",resume:"按决定接续",renew:"续期"};
+const escalationEvents = {report:"执行中上报",plan:"登记设计单",replan:"显式重拟设计",decompose:"登记模块子项",impact:"记录影响范围",check_parts:"阶段复验",verify:"集成复验"};
+let escalationFocus = null;
+let escalationRenderKey = null;
+
+function escalationRows(model = state?.team?.escalations) {
+  return Array.isArray(model?.cases) ? model.cases.filter(row => Number.isSafeInteger(row?.id) && row.id > 0) : [];
+}
+
+function relatedEscalations(job) {
+  if (!job) return [];
+  return escalationRows().filter(row => row.job===job || row.plan?.designer===job ||
+    (Array.isArray(row.plan?.children) && row.plan.children.includes(job)));
+}
+
+function escalationText(value) {
+  if (typeof value!=="string" || !value.trim() || value.length>1000) return "";
+  const privatePath = value.split("/").slice(1,-1).some(part=>["home","users","root"].includes(part.toLowerCase()));
+  if (privatePath || /[\x00-\x1f\x7f\u2028-\u202e\u2066-\u2069]|[a-z]:[\\/]|\\\\|file:\/\/|access_token|api[_-]key|bearer\s|workflow_seat|x-workflow-|password=|secret[:=]|token[:=]|ghp_|(?:^|[^a-z0-9-])sk-[a-z0-9]+|-----begin private key|[a-f0-9]{64}/i.test(value)) return "";
+  return value.trim();
+}
+
+function escalationJob(id,label="") {
+  if (!Number.isSafeInteger(id) || id<1) return el("span","原号待核","small");
+  const job = state.items.find(item=>item.id===id);
+  const title = (label ? label+" " : "")+"#"+id;
+  return job ? viewButton(title,()=>jumpToOrder(job)) : el("span",title+" · 当前不可查","small");
+}
+
+function escalationJobs(label,ids) {
+  if (!Array.isArray(ids) || !ids.length) return null;
+  return group("row",el("span",label,"small"),...ids.map(id=>escalationJob(id)));
+}
+
+function escalationContext(id) {
+  const job = state.items.find(item=>item.id===id);
+  const status = job ? statusOf(job)[0] : "";
+  const rank = priorityOf(id);
+  const resource = state.team?.resource_center?.queue?.find(entry=>entry.job===id);
+  const reason = escalationText(resource?.reason);
+  const resourceBlocked = ["待登记","缺使用许可","资源离线","容量不足","需求冲突"].includes(reason);
+  const member = state.team?.sprint?.mapping?.find(entry=>entry.job===id);
+  const line = member && Object.hasOwn(sprintLines,member.line) ? sprintLines[member.line] : "";
+  const sprint = line ? line+(member.sprint ? " · 第 "+member.sprint+" 期" : "")+
+    (member.renew ? " · 需重新核权" : "") : "";
+  const gateway = state.team?.gateway?.codex;
+  const hasScope = Array.isArray(gateway?.groups) && Number.isSafeInteger(job?.group);
+  const channel = hasScope && gateway.enabled===true
+    ? gateway.groups.includes(job.group) ? "当前已启用本目标范围" : "已启用范围未含本目标"
+    : hasScope && gateway.enabled===false ? "本机通道当前未启用" : "";
+  return {suggested:rank.suggested,base:rank.base,effective:rank.effective,reason,resourceBlocked,sprint,status,channel};
+}
+
+function escalationCard(row,open,context) {
+  const card = el("details",null,"revision");
+  card.dataset.escalationCase = String(row.id);
+  card.open = open;
+  const status = row.overdue && row.state!=="closed" ? "期限已到 · 待核查" : escalationStates[row.state] || "待核查";
+  card.append(el("summary","#"+row.id+" · 原单 #"+row.job+" · "+status));
+  const source = row.report || {};
+  const severity = Number.isInteger(source.severity) && source.severity>=0 && source.severity<=3 ? "S"+source.severity : "";
+  const level = Number.isInteger(row.level) ? escalationLevels[row.level] : "";
+  const complexity = {simple:"简单",complex:"复杂"}[source.complexity];
+  const modules = Array.isArray(source.modules) ? source.modules.map(escalationText).filter(Boolean).join("、") : "";
+  const suggested = Number.isInteger(row.suggested_priority) && row.suggested_priority>=0 && row.suggested_priority<=4
+    ? "P"+row.suggested_priority : "未提议调整";
+  const job = state.items.find(item=>item.id===row.job);
+  const actions = group("row",escalationJob(row.job,"原工单"));
+  if (job && state.team?.resource_center) actions.append(resourceJobLink(job));
+  const details = group("stack tight",
+    fieldList(["当前办理层级",level ? "L"+row.level+" · "+level : ""],["上报理由",escalationKinds[source.kind]],
+      ["严重度",severity],["复杂度",complexity],["影响模块",modules],
+      ["上报建议优先级",suggested],["计划建议优先级",context.suggested],["核定基准",context.base],
+      ["当前有效优先级",context.effective],["原工单状态",context.status],
+      [context.resourceBlocked ? "资源受阻" : "资源与调度",context.reason],["Sprint 归属",context.sprint],["通道核对",context.channel],
+      ["原操作",row.run ? "#"+row.run+" · 尝试 "+row.attempt : ""],
+      ["上报阶段",row.phase==="work"?"制作":row.phase==="review"?"独验":""],
+      ["办理期限",row.state==="closed"?"":format(row.deadline)]),
+    actions
+  );
+  for (const [label,value] of [["执行证据",source.evidence],["上报建议",source.proposal]]) {
+    const safe = escalationText(value);
+    if (safe) details.append(el("p",label+" · "+safe,"prose"));
+  }
+  if (row.plan?.designer) {
+    details.append(group("row",escalationJob(row.plan.designer,"设计单")));
+    const children = escalationJobs("子工单",row.plan.children);
+    if (children) details.append(children);
+    const design = escalationText(row.plan.design?.design);
+    if (design) details.append(el("p","设计 · "+design,"prose"));
+  }
+  const history = Array.isArray(row.history) ? row.history : [];
+  const events = el("ul",null,"stack tight");
+  for (const entry of history) {
+    if (!entry || typeof entry!=="object") continue;
+    const type = entry.event || entry.kind;
+    const name = type==="decision" ? escalationDecisions[entry.decision] : escalationEvents[type];
+    if (!name) continue;
+    const time = Number.isSafeInteger(entry.at) ? entry.at : Number.isSafeInteger(entry.time) ? entry.time : 0;
+    const event = el("li");
+    event.append(el("strong",name),el("small",time ? " · "+format(time) : ""));
+    const reason = escalationText(entry.reason || entry.integration);
+    if (reason) event.append(el("p",reason,"prose"));
+    if (type==="replan") {
+      const replacements = escalationJobs("重拟设计单",entry.jobs);
+      event.append(group("row",escalationJob(entry.replaced_designer,"原签收设计")));
+      if (replacements) event.append(replacements);
+      event.append(el("small","重拟设计单须重新核准及独验。"));
+    }
+    if (type==="impact") {
+      for (const [label,ids] of [["待复验",entry.affected],["保留范围",entry.retained]]) {
+        const matches = escalationJobs(label,ids);
+        if (matches) event.append(matches);
+      }
+    }
+    if ((type==="check_parts" || type==="verify") && Array.isArray(entry.checks)) {
+      const checks = escalationJobs("已核子项",entry.checks.map(check=>check?.job));
+      if (checks) event.append(checks);
+    }
+    events.append(event);
+  }
+  if (events.childElementCount) details.append(el("h4","历次办理"),events);
+  card.append(details);
+  return card;
+}
+
+function renderEscalations(model) {
+  const available = Array.isArray(model?.cases);
+  show("jumpEscalations",available);
+  show("wfEscalations",available);
+  if (!available) {
+    show("escalationPanel",false);
+    $("escalationList").replaceChildren();
+    escalationRenderKey = null;
+    return;
+  }
+  const rows = escalationRows(model);
+  const open = rows.filter(row=>row.state!=="closed").length;
+  text("jumpEscalations",open ? "升级中心 · "+open+" 待办" : "升级中心");
+  if ($("escalationPanel").hidden) return;
+  const contexts = new Map(rows.map(row=>[row.id,escalationContext(row.job)]));
+  const key = JSON.stringify([model.version,escalationFocus,rows.map(row=>[row.id,row.overdue,contexts.get(row.id)])]);
+  if (key===escalationRenderKey) return;
+  escalationRenderKey = key;
+  const list = $("escalationList");
+  const expanded = new Set(Array.from(list.querySelectorAll("details[open]"),node=>Number(node.dataset.escalationCase)));
+  const groups = new Map([["待我决定",[]],["待补证、设计或复验",[]],["已处理",[]]]);
+  for (const row of rows) {
+    const supplements = Array.isArray(row.history) && row.history.some(entry=>entry?.decision==="supplement");
+    const bucket = row.state==="closed" ? "已处理" : row.state==="open" && !row.overdue &&
+      (row.report?.kind!=="blocked" || supplements) ? "待我决定" : "待补证、设计或复验";
+    groups.get(bucket).push(row);
+  }
+  list.replaceChildren();
+  for (const [bucket,cases] of groups) {
+    if (!cases.length) continue;
+    list.append(group("stack tight",el("h3",bucket+" · "+cases.length),
+      ...cases.map(row=>escalationCard(row,expanded.has(row.id) || row.id===escalationFocus,contexts.get(row.id)))));
+  }
+  if (!rows.length) list.append(el("p","当前项目暂无升级上报。","empty"));
+}
+
+function openEscalations(id=null) {
+  if (!Array.isArray(state?.team?.escalations?.cases)) return;
+  navigate("commandCenter",()=>{
+    escalationFocus = id;
+    escalationRenderKey = null;
+    show("escalationPanel",true);
+    renderEscalations(state.team.escalations);
+    const target = id==null ? $("escalationPanel") :
+      $("escalationList").querySelector('[data-escalation-case="'+id+'"] summary') || $("escalationPanel");
+    target.focus({preventScroll:true});
+    target.scrollIntoView({block:"start"});
+  });
+}
+
+$("jumpEscalations").onclick = () => openEscalations();
+$("closeEscalations").onclick = () => {
+  show("escalationPanel",false);
+  $("jumpEscalations").focus({preventScroll:true});
+};
+$("wfEscalations").onclick = () => openEscalations();
+
 function renderTeam() {
   forgetEvidenceResults();
   renderBatches(state.team?.integration);
@@ -7639,6 +7840,7 @@ function renderTeam() {
   for (const button of all("[data-team-nav]")) button.hidden = !model;
   renderSprints(model?.sprint);
   renderCommandCenter(model?.command_center);
+  renderEscalations(model?.escalations);
   renderDesign();
   renderResources();
   show("gatewayTab",Boolean(model?.gateway));
