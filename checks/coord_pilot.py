@@ -1,0 +1,97 @@
+"""Exercise the companion through the public loopback API and an isolated fixture."""
+from hashlib import sha256
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from s4b_web import request
+from s7_native import MARKER, calls, trial
+from s79_sprint import orders, send_scope
+
+
+def digest(data):
+    return sha256(data).hexdigest()
+
+
+def write(path, data):
+    path.write_text(json.dumps(data), encoding='utf8')
+    return digest(path.read_bytes())
+
+
+def test(p, binary):
+    orders(p, 'S7-B1', 'S7-A1', 'S7-A2')
+    (p.work / 'release-first').touch()
+    p.call('team', request(p, 'board', 'move', id=1, column='hold',
+                           version=p.status()['items'][0]['plan']['version']))
+    p.call('team', request(p, 'planning', 'order', version=0, groups=[1, 3, 2],
+                           reason='initial pilot order'))
+    send_scope(p, 'classify', jobs=[2, 3], line='backlog', approved=True, reason='pilot')
+    s = p.status()
+    policy = {k: s[k] for k in ('mode', 'root', 'build', 'baseline')}
+    policy.update(schema=1, id='pilot-scope', epoch=s['team']['gateway']['epoch'],
+                  owner='pilot coordinator', zone='-05:00', deferred=[1], batches=[], jobs=[],
+                  runtime_sha256='a' * 64)
+    d = p.work / 'coord'
+    d.mkdir()
+    manifest = d / 'scope.json'
+    for j in s['items'][1:]:
+        i = j['id']
+        fp = digest((j['title'] + '\n' + j['detail']).encode())
+        job = dict(id=i, group=j['group'], fingerprint=fp, complexity='simple', paid=i == 2,
+                   brief='synthetic original checklist', accept='text', text_only=True,
+                   required=['candidate-' + j['title']])
+        policy['jobs'].append(job)
+        policy['batches'].append(dict(name=f'Pilot-{i}', goal='test recovery', jobs=[i]))
+    log = d / 'proof-3.log'
+    log.write_bytes(b'isolation OK')
+    proof = dict(job=3, fingerprint=fp, suite='isolation', passed=True, build=s['build'],
+                 log_sha256=digest(log.read_bytes()))
+    job.update(accept='evidence', text_only=False, suite='isolation',
+               proof_sha256=write(d / 'proof-3.json', proof))
+    pin = write(manifest, policy)
+
+    def invoke(verb='run', fail='', expected=pin):
+        result = subprocess.run([binary, 'pilot', p.path, p.work / 'source', str(p.port),
+                                 d, manifest, expected, verb], timeout=100, capture_output=True)
+        print(result.stdout.decode(), result.stderr.decode(), flush=True)
+        assert result.returncode == int(bool(fail))
+        assert fail in result.stderr.decode()
+
+    invoke(fail='digest changed', expected='0' * 64)
+    for name in ['STOP', 'pending']:
+        (d / name).touch()
+        invoke(fail='blocked by ' + name)
+        (d / name).unlink()
+    log.write_bytes(b'wrong')
+    invoke(fail='test log mismatch')
+    log.write_bytes(b'isolation OK')
+    invoke('preview')
+    assert s['revision'] == p.status()['revision'] and not calls(p)
+    invoke('once')
+    assert p.status()['revision'] > s['revision']
+    invoke()
+    final = p.status()
+    print('states', [j['state'] for j in final['items']], final['scheduler']['state'],
+          'sprints', [r['state'] for r in final['team']['sprint']['rows']])
+    assert final['items'][0]['plan'] == s['items'][0]['plan']
+    assert all(j['state'] == 'done' for j in final['items'][1:])
+    rows = final['team']['sprint']['rows']
+    assert len(rows) == 2 and all(r['state'] == 'closed' and r['target'] for r in rows)
+    assert final['team']['command_center']['audit']['ok']
+    invoke()
+    assert final['revision'] == p.status()['revision']
+    assert [phase for _, phase, _ in calls(p)] == ['check', 'review', 'work', 'check', 'review']
+    gate = final['team']['gateway']['codex']
+    assert gate['deepseek_used'] == 1 and gate['codex_used'] == 5
+    audit = final['team']['command_center']['audit']['operations']
+    assert len({op['run'] for op in audit if op['event'] == 'receipt'}) == 6
+    print('PASS: two scopes, six unique calls, no replay, held original unchanged')
+
+
+if __name__ == '__main__':
+    host, fixture, binary = [Path(f).resolve(strict=True) for f in sys.argv[1:]]
+    if not __debug__ or MARKER.encode() not in fixture.read_bytes() or host == fixture:
+        raise SystemExit('requires checks/s7_fixture.rs and assertions')
+    trial(host, fixture, digest(host.read_bytes()), lambda p: test(p, binary))

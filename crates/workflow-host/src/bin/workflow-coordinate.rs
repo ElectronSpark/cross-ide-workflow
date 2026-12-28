@@ -1,0 +1,341 @@
+#[path = "coord/client.rs"]
+mod client;
+#[path = "coord/execution.rs"]
+mod execution;
+#[path = "coord/plan.rs"]
+mod plan;
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    env,
+    fs::{self, File},
+    path::Path,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+fn sha(data: impl AsRef<[u8]>) -> String {
+    format!("{:x}", Sha256::digest(data))
+}
+fn read(path: &Path, pin: &str) -> Result<Value, String> {
+    let meta = fs::symlink_metadata(path).map_err(|_| "missing manifest")?;
+    if !meta.is_file() || meta.len() > 2_000_000 {
+        return Err("invalid manifest".into());
+    }
+    let bytes = fs::read(path).map_err(|_| "read manifest")?;
+    if sha(&bytes) != pin {
+        return Err("manifest digest changed".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "invalid JSON".into())
+}
+
+fn item(s: &Value, id: u64) -> Result<&Value, String> {
+    s["items"]
+        .as_array()
+        .and_then(|v| v.iter().find(|j| j["id"] == id))
+        .ok_or_else(|| "original missing".into())
+}
+
+fn scope(s: &Value, p: &mut Value, dir: &Path) -> Result<(), String> {
+    if p["schema"] != 1
+        || p["mode"] != s["mode"]
+        || p["root"] != s["root"]
+        || p["build"] != s["build"]
+        || p["epoch"] != s["team"]["gateway"]["epoch"]
+        || p["baseline"] != s["baseline"]
+        || p["epoch"].as_str().is_none_or(str::is_empty)
+        || s["paused"] != false
+        || s["team"]["command_center"]["audit"]["ok"] != true
+        || !(s["issue"].is_null() || s["issue"] == "")
+    {
+        return Err("project, epoch, health or stop gate changed".into());
+    }
+    for r in p["jobs"].as_array_mut().ok_or("missing jobs")? {
+        let id = r["id"].as_u64().ok_or("invalid id")?;
+        let j = item(s, id)?;
+        let fp = sha(format!(
+            "{}\n{}",
+            j["title"].as_str().ok_or("title")?,
+            j["detail"].as_str().ok_or("detail")?
+        ));
+        let brief = r["brief"].as_str().ok_or("brief")?;
+        if r["fingerprint"] != fp
+            || j["group"] != r["group"]
+            || j["plan"]["cancelled"] != false
+            || j["plan"]["held"] != false
+            || brief.trim() != brief
+            || brief.contains('\0')
+            || brief.chars().count() > 2200
+            || j["plan"]["brief"]
+                .as_str()
+                .is_some_and(|v| !v.is_empty() && v != brief)
+            || r["required"].as_array().is_none_or(Vec::is_empty)
+        {
+            return Err(format!("scope, hold or original changed: #{id}"));
+        }
+        r["evidence_ready"] = json!(false);
+        match r["accept"].as_str() {
+            Some("text") if r["text_only"] == true => {}
+            Some("evidence") => {
+                let proof = read(
+                    &dir.join(format!("proof-{id}.json")),
+                    r["proof_sha256"].as_str().ok_or("proof pin")?,
+                )?;
+                if proof["job"] != id
+                    || proof["fingerprint"] != fp
+                    || proof["build"] != s["build"]
+                    || proof["passed"] != true
+                    || proof["suite"] != r["suite"]
+                    || proof["suite"].as_str().is_none_or(str::is_empty)
+                    || proof["log_sha256"]
+                        .as_str()
+                        .is_none_or(|v| v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    return Err(format!("proof mismatch: #{id}"));
+                }
+                let path = dir.join(format!("proof-{id}.log"));
+                if !fs::symlink_metadata(&path)
+                    .is_ok_and(|m| m.is_file() && m.len() > 0 && m.len() <= 32 * 1024 * 1024)
+                    || sha(fs::read(path).map_err(|_| "missing test log")?) != proof["log_sha256"]
+                {
+                    return Err("test log mismatch".into());
+                }
+                r["evidence_ready"] = json!(true);
+            }
+            _ => return Err("unknown acceptance boundary".into()),
+        }
+    }
+    Ok(())
+}
+
+fn clear(dir: &Path) -> Result<(), String> {
+    for name in ["STOP", "pending"] {
+        match fs::symlink_metadata(dir.join(name)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err(format!("blocked by {name}")),
+        }
+    }
+    Ok(())
+}
+
+fn unused(s: &Value) -> bool {
+    let g = &s["team"]["gateway"]["codex"];
+    g["enabled"] == false
+        && g.get("pending") == Some(&Value::Null)
+        && (g["remaining"] == 0
+            || (g.get("remaining") == Some(&Value::Null)
+                && g["used"] == 0
+                && s["team"]["planning"]["blocked"] == ""))
+}
+fn choose(s: &Value, p: &Value) -> Result<Value, String> {
+    let a = plan::plan(s, p)?;
+    let targets = if a["area"] == "sprint" && a["body"]["op"] == "draft" {
+        a["body"]["jobs"]
+            .as_array()
+            .ok_or("missing targets")?
+            .to_vec()
+    } else if a["phase"] == "dispatch" {
+        vec![a["job"].clone()]
+    } else {
+        vec![]
+    };
+    for target in targets {
+        let id = target.as_u64().ok_or("target")?;
+        let r = p["jobs"]
+            .as_array()
+            .ok_or("scope")?
+            .iter()
+            .find(|r| r["id"] == id)
+            .ok_or("unapproved target")?;
+        let j = item(s, id)?;
+        if r["brief"] != "" && j["plan"]["brief"].as_str().unwrap_or_default().is_empty() {
+            if j["attempt"] != 0
+                || j["run"] != 0
+                || j["state"] != "queued"
+                || s["team"]["planning"]["version"] == 0
+                || !unused(s)
+            {
+                return Err("brief requires pristine ordered job".into());
+            }
+            return Ok(
+                json!({"api":"team","area":"board","body":{"op":"move","id":id,"version":j["plan"]["version"],"column":"hold"}}),
+            );
+        }
+    }
+    if let Some(id) = a["job"].as_u64() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "clock")?
+            .as_secs();
+        return execution::step(s, p, id, now);
+    }
+    Ok(a)
+}
+
+// Never infer ownership of a held card on restart. Only finish this process's
+// acknowledged first move against its exact successor revision.
+fn bind(c: &client::Client, dir: &Path, s: &Value, p: &Value, id: u64) -> Result<(), String> {
+    let next = c.status()?;
+    let j = item(&next, id)?;
+    let old = item(s, id)?;
+    let brief = &p["jobs"]
+        .as_array()
+        .ok_or("scope")?
+        .iter()
+        .find(|r| r["id"] == id)
+        .ok_or("binding")?["brief"];
+    // The host may also advance its scheduler cursor after a board move.
+    // The card itself must have exactly one new version and the same owner scope.
+    let prior = s["team"]["version"].as_u64().ok_or("version")?;
+    if !next["team"]["version"]
+        .as_u64()
+        .is_some_and(|n| n > prior && n - prior <= 2)
+        || next["team"]["planning"]["version"] != s["team"]["planning"]["version"]
+        || next["team"]["gateway"]["codex"]["version"] != s["team"]["gateway"]["codex"]["version"]
+        || j["plan"]["moves"]
+            .as_array()
+            .and_then(|m| m.last())
+            .is_none_or(|v| v["op"] != "move" || v["version"] != j["plan"]["version"])
+        || j["plan"]["version"] != old["plan"]["version"].as_u64().ok_or("row")? + 1
+        || next["runtime"] != s["runtime"]
+        || next["team"]["gateway"]["epoch"] != p["epoch"]
+        || j["plan"]["held"] != true
+        || j["state"] != "queued"
+        || j["title"] != old["title"]
+        || j["detail"] != old["detail"]
+        || !unused(&next)
+    {
+        return Err(format!(
+            "brief interleaving, preserve hold: versions {} -> {}, card {} -> {}, unused {}",
+            prior,
+            next["team"]["version"],
+            old["plan"]["version"],
+            j["plan"]["version"],
+            unused(&next)
+        ));
+    }
+    clear(dir)?;
+    c.submit(dir,&next,&json!({"api":"team","area":"board","body":{"op":"move","id":id,"version":j["plan"]["version"],"column":"todo","brief":brief}}))
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    let [mode, home, root, port, state, manifest, pin, verb] = &args[..] else {
+        return Err("MODE HOME ROOT PORT STATE POLICY SHA256 preview|once|run".into());
+    };
+    if !matches!(verb.as_str(), "preview" | "once" | "run") {
+        return Err("invalid mode".into());
+    }
+    let dir = Path::new(state);
+    if !fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        return Err("invalid state directory".into());
+    }
+    let c = client::open(
+        Path::new(home),
+        Path::new(root),
+        mode,
+        port.parse().map_err(|_| "port")?,
+    )?;
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(Path::new(home).join("coordinator.lock"))
+        .map_err(|_| "lock")?;
+    lock.try_lock()
+        .map_err(|_| "project coordinator already running")?;
+    if mode == "selfhost"
+        && Path::new(home)
+            .parent()
+            .map(|p| p.join("coordinate-v1"))
+            .as_deref()
+            != Some(dir)
+    {
+        return Err("selfhost requires its original journal directory".into());
+    }
+    let mut waiting = Instant::now();
+    let mut last = None;
+    let mut prev = String::new();
+    let mut changes = 0;
+    loop {
+        clear(dir)?;
+        let mut p = read(Path::new(manifest), pin)?;
+        let s = c.status()?;
+        scope(&s, &mut p, dir)?;
+        let busy = s["busy"] == true
+            || !s["team"]["gateway"]["codex"]["pending"].is_null()
+            || s["executor_seat"]["state"] != "free";
+        let a = if busy {
+            json!({"wait":"in flight"})
+        } else {
+            choose(&s, &p)?
+        };
+        let tag=json!({"revision":s["revision"],"area":a["area"],"op":a["body"]["op"],"id":a["body"]["id"],"wait":a["wait"]}).to_string();
+        if prev != tag {
+            println!("{tag}");
+            prev = tag;
+            waiting = Instant::now()
+        }
+        if verb == "preview" {
+            return Ok(());
+        }
+        if !a["wait"].is_null() {
+            if s["items"].as_array().is_some_and(|js| {
+                js.iter().any(|j| {
+                    matches!(
+                        j["state"].as_str(),
+                        Some("blocked" | "returned" | "uncertain")
+                    )
+                })
+            }) {
+                return Err("job needs reconciliation".into());
+            }
+            if verb != "run"
+                || !(busy
+                    || s["team"]["gateway"]["codex"]["enabled"] == true
+                        && s["team"]["gateway"]["codex"]["remaining"]
+                            .as_u64()
+                            .unwrap_or(0)
+                            > 0
+                        && s["items"]
+                            .as_array()
+                            .is_some_and(|js| js.iter().all(|j| j["state"] != "acceptance")))
+            {
+                return Ok(());
+            }
+            if waiting.elapsed() > Duration::from_secs(1800) {
+                return Err("no observed progress".into());
+            }
+            std::thread::sleep(Duration::from_millis(if mode == "pilot" {
+                180
+            } else {
+                5000
+            }));
+            continue;
+        }
+        let version = s["team"]["version"].as_u64().ok_or("no revision")?;
+        if last.is_some_and(|v| version <= v)
+            || changes >= 16 * p["jobs"].as_array().ok_or("jobs")?.len() + 8
+        {
+            return Err("no progress or action bound reached".into());
+        }
+        clear(dir)?;
+        c.submit(dir, &s, &a)?;
+        if a["area"] == "board" {
+            bind(&c, dir, &s, &p, a["body"]["id"].as_u64().ok_or("job")?)?
+        }
+        if verb == "once" {
+            return Ok(());
+        }
+        changes += 1;
+        last = Some(version);
+    }
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("{e}");
+        std::process::exit(1)
+    }
+}

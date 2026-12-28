@@ -1,0 +1,822 @@
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use workflow_application::model_policy::{self, Complexity, Conditions, Effective, Role};
+
+const ASTRA: &str = "gpt-6.3-astra";
+const SOL: &str = "gpt-6.2-sol";
+const DEEPSEEK: &str = "deepseek-v4-pro";
+const ROLE_POLICY: u64 = 2;
+
+fn rows(value: &Value) -> &[Value] {
+    value.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn one<T>(mut list: impl Iterator<Item = T>) -> Option<T> {
+    let first = list.next()?;
+    list.next().is_none().then_some(first)
+}
+
+fn wait(reason: &str) -> Value {
+    json!({"wait":reason})
+}
+
+fn team(area: &str, body: Value) -> Value {
+    json!({"api":"team","area":area,"body":body})
+}
+
+fn command(op: &str, job: &Value, reason: Value) -> Value {
+    json!({"api":"command","body":{"op":op,"id":job["id"],"attempt":job["attempt"],
+        "run":job["run"],"reason":reason}})
+}
+
+fn text(value: &Value) -> Option<&str> {
+    value.as_str().filter(|s| !s.trim().is_empty())
+}
+
+fn hash(s: &str) -> String {
+    format!("{:x}", Sha256::digest(s.as_bytes()))
+}
+
+fn digest(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+fn session(value: &Value) -> Option<String> {
+    let id = value.as_str()?;
+    (id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+        && id.bytes().any(|b| b.is_ascii_hexdigit() && b != b'0'))
+    .then(|| id.to_ascii_lowercase())
+}
+
+struct Job<'a> {
+    card: &'a Value,
+    rule: &'a Value,
+    team: &'a Value,
+    center: &'a Value,
+    hint: &'a Value,
+    gate: &'a Value,
+    items: &'a [Value],
+    complexity: Complexity,
+    evidence: &'a str,
+    now: u64,
+}
+
+impl Job<'_> {
+    fn operations(&self) -> impl Iterator<Item = &Value> {
+        rows(&self.center["audit"]["operations"])
+            .iter()
+            .filter(|op| op["job"] == self.card["id"] && op["group"] == self.card["group"])
+    }
+
+    fn receipts(&self, phase: &str) -> impl Iterator<Item = &Value> {
+        self.operations()
+            .filter(move |op| op["attempt"] == self.card["attempt"] && op["phase"] == phase)
+    }
+
+    fn permit_scope(&self, permit: &Value) -> bool {
+        rows(&permit["groups"]).contains(&self.card["group"])
+    }
+
+    fn phase_proof(&self, phase: &str, payload: &str, identity: &str) -> Option<u64> {
+        let event = |kind| one(self.receipts(phase).filter(|row| row["event"] == kind));
+        let reserved = event("reserved")?;
+        let launched = event("launched")?;
+        let receipt = event("receipt")?;
+        let run = reserved["run"].as_u64().filter(|n| *n > 0)?;
+        let permit = one(rows(&self.center["permits"]).iter().filter(|p| {
+            p["id"].is_u64() && p["id"] == reserved["permit"] && self.permit_scope(p)
+        }))?;
+        let start = &reserved["facts"];
+        let result = &receipt["facts"];
+        let selection = &start["selection"];
+        let using_codex = selection["executor"] == "codex";
+        let model = selection["model"].as_str()?;
+        // The CLI may omit the provider model field. The persisted launch
+        // selection remains mandatory; a contradictory model is a hard stop.
+        let reported = &result["meter"]["reported_model"];
+        let launch_model_matches = reported.is_null() || reported == model;
+        let model_ok = if phase != "work" {
+            using_codex && model == ASTRA && launch_model_matches
+        } else if using_codex {
+            let maker = if self.complexity == Complexity::Complex {
+                ASTRA
+            } else {
+                SOL
+            };
+            model == maker && launch_model_matches
+        } else {
+            self.complexity == Complexity::Simple
+                && selection["executor"] == "deepseek-harness"
+                && model == DEEPSEEK
+                && result["provider"]["model"] == DEEPSEEK
+                && (permit["models"]["paid_calls"] == 1 || permit["route"]["paid_calls"] == 1)
+                && self.card["attempt"] == 1
+        };
+        let binding_ok = match phase {
+            "work" => {
+                start["session_sha256"].is_null()
+                    && start["binding"].is_null()
+                    && result["binding"].is_null()
+            }
+            "check" => {
+                start["session_sha256"].is_null()
+                    && start["binding"].is_null()
+                    && result["binding"] == self.card["binding"]
+            }
+            _ => {
+                start["binding"] == self.card["binding"]
+                    && result["binding"] == self.card["binding"]
+                    && start["session_sha256"] == hash(identity)
+                    && self.card["selection"] == *selection
+            }
+        };
+        (model_ok
+            && binding_ok
+            && launched["run"] == run
+            && receipt["run"] == run
+            && launched["permit"] == reserved["permit"]
+            && receipt["permit"] == reserved["permit"]
+            && matches!(
+                permit["op"].as_str(),
+                Some("activate" | "codex_budget" | "narrow")
+            )
+            && permit["epoch"] == start["epoch"]
+            && text(&start["epoch"]).is_some()
+            && start["epoch"] == result["epoch"]
+            && permit["until"]
+                .as_u64()
+                .zip(reserved["time"].as_u64())
+                .is_some_and(|(until, at)| at <= until)
+            && start["role_policy"] == ROLE_POLICY
+            && selection["tier"] == "standard"
+            && start["executor"] == selection["executor"]
+            && launched["facts"]["wrapper"] == true
+            && digest(&launched["facts"]["started_sha256"])
+            && launched["facts"]["started_sha256"] == result["started_sha256"]
+            && start["fence"].as_u64().is_some_and(|n| n > 0)
+            && start["fence"] == result["fence"]
+            && digest(&start["input_sha256"])
+            && start["input_sha256"] == result["input_sha256"]
+            && digest(&result["result_sha256"])
+            && result["transport_ok"] == true
+            && result["valid"] == true
+            && result["next_state"]
+                == if phase == "review" {
+                    "acceptance"
+                } else {
+                    "queued"
+                }
+            && result["session_sha256"] == hash(identity)
+            && result["digest"] == hash(payload))
+        .then_some(run)
+    }
+
+    fn reviewer(&self, author: &str) -> Option<String> {
+        let reviewer = session(&self.card["reviewer"])?;
+        let binding = &self.card["binding"];
+        let digest = rows(&binding["digest"]);
+        (author != reviewer
+            && binding["task"] == self.card["task"]
+            && self.card["task"].as_u64().is_some_and(|n| n > 0)
+            && binding["revision"].as_u64().is_some_and(|n| n > 0)
+            && binding["branch"].as_u64().is_some_and(|n| n > 0)
+            && binding["seat"] == "Blind"
+            && digest.len() == 32
+            && digest.iter().all(|v| v.as_u64().is_some_and(|n| n <= 255))
+            && !self.items.iter().any(|item| {
+                session(&item["author"]).as_ref() == Some(&reviewer)
+                    || (item["id"] != self.card["id"]
+                        && session(&item["reviewer"]).as_ref() == Some(&reviewer))
+                    || rows(&item["prior"]).iter().any(|prior| {
+                        ["author", "reviewer"]
+                            .iter()
+                            .any(|field| session(&prior[*field]).as_ref() == Some(&reviewer))
+                    })
+            }))
+        .then_some(reviewer)
+    }
+
+    fn checked(&self, author: &str) -> Option<u64> {
+        let reviewer = self.reviewer(author)?;
+        let check = self.phase_proof("check", "CLEAN", &reviewer)?;
+        let binding = &self.card["binding"];
+        (check
+            .checked_add(1000)
+            .is_some_and(|id| binding["reviewer"] == id)
+            && binding["context"] == binding["reviewer"])
+            .then_some(check)
+    }
+
+    fn acceptance(&self) -> Value {
+        if self.hint["kind"] != "acceptance" || self.card["phase"] != "review" {
+            return wait("原单的签收门仍未通过");
+        }
+        let Some(candidate) = text(&self.card["candidate"]) else {
+            return wait("缺少冻结候选");
+        };
+        let Some(author) = session(&self.card["author"]) else {
+            return wait("原制作身份无法核对");
+        };
+        let Some(reviewer) = self.reviewer(&author) else {
+            return wait("独验身份或候选绑定无法核对");
+        };
+        let review = self.card["review"].as_str().unwrap_or_default();
+        if !review
+            .split_once('\n')
+            .is_some_and(|(verdict, note)| verdict.trim() == "PASS" && !note.trim().is_empty())
+        {
+            return wait("缺少带依据的原单 PASS");
+        }
+        let proofs = self
+            .phase_proof("work", candidate, &author)
+            .zip(self.checked(&author))
+            .zip(self.phase_proof("review", review, &reviewer));
+        if !proofs.is_some_and(|((work, check), review)| {
+            work < check && check < review && self.card["run"] == review
+        }) {
+            return wait("制作、自检与 Astra 标准档独验的原操作和回件未核齐");
+        }
+        let gates = rows(&self.team["validation_gates"]);
+        let gate = one(gates.iter().filter(|row| row["job"] == self.card["id"]));
+        let evidence = self.rule["accept"] == "evidence";
+        if evidence && self.rule["evidence_ready"] != true {
+            return wait("外层尚未确认原候选的实测证据");
+        }
+        if (!self.card["validation"].is_null()
+            || !self.card["proposal"].is_null()
+            || gates.iter().any(|row| row["job"] == self.card["id"]))
+            && !gate.is_some_and(|row| {
+                row["ready"] == true
+                    && row["pending"] == false
+                    && row["approval"].is_u64()
+                    && row["approval"] == self.card["validation"]
+            })
+        {
+            return wait("原生隔离验证尚不可签收");
+        }
+        if rows(&self.rule["required"]).iter().any(|item| {
+            !item
+                .as_str()
+                .is_some_and(|required| candidate.contains(required))
+        }) {
+            return wait("冻结候选缺少原授权条款，沿原单核对");
+        }
+        command(
+            "accept",
+            self.card,
+            json!("原候选、两阶段独验、回件和验收条款已核对"),
+        )
+    }
+
+    fn dispatch(&self, policy: &Value) -> Result<Value, String> {
+        let id = &self.card["id"];
+        if self.card["group"] != *id {
+            return Ok(wait("派发许可仅可覆盖原队首单独目标"));
+        }
+        if self.gate["remaining"].as_u64().is_some_and(|n| n > 0) {
+            return Ok(wait("已有额度或旧额度尚未核销，等待原许可"));
+        }
+        if self.gate["failures"].as_u64().is_some_and(|n| n > 0)
+            || self.gate["cooldown"].as_u64().is_some_and(|n| n > self.now)
+            || self.card["error"] != ""
+        {
+            return Ok(wait("执行故障或冷却尚待核对"));
+        }
+        let Some(resource) = one(rows(&self.team["resource_center"]["queue"])
+            .iter()
+            .filter(|r| r["job"] == *id))
+        else {
+            return Ok(wait("资源与队列条件尚未核齐"));
+        };
+        if resource["selected"] != true
+            || resource["reason"] != "通道待核准"
+            || !resource["queue_barrier"].is_null()
+            || !resource["scope_conflict"].is_null()
+            || resource["sprint_blocked"] == true
+            || !matches!(self.hint["kind"].as_str(), Some("approval" | "activate"))
+        {
+            return Ok(wait("原队首存在前置、资源、排期或审批门禁"));
+        }
+        let same_stage = |r: &&Value| {
+            r["job"] == *id
+                && r["group"] == self.card["group"]
+                && r["attempt"] == self.card["attempt"]
+                && r["phase"] == self.card["phase"]
+                && r["run"] == self.card["run"]
+                && r["kind"] == "dispatch"
+        };
+        let requests = rows(&self.center["requests"]);
+        let Some(row) = one(requests
+            .iter()
+            .filter(same_stage)
+            .filter(|r| r["active"] == true))
+        else {
+            return Ok(wait("等待原单生成唯一有效派发申请"));
+        };
+        let Some(key) = text(&row["key"]) else {
+            return Ok(wait("派发申请缺少有效原号"));
+        };
+        if row["version"] != self.gate["version"]
+            || row["affected"] != json!([id])
+            || self.hint["key"] != key
+            || self.hint["request"] != row["id"]
+            || row["references"]
+                .as_array()
+                .is_none_or(|links| links.iter().any(|link| link["valid"] != true))
+        {
+            return Ok(wait("原申请范围、版本或签认依据已变化"));
+        }
+        let answers = rows(&self.center["answers"]);
+        let answer = answers
+            .iter()
+            .rev()
+            .find(|a| a["key"] == key && a["choice"] != "explain");
+        let previously_answered = answers.iter().any(|a| {
+            a["choice"] != "explain"
+                && requests
+                    .iter()
+                    .filter(same_stage)
+                    .any(|r| r["key"] == a["key"])
+        });
+        let permits = rows(&self.center["permits"]);
+        let last_permit = permits.iter().rev().find(|p| self.permit_scope(p));
+        if last_permit.is_some_and(|p| {
+            (matches!(
+                p["op"].as_str(),
+                Some("withdraw" | "codex_stop" | "invalidate")
+            ) || p["until"].as_u64().is_none_or(|n| n <= self.now)
+                || p["epoch"] != self.team["gateway"]["epoch"])
+                && !answer.is_some_and(|a| {
+                    a["time"]
+                        .as_u64()
+                        .zip(p["time"].as_u64())
+                        .is_some_and(|(a, p)| a > p)
+                })
+        }) {
+            return Ok(wait("原通道已撤销、过期或换代，须按原号核对"));
+        }
+
+        let work = self.card["phase"] == "work";
+        let models = &self.team["resource_center"]["models"];
+        let (grant, limit) = if work {
+            if self.card["attempt"] != 0
+                || self.card["task"] != 0
+                || self.card["run"] != 0
+                || self.card["reason"] != ""
+                || self.card["candidate"] != ""
+                || self.operations().next().is_some()
+                || last_permit.is_some()
+            {
+                return Ok(wait("制作或退修已有原操作，禁止另批或再次付费"));
+            }
+            let Some(model_version) = models["version"].as_u64() else {
+                return Ok(wait("缺少模型策略版本"));
+            };
+            let Some(model) = one(rows(&models["jobs"]).iter().filter(|r| r["job"] == *id)) else {
+                return Ok(wait("缺少该工单的模型策略"));
+            };
+            let Ok(mut effective) = serde_json::from_value::<Effective>(model["effective"].clone())
+            else {
+                return Ok(wait("工单模型策略尚未解析"));
+            };
+            let exhausted =
+                models["account_status"] == "exhausted" && models["account_exhaustion"].is_object();
+            let paid = self.rule["paid"] == true
+                && self.complexity == Complexity::Simple
+                && !exhausted
+                && effective.allow_deepseek
+                && effective.max_paid_calls > 0
+                && effective.prefer != model_policy::Preference::Codex;
+            let force_codex = exhausted && effective.prefer == model_policy::Preference::Deepseek;
+            if effective.tier != "standard" || force_codex {
+                if previously_answered {
+                    return Ok(wait("已有答复，原模型策略无法按标准档及现有许可重配"));
+                }
+                let mut layer = models["layers"][format!("job:{id}")]
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default();
+                if force_codex {
+                    effective.prefer = model_policy::Preference::Codex;
+                    layer.insert("prefer".into(), json!(effective.prefer));
+                }
+                layer.insert("tier".into(), json!("standard"));
+                return Ok(team(
+                    "resource_center",
+                    json!({"op":"model_layer","level":"job","id":id,
+                    "version":model_version,"reason":self.evidence,"layer":layer}),
+                ));
+            }
+            if paid && !digest(&policy["runtime_sha256"]) {
+                return Err("获准的 Harness 单次制作缺少运行程序 SHA-256".into());
+            }
+            let allow_revision = self.rule["allow_revision"] == true;
+            let allow_failover = paid && self.rule["allow_failover"] == true;
+            if model_policy::select(
+                &effective,
+                Conditions {
+                    role: Role::Make,
+                    complexity: self.complexity,
+                    paid_left: u64::from(paid),
+                    deepseek_ready: true,
+                    codex_ready: true,
+                    allow_failover,
+                    uncertain: false,
+                },
+            )
+            .is_err()
+            {
+                return Ok(wait("当前模型策略无法选出授权的标准档制作模型"));
+            }
+            (
+                json!({"job":id,"version":model_version,"complexity":self.complexity,"paid_calls":u64::from(paid),
+                "allow_failover":allow_failover,"allow_revision":allow_revision,
+                "runtime_sha256":if paid { policy["runtime_sha256"].as_str().unwrap_or_default() } else { "" }}),
+                if allow_revision { 6 } else { 3 },
+            )
+        } else {
+            let Some((author, candidate)) =
+                session(&self.card["author"]).zip(text(&self.card["candidate"]))
+            else {
+                return Ok(wait("旧单制作候选缺少原身份或内容"));
+            };
+            let Some(work_run) = self.phase_proof("work", candidate, &author) else {
+                return Ok(wait("旧单制作的原操作回件尚未核齐"));
+            };
+            let limit = match self.card["phase"].as_str() {
+                Some("check")
+                    if self.card["run"] == work_run && self.receipts("check").next().is_none() =>
+                {
+                    2
+                }
+                Some("review")
+                    if self
+                        .checked(&author)
+                        .is_some_and(|n| self.card["run"] == n && work_run < n)
+                        && self.receipts("review").next().is_none() =>
+                {
+                    1
+                }
+                _ => return Ok(wait("原复核进度或回件未决，禁止重复复核")),
+            };
+            (Value::Null, limit)
+        };
+
+        if let Some(answer) = answer {
+            let Some(until) = answer["until"].as_u64().filter(|&n| n > self.now) else {
+                return Ok(wait("原答复已拒绝、暂缓或到期"));
+            };
+            if row["approval"] != "activate"
+                || answer["choice"] != "approve"
+                || answer["epoch"] != self.team["gateway"]["epoch"]
+                || answer["request"] != row["id"]
+                || answer["version"] != row["version"]
+                || answer["group"] != row["group"]
+                || answer["references"] != row["references"]
+                || answer["role_policy"] != ROLE_POLICY
+                || answer["models"] != grant
+                || !answer["route"].is_null()
+                || answer["limit"] != limit
+                || permits
+                    .iter()
+                    .any(|p| rows(&p["answers"]).contains(&answer["id"]))
+                || (!grant.is_null() && answer["model_binding"]["grant"] != grant)
+            {
+                return Ok(wait("原答复已消费、失效或与当前模型许可不一致"));
+            }
+            return Ok(team(
+                "command_center",
+                json!({"op":"activate","keys":[key],"limit":limit,
+                "until":until,"models":grant,"evidence":self.evidence}),
+            ));
+        }
+        if previously_answered || row["approval"] != "approval" {
+            return Ok(wait("原阶段已有答复或申请不再待批，须沿原号核对"));
+        }
+        let until = self.now.checked_add(3600).ok_or("核准期限超出范围")?;
+        Ok(team(
+            "command_center",
+            json!({"op":"ballot","answers":[{"key":key,"choice":"approve",
+            "reason":self.evidence,"limit":limit,"until":until,"models":grant}]}),
+        ))
+    }
+}
+
+pub fn step(s: &Value, policy: &Value, id: u64, now: u64) -> Result<Value, String> {
+    let evidence = text(&policy["id"])
+        .filter(|name| !name.contains('\0') && name.chars().count() <= 140)
+        .map(|name| format!("本机工程授权 {name} · 原工单 #{id}"))
+        .ok_or("缺少有效本机授权编号")?;
+    let rules = policy["jobs"].as_array().ok_or("缺少工单授权清单")?;
+    let rule = one(rules.iter().filter(|r| r["id"] == id)).ok_or("原工单没有唯一授权")?;
+    let complexity = match rule["complexity"].as_str() {
+        Some("complex") => Complexity::Complex,
+        Some("simple") => Complexity::Simple,
+        _ => return Err("工单复杂度未核定".into()),
+    };
+    if !matches!(rule["accept"].as_str(), Some("text" | "evidence"))
+        || !rule["paid"].is_boolean()
+        || rule["required"]
+            .as_array()
+            .is_none_or(|r| r.iter().any(|x| text(x).is_none()))
+        || ["allow_revision", "allow_failover", "evidence_ready"]
+            .iter()
+            .any(|field| !rule[*field].is_null() && !rule[*field].is_boolean())
+        || (!rule["brief"].is_null() && !rule["brief"].is_string())
+    {
+        return Err("原工单的验收、候选范围或费用授权字段无效".into());
+    }
+
+    let items = s["items"].as_array().ok_or("缺少原工单状态")?;
+    let card = one(items.iter().filter(|j| j["id"] == id)).ok_or("原单编号无效或重复")?;
+    let team = &s["team"];
+    let center = &team["command_center"];
+    let gate = &team["gateway"]["codex"];
+    let hint = &center["next"][id.to_string()];
+    if s["paused"] != false
+        || s["issue"] != ""
+        || s["busy"] != false
+        || s["executor_seat"]["state"] != "free"
+        || !gate["pending"].is_null()
+        || s["scheduler"]["item"] != id
+        || center["audit"]["ok"] != true
+        || card["plan"]["held"] != false
+        || card["plan"]["cancelled"] != false
+        || items.iter().any(|j| {
+            matches!(
+                j["state"].as_str(),
+                Some("uncertain" | "running" | "reviewing")
+            )
+        })
+    {
+        return Ok(wait("队首、停令、审计或原操作占用尚待核对"));
+    }
+    if text(&rule["brief"]).is_some_and(|brief| card["plan"]["brief"] != brief.trim()) {
+        return Ok(wait("原单候选说明尚未按授权绑定"));
+    }
+
+    let job = Job {
+        card,
+        rule,
+        team,
+        center,
+        hint,
+        gate,
+        items,
+        complexity,
+        evidence: &evidence,
+        now,
+    };
+    match card["state"].as_str() {
+        Some("queued") => job.dispatch(policy),
+        Some("acceptance") => Ok(job.acceptance()),
+        _ => Ok(wait("原单状态不可自动签收或派发")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: u64 = 10_000;
+    const AUTHOR: &str = "00000000-0000-0000-0000-000000000111";
+    const REVIEWER: &str = "00000000-0000-0000-0000-000000000222";
+
+    fn policy() -> Value {
+        json!({"id":"coordinator authorization","runtime_sha256":hash("Harness"),
+            "jobs":[{"id":88,"complexity":"simple","paid":false,"required":["original case"],"accept":"text"}]})
+    }
+
+    fn snapshot() -> Value {
+        json!({"paused":false,"issue":"","busy":false,"executor_seat":{"state":"free"},"scheduler":{"item":88},
+            "items":[{"id":88,"group":88,"task":0,"attempt":0,"run":0,"state":"queued","phase":"work",
+                "candidate":"","reason":"","error":"","prior":[],"plan":{"held":false,"cancelled":false}}],
+            "team":{"gateway":{"epoch":"epoch","codex":{"version":41,"remaining":0,"pending":null,"failures":0}},
+                "validation_gates":[],"resource_center":{"queue":[{"job":88,"selected":true,"reason":"通道待核准"}],
+                    "models":{"version":5,"jobs":[{"job":88,"effective":model_policy::resolve(&[]).unwrap()}],
+                       "layers":{},"account_status":"unknown","account_exhaustion":null}},
+                "command_center":{"audit":{"ok":true,"operations":[]},"permits":[],"answers":[],
+                    "next":{"88":{"kind":"approval","key":"current","request":12}},
+                    "requests":[{"id":12,"job":88,"group":88,"attempt":0,"run":0,"phase":"work",
+                        "kind":"dispatch","active":true,"version":41,"approval":"approval","key":"current",
+                        "affected":[88],"references":[]}]}}})
+    }
+
+    fn answered(s: &mut Value, ballot: &Value) {
+        let c = &mut s["team"]["command_center"];
+        let mut answer = ballot["body"]["answers"][0].clone();
+        answer["id"] = json!(20);
+        answer["version"] = json!(41);
+        answer["group"] = json!(88);
+        answer["request"] = json!(12);
+        answer["references"] = json!([]);
+        answer["epoch"] = json!("epoch");
+        answer["role_policy"] = json!(ROLE_POLICY);
+        answer["model_binding"]["grant"] = answer["models"].clone();
+        c["answers"] = json!([answer]);
+        c["next"]["88"]["kind"] = json!("activate");
+        c["requests"][0]["approval"] = json!("activate");
+    }
+
+    fn waiting(s: &Value, policy: &Value) {
+        assert!(step(s, policy, 88, NOW).unwrap()["wait"].is_string());
+    }
+
+    #[test]
+    fn ballots_then_activates_the_exact_live_answer_once() {
+        let mut s = snapshot();
+        let policy = policy();
+        let ballot = step(&s, &policy, 88, NOW).unwrap();
+        assert_eq!(ballot["body"]["op"], "ballot");
+        assert_eq!(ballot["body"]["answers"][0]["models"]["paid_calls"], 0);
+        answered(&mut s, &ballot);
+        let act = step(&s, &policy, 88, NOW).unwrap();
+        assert_eq!(act["body"]["op"], "activate");
+        assert_eq!(
+            act["body"]["models"],
+            ballot["body"]["answers"][0]["models"]
+        );
+        assert_eq!(act["body"]["until"], ballot["body"]["answers"][0]["until"]);
+        s["team"]["command_center"]["permits"] =
+            json!([{"groups":[88],"answers":[20],"op":"activate"}]);
+        waiting(&s, &policy);
+    }
+
+    #[test]
+    fn model_scope_allows_only_one_paid_start_and_respects_exhaustion() {
+        let mut s = snapshot();
+        let mut policy = policy();
+        policy["jobs"][0]["paid"] = json!(true);
+        policy["jobs"][0]["allow_revision"] = json!(true);
+        let ballot = step(&s, &policy, 88, NOW).unwrap();
+        assert_eq!(ballot["body"]["answers"][0]["models"]["paid_calls"], 1);
+        assert_eq!(ballot["body"]["answers"][0]["limit"], 6);
+        let models = &mut s["team"]["resource_center"]["models"];
+        models["account_status"] = json!("exhausted");
+        models["account_exhaustion"] = json!({"run":40});
+        let body = step(&s, &policy, 88, NOW).unwrap()["body"].clone();
+        assert_eq!(body["answers"][0]["models"]["paid_calls"], 0);
+        assert_eq!(body["answers"][0]["models"]["runtime_sha256"], "");
+        s["team"]["resource_center"]["models"]["jobs"][0]["effective"]["tier"] = json!("fast");
+        let edit = step(&s, &policy, 88, NOW).unwrap();
+        assert_eq!(edit["area"], "resource_center");
+        assert_eq!(edit["body"]["layer"]["tier"], "standard");
+    }
+
+    #[test]
+    fn freezes_on_same_stage_defer_even_if_the_request_key_changes() {
+        let mut s = snapshot();
+        let c = &mut s["team"]["command_center"];
+        let mut old = c["requests"][0].clone();
+        old["key"] = json!("superseded");
+        old["active"] = json!(false);
+        c["requests"].as_array_mut().unwrap().push(old);
+        c["answers"] = json!([{"key":"superseded","choice":"defer"}]);
+        waiting(&s, &policy());
+    }
+
+    fn reviewed() -> Value {
+        let mut s = snapshot();
+        let binding = json!({"task":7,"revision":1,"digest":vec![7u8;32],"branch":2,
+            "reviewer":1101,"seat":"Blind","context":1101});
+        let c = &mut s["team"]["command_center"];
+        c["next"]["88"]["kind"] = json!("acceptance");
+        c["permits"] =
+            json!([{"id":11,"op":"activate","groups":[88],"epoch":"epoch","until":NOW-1}]);
+        let mut operations = Vec::new();
+        for (run, phase, model, identity, payload) in [
+            (99, "work", SOL, AUTHOR, "original case"),
+            (101, "check", ASTRA, REVIEWER, "CLEAN"),
+            (
+                106,
+                "review",
+                ASTRA,
+                REVIEWER,
+                "PASS\nVerified against original case",
+            ),
+        ] {
+            let pick = json!({"executor":"codex","model":model,"tier":"standard"});
+            let result_binding = if phase == "work" {
+                Value::Null
+            } else {
+                binding.clone()
+            };
+            let start_binding = if phase == "review" {
+                binding.clone()
+            } else {
+                Value::Null
+            };
+            let start_session = if phase == "review" {
+                json!(hash(identity))
+            } else {
+                Value::Null
+            };
+            let start = json!({"executor":"codex","epoch":"epoch","role_policy":ROLE_POLICY,
+                "fence":run,"input_sha256":hash("input"),"selection":pick,"binding":start_binding,
+                "session_sha256":start_session});
+            let launched = json!({"wrapper":true,"started_sha256":hash("pid")});
+            let result = json!({"epoch":"epoch","fence":run,"input_sha256":hash("input"),
+                "started_sha256":hash("pid"),"result_sha256":hash("result"),"digest":hash(payload),
+                "valid":true,"transport_ok":true,"binding":result_binding,"session_sha256":hash(identity),
+                "meter":{"reported_model":model},"next_state":if phase=="review"{"acceptance"}else{"queued"}});
+            for (event, facts) in [
+                ("reserved", start),
+                ("launched", launched),
+                ("receipt", result),
+            ] {
+                operations.push(
+                    json!({"job":88,"group":88,"attempt":1,"run":run,"permit":11,
+                    "time":NOW-5,"phase":phase,"event":event,"facts":facts}),
+                );
+            }
+            if phase == "review" {
+                s["items"][0] = json!({"id":88,"group":88,"task":7,"attempt":1,"run":run,"state":"acceptance",
+                    "phase":"review","candidate":"original case","author":AUTHOR,"reviewer":REVIEWER,
+                    "review":payload,"binding":binding,"selection":pick,"plan":{"held":false,"cancelled":false}});
+            }
+        }
+        s["team"]["command_center"]["audit"]["operations"] = json!(operations);
+        s
+    }
+
+    #[test]
+    fn accepts_existing_candidate_only_with_three_bound_proofs() {
+        let s = reviewed();
+        let policy = policy();
+        assert_eq!(step(&s, &policy, 88, NOW).unwrap()["body"]["op"], "accept");
+        let mut altered = s.clone();
+        altered["items"][0]["candidate"] = json!("original case changed since work");
+        waiting(&altered, &policy);
+        altered = s.clone();
+        altered["items"][0]["reviewer"] = json!(AUTHOR);
+        waiting(&altered, &policy);
+        altered = s.clone();
+        altered["team"]["command_center"]["audit"]["operations"][8]["facts"]["meter"] = Value::Null;
+        assert_eq!(
+            step(&altered, &policy, 88, NOW).unwrap()["body"]["op"],
+            "accept"
+        );
+        altered["team"]["command_center"]["audit"]["operations"][8]["facts"]["meter"]["reported_model"] =
+            json!(SOL);
+        waiting(&altered, &policy);
+        altered = s.clone();
+        altered["team"]["command_center"]["audit"]["operations"][5]["facts"]["binding"]["branch"] =
+            json!(77);
+        waiting(&altered, &policy);
+        let mut missing = policy;
+        missing["jobs"][0]["required"] = json!(["absent term"]);
+        waiting(&s, &missing);
+    }
+
+    #[test]
+    fn an_old_work_receipt_can_continue_without_repeating_work() {
+        let mut s = snapshot();
+        let reviewed = reviewed();
+        let card = &mut s["items"][0];
+        let finished = &reviewed["items"][0];
+        for field in ["candidate", "author", "attempt", "task"] {
+            card[field] = finished[field].clone();
+        }
+        card["phase"] = json!("check");
+        card["run"] = json!(99);
+        let c = &mut s["team"]["command_center"];
+        c["requests"][0]["phase"] = json!("check");
+        c["requests"][0]["attempt"] = json!(1);
+        c["requests"][0]["run"] = json!(99);
+        c["permits"] = reviewed["team"]["command_center"]["permits"].clone();
+        c["permits"][0]["until"] = json!(NOW + 60);
+        c["audit"]["operations"] =
+            json!(&rows(&reviewed["team"]["command_center"]["audit"]["operations"])[..3]);
+        let policy = policy();
+        let ballot = step(&s, &policy, 88, NOW).unwrap();
+        assert_eq!(ballot["body"]["answers"][0]["limit"], 2);
+        assert!(ballot["body"]["answers"][0]["models"].is_null());
+        s["team"]["command_center"]["permits"][0]["op"] = json!("withdraw");
+        waiting(&s, &policy);
+    }
+
+    #[test]
+    fn evidence_requires_external_confirmation_and_every_bound_native_gate() {
+        let mut s = reviewed();
+        let mut policy = policy();
+        policy["jobs"][0]["accept"] = json!("evidence");
+        waiting(&s, &policy);
+        policy["jobs"][0]["evidence_ready"] = json!(true);
+        assert_eq!(step(&s, &policy, 88, NOW).unwrap()["body"]["op"], "accept");
+        s["items"][0]["validation"] = json!(41);
+        waiting(&s, &policy);
+        s["team"]["validation_gates"] =
+            json!([{"job":88,"approval":41,"ready":true,"pending":false}]);
+        assert_eq!(step(&s, &policy, 88, NOW).unwrap()["body"]["op"], "accept");
+        s["team"]["validation_gates"][0]["pending"] = json!(true);
+        waiting(&s, &policy);
+    }
+}
