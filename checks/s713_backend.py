@@ -177,6 +177,23 @@ def pilot_startup(line):
     return match is not None and int(match[1]) <= 65535
 
 
+def lab_evidence(stdout, stderr):
+    if stderr:
+        return False
+    oid = r'([0-9a-f]{40}|[0-9a-f]{64})'
+    match = re.fullmatch(
+        rf'H3 blocked base/goal/branch drift and stale CAS, rebuilt from {oid}\n'
+        rf'H4 rejected 12/10 \({oid} \+ {oid}\), rechecked 10/10 tree {oid}\n'
+        rf'H5 observed merge #5 {oid}, revert #8 {oid}, preserved {oid}, simulated publish/rollback 1/1\n'
+        r'H6 blocked duplicate claim and external edits, preserved both worktrees\n',
+        stdout.replace('\r\n', '\n'),
+    )
+    if match is None:
+        return False
+    digests = match.groups()
+    return len({len(value) for value in digests}) == 1 and all(value.strip('0') for value in digests)
+
+
 @dataclass(frozen=True)
 class Phase:
     name: str
@@ -193,6 +210,8 @@ class Phase:
     exact_markers: bool = False
 
     def verified(self, stdout, stderr):
+        if self.name == 's5b':
+            return lab_evidence(stdout, stderr)
         if self.exact_markers:
             stdout = stdout.replace('\r\n', '\n')
             if self.pilot_start:
@@ -288,7 +307,7 @@ def phases(checks, programs, pinned):
         Phase('remote-events', (*python, checks / SCRIPTS[4], batch), ('batch',), (
             'PASS real two-parent Git fixture, original batch protocol, bound event replay and conflict refusal',
         )),
-        Phase('s5b', (lab, 's5b'), ('lab',), prefixes=('H3 ', 'H4 ', 'H5 ', 'H6 ')),
+        Phase('s5b', (lab, 's5b'), ('lab',)),
     )
 
 

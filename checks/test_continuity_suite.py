@@ -17,6 +17,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import s713_backend as runner
 
 
+def lab_output(width):
+    moved, left, first, tree, merged, reverse, later = (digit * width for digit in 'abcdef1')
+    return (
+        f'H3 blocked base/goal/branch drift and stale CAS, rebuilt from {moved}\n'
+        f'H4 rejected 12/10 ({left} + {first}), rechecked 10/10 tree {tree}\n'
+        f'H5 observed merge #5 {merged}, revert #8 {reverse}, preserved {later}, simulated publish/rollback 1/1\n'
+        'H6 blocked duplicate claim and external edits, preserved both worktrees\n'
+    )
+
+
 LEGACY = ('s712-escalation', 'batch-resume-pilot', 'batch-resume-tests',
           'smoke', 'remote-events', 's5b')
 CONTINUITY = LEGACY + ('s714-handoff', 's714-settle', 's715-roles', 's715-delegate',
@@ -155,6 +165,8 @@ class ContinuitySuite(unittest.TestCase):
         if phase.name == 's716-pages':
             return ('初始化完成 pilot · http://127.0.0.1:55716\n'
                     'S7.16k 通过 · 双进程按页接续，冷启后核齐 33 条并保留末条冲突，无重发\n', '')
+        if phase.name == 's5b':
+            return lab_output(40), ''
         test_counts = {'batch-resume-tests': 11, 'pr-receipt-tests': 20, 'pr-process-tests': 2,
                        'repair-receipt-tests': 6, 'repair-handoff-tests': 9, 'pr-audit-tests': 5,
                        'pr-sweep-tests': 9, 'pr-pages-tests': 9, 'replay-relay-tests': 10,
@@ -248,7 +260,7 @@ class ContinuitySuite(unittest.TestCase):
                 good_stdout, good_stderr = self.alter(self.current, good_stdout, good_stderr)
             if self.current.name in (*REPLAY, *REPORT):
                 return int(self.current.name == self.exit_fail), good_stdout, good_stderr
-            if self.current.test_count or self.current.name in (*REPAIR[-3:], *RECOVERY[-6:]):
+            if self.current.test_count or self.current.name in ('s5b', *REPAIR[-3:], *RECOVERY[-6:]):
                 return 0, good_stdout, good_stderr
             return 0, good_stdout + PRIVATE + '\n', good_stderr + PRIVATE + '\n'
 
@@ -351,6 +363,31 @@ class ContinuitySuite(unittest.TestCase):
         result, output, _ = self.cli('--suite', 'continuity')
         self.assertNotEqual(result, 0)
         self.assertFalse(output or self.commands)
+
+    def test_lab_requires_complete_ordered_git_evidence(self):
+        phase = runner.Phase('s5b', (), ())
+        valid = lab_output(40)
+        for width in (40, 64):
+            for newline in ('\n', '\r\n'):
+                with self.subTest(width=width, newline=newline):
+                    self.assertTrue(phase.verified(lab_output(width).replace('\n', newline), ''))
+        reversed_lines = ''.join(reversed(valid.splitlines(keepends=True)))
+        invalid = {
+            'only-prefixes': ('H3 \nH4 \nH5 \nH6 \n', ''),
+            'out-of-order-failures': ('H5 FAIL\nH3 FAIL\nH6 FAIL\nH4 FAIL\n', ''),
+            'out-of-order-valid-lines': (reversed_lines, ''),
+            'extra-error': (valid, 'error\n'),
+            'simulated-rollback-failed': (valid.replace('rollback 1/1', 'rollback 0/1'), ''),
+            'extra-line': (valid + 'extra evidence\n', ''),
+            'missing-final-newline': (valid.rstrip('\n'), ''),
+            'mixed-digest-widths': (valid.replace('a' * 40, 'a' * 64), ''),
+            'zero-digest': (valid.replace('b' * 40, '0' * 40), ''),
+            'uppercase-digest': (valid.replace('c' * 40, 'C' * 40), ''),
+            'empty': ('', ''),
+        }
+        for name, (stdout, stderr) in invalid.items():
+            with self.subTest(name=name):
+                self.assertFalse(phase.verified(stdout, stderr))
 
     def test_success_exit_does_not_substitute_for_exact_unique_evidence(self):
         def near_match(phase, stdout, stderr):
