@@ -1,5 +1,10 @@
 # Rust 模块划分与接口约定 · 第四版
 
+<a id="s716"></a>
+## S7.16 [集成事件持久接续](s716.md)
+
+`batch/remote.rs` 统一校验基线、提交和有序父节点。`bootstrap/batches/pr_inbox.rs` 沿用原报告及读者版本保护，核对仓库、投递和绑定的一致性。`bootstrap/web.rs` 防止合成观察误唤醒调度。演练客户端 `checks/pr_receipt.py` 保存请求摘要，独占检查点并用原协作信封查询回执。
+
 <a id="s715"></a>
 ## S7.15 [故障观察与处置交接](s715.md)
 
