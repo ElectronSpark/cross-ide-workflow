@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -22,11 +23,14 @@ CONTINUITY = LEGACY + ('s714-handoff', 's714-settle', 's715-roles', 's715-delega
                        's715-boundary', 's715-discover', 's77')
 RECOVERY = CONTINUITY + ('s714-receipt-actions', 's715-scope', 's716-inbox',
                          'pr-receipt-tests', 'pr-process-tests', 's716-receipt')
+REPAIR = ('batch-resume-pilot', 'batch-resume-tests', 'repair-receipt-tests',
+          's718-receipt', 's718-parallel', 's719-plan', 'repair-binding')
 MARKER = b'WORKFLOW_S7_SYNTHETIC_EXECUTOR_ONLY_V1'
 PRIVATE = 'private-child-output-must-not-leak'
 OLD_VERSION = '5.45.0'
 OLD_PR_VERSION = '5.46.0'
-NEW_VERSION = '5.46.2'
+OLD_REPAIR_VERSION = '5.47.0'
+NEW_VERSION = '5.49.0'
 
 
 class ContinuitySuite(unittest.TestCase):
@@ -38,6 +42,7 @@ class ContinuitySuite(unittest.TestCase):
         self.bin.mkdir()
         (self.bin / 'old').mkdir()
         (self.bin / 'old-pr').mkdir()
+        (self.bin / 'old-repair').mkdir()
         self.checks = self.root / 'checkout' / 'checks'
         self.checks.mkdir(parents=True)
         ext = '.exe' if os.name == 'nt' else ''
@@ -45,8 +50,9 @@ class ContinuitySuite(unittest.TestCase):
         self.fixture = self.bin / ('executor' + ext)
         self.previous = self.bin / 'old' / ('workflow' + ext)
         self.previous_pr = self.bin / 'old-pr' / ('workflow' + ext)
+        self.previous_repair = self.bin / 'old-repair' / ('workflow' + ext)
         self.signature = b'MZ\0\0' if ext else b'\x7fELF'
-        for index, path in enumerate((self.host, self.fixture, self.previous, self.previous_pr,
+        for index, path in enumerate((self.host, self.fixture, self.previous, self.previous_pr, self.previous_repair,
                                      self.bin / ('workflow-batch' + ext),
                                      self.bin / ('workflow-lab' + ext))):
             tag = MARKER if path == self.fixture else b'ordinary'
@@ -60,8 +66,36 @@ class ContinuitySuite(unittest.TestCase):
         self.current = None
 
     def produce(self, phase):
+        if phase.name == 's718-receipt':
+            lines = [
+                'S7.18a 处置岗通过 · 断线原号查效，同号分岗隔离，退回后接续',
+                'S7.18a 复验岗通过 · 断线原号查效，冷重开及换证隔离',
+            ]
+            if '--baseline' in phase.command:
+                lines.extend([
+                    'S7.18a 旧版对照通过 · 5.47.0 本岗只支持按号查回执',
+                    'S7.18a 跨版只读通过 · 5.47.0 回读已停机的 5.49.0 账本，原件与水位不变',
+                ])
+            else:
+                lines.append('S7.18a 旧版对照跳过 · 未提供受信 5.47.0 宿主')
+            return '\n'.join(lines) + '\n', ''
+        results = {
+            's718-parallel': [
+                'S7.18b 通过 · 同岗双故障分别查效，原查无未重发，两池分步恢复，无派发',
+                'S7.18b 双票通过 · 原票独立，新版本逐案复验与批量查效，无派发',
+            ],
+            's719-plan': [
+                'S7.19a pilot 通过 · 修订计划只读验证，无派发',
+                'S7.19a selfhost 通过 · 修订计划只读验证，无派发',
+            ],
+            'repair-binding': [
+                'PASS exact diagnosed report proof, same-tip variants, malformed and missing proof refusal',
+            ],
+        }
+        if phase.name in results:
+            return '\n'.join(results[phase.name]) + '\n', ''
         if phase.unit_tests or phase.test_count:
-            count = {'batch-resume-tests': 11, 'pr-receipt-tests': 9, 'pr-process-tests': 2}[phase.name]
+            count = {'batch-resume-tests': 11, 'pr-receipt-tests': 9, 'pr-process-tests': 2, 'repair-receipt-tests': 6}[phase.name]
             return ('', f'Ran {count} tests in 0.230s\nOK\n')
         rows = []
         if phase.name == 's714-settle':
@@ -109,7 +143,7 @@ class ContinuitySuite(unittest.TestCase):
         return json.loads(line) == row
 
 
-    def cli(self, *options):
+    def cli(self, *options, legacy_args=None):
         stdout, stderr = io.StringIO(), io.StringIO()
         original_run_phase = runner.run_phase
 
@@ -125,8 +159,11 @@ class ContinuitySuite(unittest.TestCase):
             if command[-1] == '--version':
                 executable = Path(command[0])
                 self.versions.append(executable)
-                version = {self.previous: OLD_VERSION, self.previous_pr: OLD_PR_VERSION}.get(
+                version = {self.previous: OLD_VERSION, self.previous_pr: OLD_PR_VERSION,
+                           self.previous_repair: OLD_REPAIR_VERSION}.get(
                     executable, NEW_VERSION)
+                if self.mode == 'wrong-previous-repair' and executable == self.previous_repair:
+                    version = OLD_PR_VERSION
                 if self.mode == 'wrong-previous-pr' and executable == self.previous_pr:
                     version = OLD_VERSION
                 if self.mode == 'wrong-previous' and executable == self.previous:
@@ -151,7 +188,7 @@ class ContinuitySuite(unittest.TestCase):
             redirect_stderr(stderr),
         ):
             try:
-                result = runner.main()
+                result = runner.main() if legacy_args is None else runner.run(legacy_args)
             except SystemExit as exc:
                 result = exc.code
         output, errors = stdout.getvalue(), stderr.getvalue()
@@ -456,6 +493,141 @@ class ContinuitySuite(unittest.TestCase):
         report = json.loads(output)
         self.assertEqual((report['cross_version'], report['pr_cross_version']), ('passed', 'failed'))
         self.assertFalse(report['programs_unchanged'])
+
+
+    def test_repair_runs_only_seven_and_accepts_old_argument_namespace(self):
+        legacy_args = SimpleNamespace(host=self.host, fixture=self.fixture, report=None)
+        result, output, stderr = self.cli(legacy_args=legacy_args)
+        self.assertEqual(result, 0)
+        self.assertEqual(tuple(phase.name for phase in self.commands), LEGACY)
+        self.assertEqual(stderr, '')
+        self.assertNotIn('suite', json.loads(output))
+        self.commands.clear()
+        self.versions.clear()
+        self.host.with_name('workflow-lab' + self.host.suffix).unlink()
+        result, output, stderr = self.cli('--suite', 'repair')
+        self.assertEqual(result, 0)
+        report = json.loads(output)
+        self.assertEqual(tuple(phase.name for phase in self.commands), REPAIR)
+        self.assert_progress(stderr, phases=REPAIR)
+        self.assertEqual((report['suite'], report['repair_cross_version']), ('repair', 'skipped'))
+        self.assertNotIn('cross_version', report)
+        self.assertNotIn('pr_cross_version', report)
+        for phase in self.commands[3:6]:
+            self.assertEqual(phase.command[-2:], ('--expected-version', NEW_VERSION))
+        self.assertEqual(self.commands[-1].command[-1],
+                         self.host.with_name('workflow-batch' + self.host.suffix))
+
+    def test_repair_baseline_only_reaches_receipt_and_requires_both_markers(self):
+        args = ('--suite', 'repair', '--previous-repair', self.previous_repair)
+        result, output, _ = self.cli(*args)
+        self.assertEqual(result, 0)
+        self.assertEqual(self.versions, [self.host, self.previous_repair])
+        receipt, = [phase for phase in self.commands if '--baseline' in phase.command]
+        self.assertEqual(receipt.name, 's718-receipt')
+        self.assertEqual(receipt.command[-2:], ('--baseline', self.previous_repair))
+        self.assertEqual(json.loads(output)['repair_cross_version'], 'passed')
+        self.commands.clear()
+
+        def missing_cross(phase, stdout, stderr):
+            return stdout.replace('S7.18a 跨版只读通过 ·', 'S7.18a 跨版材料丢失 ·'), stderr
+
+        self.alter = missing_cross
+        result, output, errors = self.cli(*args)
+        self.assertEqual(result, 1)
+        self.assertEqual(tuple(phase.name for phase in self.commands), REPAIR)
+        self.assertEqual(json.loads(output)['repair_cross_version'], 'failed')
+        self.assert_progress(errors, failed=('s718-receipt',), phases=REPAIR)
+
+    def test_repair_rejects_wrong_suite_path_digest_and_version(self):
+        for args in [
+            ('--suite', 'recovery', '--previous-repair', self.previous_repair),
+            ('--suite', 'repair', '--previous-pr', self.previous_pr),
+            ('--suite', 'repair', '--previous-repair', 'relative/old'),
+            ('--suite', 'repair', '--previous-repair', self.host),
+        ]:
+            with self.subTest(args=args):
+                result, output, _ = self.cli(*args)
+                self.assertEqual(result, 2)
+                self.assertFalse(output or self.commands or self.versions)
+        original = self.previous_repair.read_bytes()
+        self.previous_repair.write_bytes(self.host.read_bytes())
+        result, output, _ = self.cli('--suite', 'repair', '--previous-repair', self.previous_repair)
+        self.assertEqual(result, 2)
+        self.assertFalse(output or self.commands or self.versions)
+        self.previous_repair.write_bytes(original)
+        self.mode = 'wrong-previous-repair'
+        result, output, _ = self.cli('--suite', 'repair', '--previous-repair', self.previous_repair)
+        self.assertEqual(result, 2)
+        self.assertFalse(output or self.commands)
+        self.assertIn(self.previous_repair, self.versions)
+
+    def test_repair_rejects_contradictory_or_unexpected_cross_version_evidence(self):
+        skipped = 'S7.18a 旧版对照跳过 · 未提供受信 5.47.0 宿主'
+        cross_ok = 'S7.18a 跨版只读通过 · 5.47.0 回读已停机的 5.49.0 账本，原件与水位不变'
+        cross_failed = 'S7.18a 跨版只读失败 · 不兼容'
+        old_ok = 'S7.18a 旧版对照通过 · 5.47.0 本岗只支持按号查回执'
+        for baseline, change in [
+            (False, 'skip with cross success'), (False, 'skip with cross failure'),
+            (True, 'success with skip'), (True, 'success with failure'),
+            (True, 'missing old comparison only'), (True, 'wrong candidate version'),
+        ]:
+            with self.subTest(change=change):
+                def corrupt(phase, stdout, stderr):
+                    if phase.name != 's718-receipt':
+                        return stdout, stderr
+                    if change == 'skip with cross success':
+                        return stdout + cross_ok + '\n', stderr
+                    if change in ('skip with cross failure', 'success with failure'):
+                        return stdout, stderr + cross_failed + '\n'
+                    if change == 'success with skip':
+                        return stdout + skipped + '\n', stderr
+                    if change == 'missing old comparison only':
+                        return stdout.replace(old_ok + '\n', ''), stderr
+                    return stdout.replace('已停机的 5.49.0', '已停机的 5.49.1'), stderr
+
+                self.commands.clear()
+                self.alter = corrupt
+                args = ('--previous-repair', self.previous_repair) if baseline else ()
+                result, output, _ = self.cli('--suite', 'repair', *args)
+                self.assertEqual(result, 1)
+                report = json.loads(output)
+                self.assertEqual(report['repair_cross_version'], 'failed' if baseline else 'skipped')
+                self.assertEqual([row['phase'] for row in report['phases'] if not row['passed']],
+                                 ['s718-receipt'])
+
+    def test_repair_cross_version_pass_does_not_hide_another_group_failure(self):
+        def missing_binding(phase, stdout, stderr):
+            return ('', stderr) if phase.name == 'repair-binding' else (stdout, stderr)
+
+        self.alter = missing_binding
+        result, output, _ = self.cli('--suite', 'repair', '--previous-repair', self.previous_repair)
+        self.assertEqual(result, 1)
+        report = json.loads(output)
+        self.assertFalse(report['passed'])
+        self.assertEqual(report['repair_cross_version'], 'passed')
+        self.assertEqual([row['phase'] for row in report['phases'] if not row['passed']],
+                         ['repair-binding'])
+
+    def test_repair_rejects_duplicate_evidence_bad_counts_and_digest_drift(self):
+        def drift(phase, stdout, stderr):
+            if phase.name == 'repair-receipt-tests':
+                stderr += 'Ran 1 test in 0.001s\n'
+            if phase.name == 's718-parallel':
+                stdout += phase.markers[0] + '\n'
+            if phase.name == 's718-receipt':
+                self.previous_repair.write_bytes(self.signature + b'changed')
+            return stdout, stderr
+
+        self.alter = drift
+        result, output, errors = self.cli('--suite', 'repair', '--previous-repair', self.previous_repair)
+        self.assertEqual(result, 1)
+        report = json.loads(output)
+        self.assertFalse(report['programs_unchanged'])
+        self.assertEqual(report['repair_cross_version'], 'failed')
+        failed = [row['phase'] for row in report['phases'] if not row['passed']]
+        self.assertEqual(failed, ['repair-receipt-tests', 's718-receipt', 's718-parallel'])
+        self.assert_progress(errors, failed=failed, phases=REPAIR)
 
 
 

@@ -20,6 +20,9 @@ CONTINUITY_SCRIPTS = ('s714_handoff.py', 's714_settle.py', 's715_roles.py', 's71
                       's715_boundary.py', 's715_discover.py', 's77.py')
 RECOVERY_SCRIPTS = ('s714_receipt_actions.py', 's715_scope.py', 's716_inbox.py',
                     'test_pr_receipt.py', 'test_pr_process.py', 's716_receipt.py')
+REPAIR_SCRIPTS = ('test_repair_receipt.py', 's718_receipt.py', 's718_parallel.py',
+                  's719_plan.py', 'test_repair_binding.py')
+PREVIOUS_REPAIR_VERSION = '5.47.0'
 PREVIOUS_VERSION = '5.45.0'
 PREVIOUS_PR_VERSION = '5.46.0'
 SYSTEM_ENV = {'PATH', 'SYSTEMROOT', 'WINDIR', 'SYSTEMDRIVE', 'COMSPEC', 'PATHEXT',
@@ -76,9 +79,10 @@ def digest_matches(programs, pinned, names):
         return False
 
 
-def checks_directory(continuity=False, recovery=False):
+def checks_directory(continuity=False, recovery=False, repair=False):
     checks = Path(__file__).resolve(strict=True).parent
-    require(all((checks / script).is_file() for script in SCRIPTS), 'Required sibling backend check scripts are unavailable')
+    scripts = (*SCRIPTS[1:3], *REPAIR_SCRIPTS) if repair else SCRIPTS
+    require(all((checks / script).is_file() for script in scripts), 'Required sibling backend check scripts are unavailable')
     if continuity:
         require(all((checks / script).is_file() for script in CONTINUITY_SCRIPTS),
                 'Required sibling continuity check scripts are unavailable')
@@ -138,6 +142,7 @@ class Phase:
     timeout: int = 300
     records: tuple = ()
     test_count: int = 0
+    exclusive_prefixes: tuple = ()
 
     def verified(self, stdout, stderr):
         lines = stdout.splitlines()
@@ -151,8 +156,11 @@ class Phase:
             return (len(runs) == len(endings) == 1
                     and re.fullmatch(pattern, runs[0][1]) is not None
                     and endings[0][1] == 'OK' and runs[0][0] < endings[0][0])
+        evidence = lines + stderr.splitlines()
         return (all(lines.count(marker) == 1 for marker in self.markers)
                 and all(sum(line.startswith(prefix) for line in lines) == 1 for prefix in self.prefixes)
+                and all(sum(line.lstrip().startswith(prefix) for line in evidence) == expected
+                        for prefix, expected in self.exclusive_prefixes)
                 and (not self.records or records_match(lines, self.records)))
 
 
@@ -187,6 +195,17 @@ def records_match(lines, expected):
     )
 
 
+def batch_resume_phases(checks, python, host):
+    return (
+        Phase('batch-resume-pilot', (*python, checks / SCRIPTS[1], host), ('host','batch'), (
+            'PASS real Pilot, lost successful POST, one fault, restart reconciliation and stale snapshot refusal',
+            'PASS real Pilot, same green batch ID and different successful probe refuses fresh and pending publication',
+        )),
+        Phase('batch-resume-tests', (*python, '-m','unittest','discover','-s',checks,'-p',SCRIPTS[2]), ('batch',),
+              unit_tests=True),
+    )
+
+
 def phases(checks, programs, pinned):
     python = (sys.executable, '-I', '-B', '-X', 'utf8')
     host, batch, lab, fixture = (programs[name] for name in ('host', 'batch', 'lab', 'fixture'))
@@ -199,12 +218,7 @@ def phases(checks, programs, pinned):
             'S7.12 invalid design pilot: PASS kept at acceptance after 409, explicit return recorded',
             'S7.12 design replacement pilot: duplicate blocked split, old signature retained, new design awaits approval',
         ), timeout=600),
-        Phase('batch-resume-pilot', (*python, checks / SCRIPTS[1], host), ('host','batch'), (
-            'PASS real Pilot, lost successful POST, one fault, restart reconciliation and stale snapshot refusal',
-            'PASS real Pilot, same green batch ID and different successful probe refuses fresh and pending publication',
-        )),
-        Phase('batch-resume-tests', (*python, '-m','unittest','discover','-s',checks,'-p',SCRIPTS[2]), ('batch',),
-              unit_tests=True),
+        *batch_resume_phases(checks, python, host),
         Phase('smoke', (*python, checks / SCRIPTS[3], host, fixture), ('host','batch','fixture'), (
             'PASS branch isolation, concurrent fixed suite, interaction, conflict, retry and repair',
             'PASS full repair linked to original issue, dependency unblamed, persisted through restart',
@@ -306,6 +320,46 @@ def recovery_phases(checks, programs, version):
     )
 
 
+def repair_phases(checks, programs, version):
+    python = (sys.executable, '-I', '-B', '-X', 'utf8')
+    host, batch, fixture = (programs[name] for name in ('host', 'batch', 'fixture'))
+    version_args = ('--expected-version', version)
+    receipt_markers = (
+        'S7.18a 处置岗通过 · 断线原号查效，同号分岗隔离，退回后接续',
+        'S7.18a 复验岗通过 · 断线原号查效，冷重开及换证隔离',
+    )
+    receipt_inputs = ('host',)
+    receipt_counts = (('S7.18a 旧版对照', 1),
+                      ('S7.18a 跨版', int('previous_repair' in programs)))
+    baseline = ()
+    if 'previous_repair' in programs:
+        baseline = ('--baseline', programs['previous_repair'])
+        receipt_inputs += ('previous_repair',)
+        receipt_markers += (
+            'S7.18a 旧版对照通过 · 5.47.0 本岗只支持按号查回执',
+            f'S7.18a 跨版只读通过 · 5.47.0 回读已停机的 {version} 账本，原件与水位不变',
+        )
+    else:
+        receipt_markers += ('S7.18a 旧版对照跳过 · 未提供受信 5.47.0 宿主',)
+    return (
+        *batch_resume_phases(checks, python, host),
+        Phase('repair-receipt-tests', (*python, checks / REPAIR_SCRIPTS[0]), (), test_count=6),
+        Phase('s718-receipt', (*python, checks / REPAIR_SCRIPTS[1], host, *version_args, *baseline),
+              receipt_inputs, markers=receipt_markers,
+              exclusive_prefixes=receipt_counts, timeout=600),
+        Phase('s718-parallel', (*python, checks / REPAIR_SCRIPTS[2], host, *version_args), ('host',),
+              markers=('S7.18b 通过 · 同岗双故障分别查效，原查无未重发，两池分步恢复，无派发',
+                       'S7.18b 双票通过 · 原票独立，新版本逐案复验与批量查效，无派发'), timeout=600),
+        Phase('s719-plan', (*python, checks / REPAIR_SCRIPTS[3], host, fixture, *version_args),
+              ('host', 'batch', 'fixture'),
+              markers=('S7.19a pilot 通过 · 修订计划只读验证，无派发',
+                       'S7.19a selfhost 通过 · 修订计划只读验证，无派发'), timeout=600),
+        Phase('repair-binding', (*python, checks / REPAIR_SCRIPTS[4], batch), ('batch',),
+              markers=('PASS exact diagnosed report proof, same-tip variants, malformed and missing proof refusal',),
+              timeout=600),
+    )
+
+
 def run_phase(phase, directory, programs, pinned):
     start = time.monotonic()
     result = {'phase':phase.name, 'started':False, 'exit_ok':False, 'evidence_ok':False, 'programs_unchanged':False}
@@ -354,30 +408,44 @@ def read_version(program, directory):
 def run(args):
     start = time.monotonic()
     require(sys.version_info >= (3, 12) and __debug__, 'Use Python 3.12 or later with assertions enabled')
-    recovery = args.suite == 'recovery'
-    continuity = args.suite in ('continuity', 'recovery')
-    if args.previous is not None:
-        require(continuity and args.previous.is_absolute(),
+    suite = getattr(args, 'suite', 's713')
+    recovery = suite == 'recovery'
+    repair = suite == 'repair'
+    continuity = suite in ('continuity', 'recovery')
+    previous_repair = getattr(args, 'previous_repair', None)
+    previous_pr = getattr(args, 'previous_pr', None)
+    previous = getattr(args, 'previous', None)
+    if previous is not None:
+        require(continuity and previous.is_absolute(),
                 '--previous requires continuity or recovery and an absolute path')
-    if args.previous_pr is not None:
-        require(recovery and args.previous_pr.is_absolute(), '--previous-pr requires recovery and an absolute path')
-    checks = checks_directory(continuity, recovery)
+    if previous_pr is not None:
+        require(recovery and previous_pr.is_absolute(), '--previous-pr requires recovery and an absolute path')
+    if previous_repair is not None:
+        require(repair and previous_repair.is_absolute(),
+                '--previous-repair requires repair and an absolute path')
+    checks = checks_directory(continuity, recovery, repair)
     host = isolated(args.host)
     expected = 'workflow.exe' if os.name == 'nt' else 'workflow'
     require(host.name.casefold() == expected, 'Specify the prebuilt workflow executable')
-    programs = {'host':host, 'batch':host.with_name('workflow-batch'+host.suffix),
-                'lab':host.with_name('workflow-lab'+host.suffix), 'fixture':isolated(args.fixture)}
-    if args.previous is not None:
-        programs['previous'] = isolated(args.previous)
+    programs = {'host':host, 'batch':host.with_name('workflow-batch'+host.suffix)}
+    if not repair:
+        programs['lab'] = host.with_name('workflow-lab'+host.suffix)
+    programs['fixture'] = isolated(args.fixture)
+    if previous is not None:
+        programs['previous'] = isolated(previous)
         require(programs['previous'] != host, 'Specify a distinct trusted 5.45.0 host')
-    if args.previous_pr is not None:
-        programs['previous_pr'] = isolated(args.previous_pr)
+    if previous_pr is not None:
+        programs['previous_pr'] = isolated(previous_pr)
         require(programs['previous_pr'] not in (host, programs.get('previous')),
                 'Specify a distinct trusted 5.46.0 PR host')
+    if previous_repair is not None:
+        programs['previous_repair'] = isolated(previous_repair)
+        require(programs['previous_repair'] != host, 'Specify a distinct trusted 5.47.0 repair host')
     pinned = {name: binary(path, synthetic=name == 'fixture') for name, path in programs.items()}
     require(len(set(pinned.values())) == len(programs),
-            'Supply distinct compiled executables including the previous host' if 'previous' in programs or 'previous_pr' in programs
-            else 'Supply four different compiled executables')
+            'Supply distinct compiled executables including the previous host' if previous is not None or previous_pr is not None or previous_repair is not None
+            else ('Supply distinct compiled repair executables' if repair
+                  else 'Supply four different compiled executables'))
     destination = report_destination(args.report, checks) if args.report else None
     temp_root = isolated(Path(tempfile.gettempdir()))
     expect(temp_root, stat.S_ISDIR)
@@ -386,7 +454,7 @@ def run(args):
         root = Path(temporary)
         version = read_version(host, root)
         require(version is not None, 'Could not read the local host version')
-        phases_to_run = phases(checks, programs, pinned)
+        phases_to_run = repair_phases(checks, programs, version) if repair else phases(checks, programs, pinned)
         if 'previous' in programs:
             require(version != PREVIOUS_VERSION, 'Previous and candidate host versions must differ')
             require(digest_matches(programs, pinned, ('previous',)), 'Previous host changed before the version check')
@@ -399,13 +467,21 @@ def run(args):
             require(read_version(programs['previous_pr'], root) == PREVIOUS_PR_VERSION,
                     'Previous PR host must report version 5.46.0')
             require(digest_matches(programs, pinned, ('previous_pr',)), 'Previous PR host changed during the version check')
+        if 'previous_repair' in programs:
+            require(version != PREVIOUS_REPAIR_VERSION, 'Previous repair and candidate host versions must differ')
+            require(digest_matches(programs, pinned, ('previous_repair',)),
+                    'Previous repair host changed before the version check')
+            require(read_version(programs['previous_repair'], root) == PREVIOUS_REPAIR_VERSION,
+                    'Previous repair host must report version 5.47.0')
+            require(digest_matches(programs, pinned, ('previous_repair',)),
+                    'Previous repair host changed during the version check')
         if continuity:
             phases_to_run += continuity_phases(checks, programs, pinned, version)
         if recovery:
             phases_to_run += recovery_phases(checks, programs, version)
         results = []
         for index, phase in enumerate(phases_to_run, 1):
-            if continuity:
+            if continuity or repair:
                 progress = f'[{index}/{len(phases_to_run)}] {phase.name}'
                 phase_start = time.monotonic()
                 print(f'{progress} started', file=sys.stderr, flush=True)
@@ -416,7 +492,7 @@ def run(args):
                 row = run_phase(phase, work, programs, pinned)
                 results.append(row)
             finally:
-                if continuity:
+                if continuity or repair:
                     elapsed = time.monotonic() - phase_start
                     outcome = 'passed' if row is not None and row['passed'] else 'failed'
                     print(f'{progress} {outcome} in {elapsed:.3f}s', file=sys.stderr, flush=True)
@@ -426,7 +502,7 @@ def run(args):
     result = {'version':version, 'sha256':pinned, 'phases':results, 'programs_unchanged':stable,
               'passed':stable and all(row['passed'] for row in results), 'seconds':round(time.monotonic()-start, 3)}
     if continuity:
-        result.update(suite=args.suite, cross_version='skipped')
+        result.update(suite=suite, cross_version='skipped')
         if 'previous' in programs:
             cross_phases = {row['phase']: row['passed'] for row in results}
             cross_ok = (cross_phases['s714-handoff'] and cross_phases['s715-delegate']
@@ -440,6 +516,14 @@ def run(args):
             pr_cross_ok = inbox_ok and digest_matches(programs, pinned, ('host', 'previous_pr'))
             result['pr_cross_version'] = 'passed' if pr_cross_ok else 'failed'
             result['passed'] = result['passed'] and pr_cross_ok
+    if repair:
+        result.update(suite='repair', repair_cross_version='skipped')
+        if 'previous_repair' in programs:
+            receipt_ok = next(row['passed'] for row in results if row['phase'] == 's718-receipt')
+            cross_ok = receipt_ok and digest_matches(programs, pinned, ('host', 'previous_repair'))
+            result.update(repair_cross_version='passed' if cross_ok else 'failed',
+                          previous_repair_version=PREVIOUS_REPAIR_VERSION)
+            result['passed'] = result['passed'] and cross_ok
     if destination is not None:
         with report_destination(destination, checks).open('x', encoding='ascii', newline='\n') as report:
             json.dump(result, report, ensure_ascii=True, indent=2)
@@ -450,12 +534,14 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('host', metavar='WORKFLOW', type=Path, help='prebuilt host beside workflow-batch and workflow-lab')
+    parser.add_argument('host', metavar='WORKFLOW', type=Path, help='prebuilt host beside workflow-batch (workflow-lab required except for repair)')
     parser.add_argument('fixture', metavar='FIXTURE', type=Path, help='prebuilt executor compiled from checks/s7_fixture.rs')
     parser.add_argument('--report', type=Path, help='new path for a redacted JSON summary')
-    parser.add_argument('--suite', choices=('s713', 'continuity', 'recovery'), default='s713')
+    parser.add_argument('--suite', choices=('s713', 'continuity', 'recovery', 'repair'), default='s713')
     parser.add_argument('--previous', type=Path, help='absolute path to a trusted 5.45.0 host for continuity checks')
     parser.add_argument('--previous-pr', type=Path, help='absolute path to a trusted 5.46.0 host for recovery checks')
+    parser.add_argument('--previous-repair', type=Path,
+                        help='absolute path to a trusted 5.47.0 host for repair checks')
     args = parser.parse_args()
     try:
         return run(args)
