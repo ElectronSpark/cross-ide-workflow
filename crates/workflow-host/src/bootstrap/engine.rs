@@ -1095,15 +1095,16 @@ pub(super) fn command(home: &Path, cfg: &Config, db: &SqliteLedger, bytes: &[u8]
     });
     let result = result.and_then(|reply| reply.ok_or(Error::Pending));
     if result.is_ok() && matches!(d.op.as_str(), "backup" | "stop" | "restart") {
-        let name = backup(db, home)?;
+        let snapshot = write_backup(db, home)?;
         if d.op == "backup" {
             let path = home.join("backups");
-            let hash = snapshot_digest(&path.join(&name))?;
+            let hash = snapshot_digest(&path.join(&snapshot.name))?;
             save(
                 &path.join(format!("receipt-{}", d.request)),
-                format!("{name} {hash}").as_bytes(),
+                format!("{} {hash}", snapshot.name).as_bytes(),
             )?;
         }
+        retention::after_backup(home, &snapshot);
     }
     result.map_err(|e| match e {
         Error::StaleVersion => "原单或版本已变化，请刷新核对".into(),
@@ -1117,7 +1118,7 @@ fn snapshot_digest(dir: &Path) -> R<String> {
     regular_root(dir)?;
     let mut h = Sha256::new();
     for name in ["head", "records"] {
-        h.update(Sha256::digest(fs::read(dir.join(name)).map_err(err)?));
+        h.update(retention::file_digest(&dir.join(name))?);
     }
     Ok(format!("{:x}", h.finalize()))
 }

@@ -70,12 +70,21 @@ def check_jobs(office, accepted, previous_count):
     require(all(i <= len(jobs) for i in accepted), 'missing signed job')
 
 
-def verify(root, revision, receipt=None, offline_tip=False):
+def compact(value):
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode()
+
+
+def verify(root, revision, receipt=None, offline_tip=False, *, prefix_revisions=()):
     require(number(revision) and revision > 0, 'invalid revision')
     name = f'snapshot-{revision}'
     raw_head = read(root, 'backups', name, 'head')
     raw_records = read(root, 'backups', name, 'records')
-    fingerprint = sha256(sha256(raw_head).digest() + sha256(raw_records).digest()).hexdigest()
+    records_hash = sha256(raw_records).digest()
+    fingerprint = sha256(sha256(raw_head).digest() + records_hash).hexdigest()
+    requested = set(prefix_revisions)
+    require(all(number(n) and 0 < n <= revision for n in requested), 'invalid prefix revision')
+    records_end = b'\n' if raw_records.endswith(b'\n') else b''
+    head_end = b'\n' if raw_head.endswith(b'\n') else b''
     if receipt is not None:
         require(str(UUID(receipt)) == receipt.lower(), 'invalid receipt identifier')
         require(read(root, 'backups', 'receipt-' + receipt) == f'{name} {fingerprint}'.encode(),
@@ -88,6 +97,11 @@ def verify(root, revision, receipt=None, offline_tip=False):
     require(len(lineage) == 16, 'invalid lineage')
     digest = sha256(b'workflow-s2/v1' + lineage + b'workflow-35').digest()
     check_head(segment['base'], lineage, 0, digest)
+    if requested:
+        # The host exports compact JSON. Hash each entry just once, cloning the
+        # running hash at a requested watermark to append only its own tip.
+        prefixes = {}
+        running = sha256(b'{"base":' + compact(segment['base']) + b',"entries":[')
     config_digest = sha256(read(root, 'config.json')).digest()
     bound = False
     confirmed = False
@@ -97,7 +111,23 @@ def verify(root, revision, receipt=None, offline_tip=False):
         require(type(entry) is list and len(entry) == 2, 'invalid entry')
         n, payload = entry
         require(number(n) and n == expected and type(payload) is str, 'journal gap')
-        digest = sha256(digest + n.to_bytes(8, 'big') + payload.encode('utf-8')).digest()
+        step = sha256(digest + n.to_bytes(8, 'big'))
+        step.update(payload.encode('utf-8'))
+        digest = step.digest()
+        if requested:
+            if n > 1:
+                running.update(b',')
+            running.update(compact(entry))
+            if n in requested or n == revision:
+                tip = compact({**segment['tip'], 'revision': n, 'digest': list(digest)})
+                full = running.copy()
+                full.update(b'],"tip":' + tip + b'}' + records_end)
+                if n == revision:
+                    require(full.digest() == records_hash and tip + head_end == raw_head,
+                            'unrecognized snapshot encoding')
+                if n in requested:
+                    prefixes[str(n)] = {'head': sha256(tip + head_end).hexdigest(),
+                                        'records': full.hexdigest()}
         changes = decode(payload)
         require(type(changes) is list and changes, 'empty transaction')
         for change in changes:
@@ -132,7 +162,7 @@ def verify(root, revision, receipt=None, offline_tip=False):
     states = {'queued', 'running', 'reviewing', 'uncertain', 'blocked', 'returned', 'acceptance', 'done'}
     require(all(item['state'] in states for item in office['items']), 'unknown job state')
     jobs = json.dumps(office['items'], sort_keys=True, separators=(',', ':'), ensure_ascii=False)
-    return {
+    result = {
         'ok': True, 'revision': revision, 'snapshot_sha256': fingerprint,
         'receipt_checked': confirmed, 'offline_tip_checked': offline_tip,
         'office_revision': office['revision'], 'paused': office['paused'],
@@ -140,6 +170,9 @@ def verify(root, revision, receipt=None, offline_tip=False):
         'items_sha256': sha256(jobs.encode('utf-8')).hexdigest(),
         'items': [{k: item[k] for k in ('id', 'attempt', 'run', 'state')} for item in office['items']],
     }
+    if requested:
+        result['prefixes'] = prefixes
+    return result
 
 
 def main():

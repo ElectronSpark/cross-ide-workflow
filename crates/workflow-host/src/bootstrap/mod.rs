@@ -25,6 +25,7 @@ mod planning;
 mod portfolio;
 pub mod recovery;
 mod resource_center;
+mod retention;
 mod scheduler;
 mod sprint;
 mod team;
@@ -33,7 +34,7 @@ mod web;
 mod workflow;
 
 const PROJECT: &str = "workflow-35";
-const BUILD: &str = "5.43.0";
+const BUILD: &str = "5.43.1";
 const ORDER_FLOOR: &[u8] = b"1+order";
 // Resource layout 1 with a reader requirement. A 5.25 reader would silently
 // discard a seat withdrawal and could permit an obsolete decision to pass.
@@ -459,9 +460,21 @@ fn open(home: &Path) -> R<SqliteLedger> {
     resource_center::preflight(&db)?;
     Ok(db)
 }
+struct FullBackup {
+    name: String,
+    head: Head,
+    records: Vec<u8>,
+    created: bool,
+}
+
+#[cfg(test)]
 fn backup(db: &SqliteLedger, home: &Path) -> R<String> {
+    Ok(write_backup(db, home)?.name)
+}
+
+fn write_backup(db: &SqliteLedger, home: &Path) -> R<FullBackup> {
     let head = db.head().map_err(err)?;
-    let bytes = db.backup(None).map_err(err)?;
+    let records = db.backup(None).map_err(err)?;
     let dir = home.join("backups");
     regular_root(&dir)?;
     let name = format!("snapshot-{}", head.revision);
@@ -471,16 +484,27 @@ fn backup(db: &SqliteLedger, home: &Path) -> R<String> {
     }
     regular_root(&dest)?;
     let meta = serde_json::to_vec(&head).map_err(err)?;
-    for (name, data) in [("records", bytes), ("head", meta)] {
+    let mut created = false;
+    for (name, data) in [("records", records.as_slice()), ("head", meta.as_slice())] {
         let file = dest.join(name);
-        if !file.exists() {
-            save(&file, &data)?;
+        match file.symlink_metadata() {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                save(&file, data)?;
+                created = true;
+            }
+            Err(e) => return Err(err(e)),
         }
-        if fs::read(&file).map_err(err)? != data {
+        if !retention::file_matches(&file, &[data])? {
             return Err("备份与原件不符".into());
         }
     }
-    Ok(name)
+    Ok(FullBackup {
+        name,
+        head,
+        records,
+        created,
+    })
 }
 fn restore(home: &Path, seq: u64) -> R<()> {
     let dir = home.join("backups").join(format!("snapshot-{seq}"));
@@ -515,7 +539,7 @@ pub fn run(a: Vec<String>) -> R<()> {
         println!("{PRODUCT} {BUILD}");
         if matches!(a[0].as_str(), "-h" | "--help") {
             println!(
-                "workflow init DIR pilot|selfhost ROOT BASELINE PORT CODEX\nworkflow start|status|backup DIR\nworkflow restore DIR REV\nworkflow filter DIR|--seat < query.json\nworkflow trust-validation DIR COMMIT < tools.json"
+                "workflow init DIR pilot|selfhost ROOT BASELINE PORT CODEX\nworkflow start|status|backup DIR\nworkflow preview-retention|apply-retention DIR\nworkflow restore DIR REV\nworkflow filter DIR|--seat < query.json\nworkflow trust-validation DIR COMMIT < tools.json"
             );
         }
         return Ok(());
@@ -538,7 +562,18 @@ pub fn run(a: Vec<String>) -> R<()> {
         }
         "restore" if a.len() == 3 => restore(home, a[2].parse().map_err(err)?),
         "backup" => {
-            println!("{}", backup(&open(home)?, home)?);
+            let db = open(home)?;
+            let snapshot = write_backup(&db, home)?;
+            println!("{}", snapshot.name);
+            retention::after_backup(home, &snapshot);
+            Ok(())
+        }
+        "preview-retention" | "apply-retention" if a.len() == 2 => {
+            let db = open(home)?;
+            println!(
+                "{}",
+                retention::inspect(home, &db, a[0] == "apply-retention")?
+            );
             Ok(())
         }
         "status" => {
