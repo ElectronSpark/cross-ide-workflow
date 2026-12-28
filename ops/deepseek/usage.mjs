@@ -52,7 +52,7 @@ export function summarizeUsage(rows) {
   };
 }
 
-const workEvents = new Set(['reserved', 'launched', 'receipt', 'uncertain']);
+const workEvents = new Set(['reserved', 'launched', 'receipt', 'uncertain', 'cost_pending']);
 const coordinates = ['job', 'group', 'attempt', 'permit'];
 const binding = ['epoch', 'fence', 'input_sha256'];
 const record = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -122,6 +122,19 @@ export function reconcileUsage(operations, totals) {
         (facts.selection?.model === undefined || facts.selection.model === provider.model);
     }).map((row) => row.facts.provider);
 
+    const holds = matching.filter((row) => row.event === 'cost_pending');
+    if (holds.length > 0) {
+      const hold = holds[0].facts;
+      if (!bound || receipts.length || holds.length !== 1 || hold?.process_exited !== true ||
+          hold.provider?.charge !== 'pending' || !same(binding, facts, hold) ||
+          !starts.has(hold.started_sha256) ||
+          !matching.some((row) => row.event === 'uncertain' && row.facts?.present === false &&
+            same(binding, facts, row.facts) && row.facts.started_sha256 === hold.started_sha256)) {
+        throw new TypeError('Conflicting pending charge');
+      }
+      unresolved.push({ run, job, attempt, stage: 'cost_pending' });
+      continue;
+    }
     const [proof] = usage;
     if (proof) {
       if (usage.some((row) => !same(['request_sha256', 'input_tokens', 'output_tokens'], row, proof))) {

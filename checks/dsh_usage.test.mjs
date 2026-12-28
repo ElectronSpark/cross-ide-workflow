@@ -189,3 +189,15 @@ test('display totals require integers and contradictory reservations fail closed
   const run = original(113, 9, account(a, 1, 2));
   assert.throws(() => reconcileUsage([run.reserve, { ...run.reserve, job: 10 }], display(1, 3)), TypeError);
 });
+
+test('retired dispatch keeps the original charge open and rejects conflicting receipts', () => {
+  const p = original(120, 99, account(a, 1, 2));
+  const hold = { ...p.uncertain, event: 'cost_pending', facts: { ...p.uncertain.facts,
+    process_exited: true, provider: { charge: 'pending' } } };
+  const ops = [p.reserve, p.launch, p.uncertain, hold];
+  const r = reconcileUsage(ops, display(1, 3));
+  assert.deepEqual(r.unresolved, [{ run: 120, job: 99, attempt: 1, stage: 'cost_pending' }]);
+  assert.equal(r.confirmed.calls, 0);
+  assert.throws(() => reconcileUsage([...ops, p.receipt], display(1, 3)), TypeError);
+  assert.throws(() => reconcileUsage([p.reserve, p.launch, hold], display(1, 3)), TypeError);
+});

@@ -35,7 +35,7 @@ mod web;
 mod workflow;
 
 const PROJECT: &str = "workflow-35";
-const BUILD: &str = "5.51.4";
+const BUILD: &str = "5.52.0";
 const REPLAY_DISPUTE_REASON: &str = "重测摘要不一致，暂停新领取";
 const REPLAY_DISPUTE_ACTION: &str = "保留原回报和两份报告，先核对差异，禁止重复派发";
 const ORDER_FLOOR: &[u8] = b"1+order";
@@ -274,6 +274,12 @@ fn reader_features(tx: &dyn Tx, trust: bool, delivery: bool, stages: bool) -> Re
             return Err(Error::InvalidData);
         }
         features.push("repair-delegation-v1");
+    }
+    if let Some(version) = tx.get("office", "cost_pending_v1")? {
+        if version != b"1" {
+            return Err(Error::InvalidData);
+        }
+        features.push("cost-pending-v1");
     }
     Ok(if features.is_empty() {
         Value::Null

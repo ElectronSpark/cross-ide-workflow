@@ -3932,7 +3932,7 @@ function auditTrace(model,type,id) {
   const {audit,requests=[],answers=[],permits=[],turns=[]} = model;
   const stages = {work:"制作",check:"自检",review:"独验"};
   const events = {reserved:"预扣与领票",launched:"包装进程交接",receipt:"回件",uncertain:"待核",
-    sealed:"封存",replacement:"替换操作",accepted:"签收"};
+    cost_pending:"执行席已释放 · 费用待核",sealed:"封存",replacement:"替换操作",accepted:"签收"};
   const grants = {...permitActions,codex_budget:"通道独立新批",codex_stop:"通道撤销",invalidate:"授权失效"};
   const kinds = {dispatch:"派发核准",external:"原平台确认",reconcile:"原操作待核",revise:"修订与补证"};
   const name = (map,key) => Object.hasOwn(map,key) ? map[key] : "待核";
@@ -7150,7 +7150,7 @@ function renderSprints(model){
   detail.append(fieldList(["负责人",r.owner],["截止",r.deadline?at(r.deadline):"未设时间边界"],
     ["目标边界",r.target?"本期全部必需条款核验后停止新领":"未启用"],
     ["派发预算",r.budget==null?"未设预算边界":r.budget+" 次 · 余 "+r.remaining+" 次"],
-    ["实际消耗",r.used+" 次 · 已结 "+r.settled+" · 预扣 "+r.pending],
+    ["实际消耗",r.used+" 次 · 已结束执行 "+r.settled+" · 在途预扣 "+r.pending+(r.cost_pending?" · 其中费用待核 "+r.cost_pending:"")],
     ["起始范围",ids(r.initial)],["起始条款",count(r.initial_covered,r.initial_total)],
     ["当前范围",ids(r.jobs)],["当前条款",count(r.covered,r.total)],
     ["未交原号",ids(r.missing)],["只读引用",ids(r.references)]));
@@ -7169,8 +7169,8 @@ function renderSprints(model){
   const opsLog=el("details",null,"revision"),events=el("details",null,"revision");
   opsLog.append(el("summary","操作明细 · "+r.operations.length));
   for(const item of r.operations)opsLog.append(record(group("row",el("strong","操作 #"+item.run+" · 工单 #"+item.job),
-    badge(resourcePhase(item.phase)),badge(item.settled_at?(item.late?"后到回件":"已结算"):"预扣中")),
-    el("small","预扣 "+at(item.reserved_at)+" · 结算 "+at(item.settled_at))));
+    badge(resourcePhase(item.phase)),badge(item.source==="cost_pending"?"已释放 · 费用待核":item.settled_at?(item.late?"后到回件":"已结算"):"预扣中")),
+    el("small","预扣 "+at(item.reserved_at)+(item.source==="cost_pending"?" · 执行终止 ":" · 结算 ")+at(item.settled_at))));
   events.append(el("summary","核准和范围变更"));
   for(const e of model.events.filter(e=>e.sprint===r.id))events.append(record(
     el("strong","#"+e.id+" · "+(sprintActions[e.op]||e.op)+" · 岗位 "+e.actor),

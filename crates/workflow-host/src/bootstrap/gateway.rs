@@ -269,6 +269,22 @@ impl Budget {
             self.version += 1;
         }
     }
+    // Retire this grant, never refund or report a successful delivery.
+    pub(super) fn retire_charge(&mut self, run: u64, group: u64) -> Result<(), Error> {
+        if self.pending != Some(run) || self.pending_group != Some(group) || self.deepseek_used == 0
+        {
+            return Err(Error::StaleVersion);
+        }
+        self.pending = None;
+        self.pending_group = None;
+        self.remaining = Some(0);
+        self.retry_left = 0;
+        self.version = self
+            .version
+            .checked_add(1)
+            .ok_or(Error::SequenceExhausted)?;
+        Ok(())
+    }
     pub fn settle(&mut self, run: u64, success: bool) -> Result<(), Error> {
         if let Some(p) = self.pending {
             if p != run {

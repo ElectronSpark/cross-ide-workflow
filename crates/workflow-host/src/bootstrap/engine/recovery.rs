@@ -278,6 +278,129 @@ pub(super) fn manual(
     Ok(false)
 }
 
+// The marker identifies the wrapper, whose direct child runs the paid adapter.
+// An inaccessible process table, PID reuse or a surviving child fails closed.
+#[cfg(windows)]
+fn exited(pid: u32) -> bool {
+    let Some(root) = std::env::var_os("SystemRoot") else {
+        return false;
+    };
+    let mut cmd =
+        Command::new(Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"));
+    hidden(&mut cmd);
+    cmd.args(["-NoLogo","-NonInteractive","-NoProfile","-Command"])
+        .arg(format!("$ErrorActionPreference='Stop'; $p=@(Get-CimInstance -ClassName Win32_Process -Filter 'ProcessId={pid} OR ParentProcessId={pid}' -OperationTimeoutSec 5); if ($p.Count -eq 0) {{'absent'}}"))
+        .stdin(std::process::Stdio::null())
+        .output().is_ok_and(|o|o.status.success() && o.stderr.is_empty() && o.stdout.trim_ascii()==b"absent")
+}
+
+#[cfg(not(windows))]
+fn exited(pid: u32) -> bool {
+    // The production Harness is Windows-only. Other platforms can only run the Pilot.
+    cfg!(target_os = "linux")
+        && Path::new("/proc/self/status").is_file()
+        && absent(&Path::new("/proc").join(pid.to_string()))
+}
+
+fn no_delivery(dir: &Path) -> bool {
+    regular_root(dir).is_ok()
+        && [
+            "result.json",
+            "handoff.json",
+            "reconnected",
+            deepseek::EXHAUSTION_OUTBOX,
+        ]
+        .iter()
+        .all(|file| absent(&dir.join(file)))
+}
+
+// Release the local execution fence, never the paid reservation. No receipt is synthesized.
+// The deadline is read from the original schedule even after a cold epoch change.
+pub(super) fn detach(home: &Path, tx: &mut dyn Tx, s: &mut Office, d: &Input) -> E<()> {
+    let idx = s
+        .items
+        .iter()
+        .position(|j| j.id == d.id && j.attempt == d.attempt && j.run == d.run)
+        .ok_or(Error::StaleVersion)?;
+    let mut j = s.items[idx].clone();
+    let dir = home.join("runs").join(j.run.to_string());
+    if j.state != "uncertain"
+        || j.phase != "work"
+        || j.attempt != 1
+        || !j.candidate.is_empty()
+        || !j.maker.as_ref().is_some_and(|t| t.valid(j.id, j.run))
+        || s.native.pending() != Some(j.run)
+        || !s.issue.is_empty()
+        || regular_root(&home.join("runs")).is_err()
+        || !no_delivery(&dir)
+    {
+        return Err(Error::Pending);
+    }
+    let raw = tx
+        .get("schedule", &key(&j))?
+        .ok_or(Error::MissingEvidence)?;
+    let (until, pid): (u64, u32) = serde_json::from_slice(&raw).map_err(|_| Error::InvalidData)?;
+    if pid == 0 || until == 0 || now() < until {
+        return Err(Error::Pending);
+    }
+    let ops = command_center::recovery_operations(tx)?;
+    let rows: Vec<_> = ops.iter().filter(|o| o["run"] == j.run).collect();
+    let [r, l, u] = rows.as_slice() else {
+        return Err(Error::MissingEvidence);
+    };
+    if r["event"] != "reserved"
+        || l["event"] != "launched"
+        || u["event"] != "uncertain"
+        || !r["permit"].is_u64()
+        || r["permit"] != l["permit"]
+        || r["permit"] != u["permit"]
+        || r["facts"]["executor"] != "deepseek-harness"
+        || u["facts"]["present"] != false
+        || u["facts"]["owns_ticket"] != true
+        || u["facts"]["same_epoch"] != true
+        || !exited(pid)
+        || !no_delivery(&dir)
+    {
+        return Err(Error::MissingEvidence);
+    }
+    let seen = inspect(home, tx, s, &j)?;
+    let mut facts = seen.facts;
+    if seen.marker != Some(pid)
+        || seen.file.is_some()
+        || facts["present"] != false
+        || facts["legacy"] != false
+        || !no_delivery(&dir)
+        || ["epoch", "input_sha256", "started_sha256", "fence"]
+            .iter()
+            .any(|k| facts[*k] != u["facts"][*k])
+    {
+        return Err(Error::MissingEvidence);
+    }
+    facts["actor"] = json!(1);
+    facts["request"] = json!(d.request);
+    facts["reason_sha256"] = json!(digest(d.reason.as_bytes()));
+    facts["process_exited"] = json!(true);
+    facts["observed_until"] = json!(until);
+    facts["provider"] =
+        json!({"model":deepseek::MODEL,"provider":"deepseek-account","charge":"pending"});
+    seat::release(tx, s, j.run, false)?;
+    super::super::resource_center::release(tx, &j, "cost_pending")?;
+    s.native.retire_charge(j.run, j.group)?;
+    operation(tx, &j, "cost_pending", facts)?;
+    tx.put("office", "cost_pending_v1", b"1".to_vec())?;
+    block(
+        &mut j,
+        "执行席已释放，原费用待核，禁止重发付费操作。仅可另核 Codex 接续",
+    );
+    persist(
+        s,
+        idx,
+        j,
+        &format!("操作 {} · 执行终止，保留费用待核", d.run),
+    );
+    Ok(())
+}
+
 fn valid(j: &Job, f: &ResultFile) -> bool {
     if !f.fault.is_empty() {
         return false;
@@ -433,7 +556,9 @@ pub(super) fn reconcile(
             && let Some(pid) = seen.marker
             && recovery_action(same, owns, "missing", false) == "observe"
         {
-            let entry = (now().saturating_add(120), pid);
+            let drill = Config::load(home)
+                .is_ok_and(|cfg| deepseek::missing_drill(home, &cfg, j.maker.as_ref()));
+            let entry = (now().saturating_add(if drill { 5 } else { 120 }), pid);
             tx.put(
                 "schedule",
                 &key(j),

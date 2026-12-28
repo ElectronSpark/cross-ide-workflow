@@ -6,7 +6,7 @@ const MAKER: &str = include_str!("../../../../ops/deepseek/maker.mjs");
 pub(super) const MODEL: &str = "deepseek-v4-pro";
 pub(super) const UNCONFIRMED: &str = "DeepSeek 计费结果未决，只核对原操作";
 pub(super) const ACCOUNT_EXHAUSTED: &str = "DeepSeek 账户额度已用尽，停止付费制作";
-const EXHAUSTION_OUTBOX: &str = "account-exhausted.json";
+pub(super) const EXHAUSTION_OUTBOX: &str = "account-exhausted.json";
 fn sha(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -338,6 +338,10 @@ fn invoke(dir: &Path, req: &codex::Request, t: &Ticket) -> R<Reply> {
     }
     Ok(response)
 }
+pub(super) fn missing_drill(home: &Path, cfg: &Config, maker: Option<&Ticket>) -> bool {
+    cfg.mode == "pilot" && maker.is_some() && home.join("cost-missing").is_file()
+}
+
 pub(super) fn run(
     cfg: &Config,
     dir: &Path,

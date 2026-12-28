@@ -142,6 +142,9 @@ pub(super) fn agent(home: &Path, run: u64, expected: &str) -> R<()> {
         fault: String::new(),
     };
     if let Some(t) = &req.maker {
+        if deepseek::missing_drill(home, &cfg, Some(t)) {
+            return Err(deepseek::UNCONFIRMED.into());
+        }
         match deepseek::run(&cfg, &dir, &req, t) {
             // Drop the worker transport after the durable response. The host must
             // reconstruct the missing result from the original outbox on its own.

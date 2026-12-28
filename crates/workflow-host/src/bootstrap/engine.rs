@@ -659,7 +659,14 @@ pub(super) fn pump_epoch(home: &Path, cfg: &Config, db: &SqliteLedger, epoch: &s
     }
     let mut pending = if matches!(j.state.as_str(), "running" | "reviewing") {
         let present = result_present(home, j)?;
-        if !present && now().saturating_sub(j.updated) <= 250 {
+        if !present
+            && now().saturating_sub(j.updated)
+                <= if deepseek::missing_drill(home, cfg, j.maker.as_ref()) {
+                    2
+                } else {
+                    250
+                }
+        {
             return Ok(());
         }
         recovery::reconcile(home, db, idx, epoch, j, present)?
@@ -968,8 +975,10 @@ fn command_input(bytes: &[u8]) -> R<Input> {
     {
         return Err("请求编号无效".into());
     }
-    if matches!(d.op.as_str(), "retry" | "return" | "recover" | "split")
-        && (d.reason.trim().is_empty() || d.reason.chars().count() > 1000)
+    if matches!(
+        d.op.as_str(),
+        "retry" | "return" | "recover" | "split" | "detach_charge"
+    ) && (d.reason.trim().is_empty() || d.reason.chars().count() > 1000)
     {
         return Err("需提供核对依据或修订原因".into());
     }
@@ -984,7 +993,7 @@ pub(super) fn command_receipt(db: &SqliteLedger, bytes: &[u8]) -> R<Value> {
     let d = command_input(bytes)?;
     if !matches!(
         d.op.as_str(),
-        "recover" | "new" | "accept" | "return" | "retry" | "split"
+        "detach_charge" | "recover" | "new" | "accept" | "return" | "retry" | "split"
     ) {
         return Err("该命令不支持账本回执核对".into());
     }
@@ -1059,6 +1068,7 @@ pub(super) fn command(home: &Path, cfg: &Config, db: &SqliteLedger, bytes: &[u8]
                     "请求冷重启"
                 })
             }
+            "detach_charge" => recovery::detach(home, tx, &mut s, &d)?,
             "recover" => {
                 let idx = s
                     .items

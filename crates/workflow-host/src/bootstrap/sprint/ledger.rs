@@ -51,9 +51,9 @@ impl Book {
         }
         facts["sprint"] = json!({"id":id,"unit":row.unit,"charge":index+1});
         match event {
-            "receipt" | "sealed" if charge.settled_at.is_none() => {
-                let source = if event == "sealed" {
-                    "sealed"
+            "receipt" | "sealed" | "cost_pending" if charge.settled_at.is_none() => {
+                let source = if matches!(event, "sealed" | "cost_pending") {
+                    event
                 } else {
                     facts["source"].as_str().ok_or(Error::InvalidData)?
                 };
@@ -87,8 +87,8 @@ impl Book {
                 };
                 include("reserved");
                 if let Some(source) = &o.source {
-                    include(if source == "sealed" {
-                        "sealed"
+                    include(if matches!(source.as_str(), "sealed" | "cost_pending") {
+                        source
                     } else {
                         "receipt"
                     });
@@ -100,7 +100,7 @@ impl Book {
         }
         for op in command_center::recovery_operations(tx)? {
             let scope = &op["facts"]["sprint"];
-            let Some(event @ ("reserved" | "receipt" | "sealed" | "accepted")) =
+            let Some(event @ ("reserved" | "receipt" | "sealed" | "cost_pending" | "accepted")) =
                 op["event"].as_str()
             else {
                 continue;

@@ -117,6 +117,12 @@ impl Sprint {
         v["used"] = json!(used);
         v["pending"] = json!(pending);
         v["settled"] = json!(used - pending);
+        v["cost_pending"] = json!(
+            self.operations
+                .iter()
+                .filter(|o| o.source.as_deref() == Some("cost_pending"))
+                .count()
+        );
         v["remaining"] = json!(self.budget.map(|b| b.saturating_sub(used)));
         v["late"] = json!(self.operations.iter().filter(|o| o.late).count());
         v["handoffs"] = json!(
