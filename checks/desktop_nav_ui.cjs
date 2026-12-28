@@ -178,6 +178,138 @@ async function exercise(browser, width) {
   }
 }
 
+async function exerciseHistory(browser) {
+  const context = await browser.newContext({
+    offline: true, serviceWorkers: 'block', locale: 'zh-CN', viewport: {width: 1366, height: 800}
+  });
+  const origin = 'https://km-desktop-fixture.test';
+  const access = 'a'.repeat(64);
+  const jobs = [91, 92, 93].map(id => ({id, group:id, state:'queued', phase:'work', title:'合成工单 '+id}));
+  const queue = ['已停派', 'Sprint 已暂停', '容量不足'].map((reason, i) => ({
+    job: jobs[i].id, phase:'work', reason, owner:'主控', next:'核对原件', after:[], sprint_blocked:i<2
+  }));
+  const snapshot = {
+    token:'synthetic-token', project:'隔离桌面测试', mode:'pilot', items:jobs, backlog:[], history:[],
+    team:{version:1, board:{cards:[], links:[], goals:[]}, inbox:{roles:[], messages:[]},
+      decisions:{decisions:[], knowledge:[]},
+      sprint:{rows:[], events:[], mapping:[{job:91,line:'backlog'}, {job:92,line:'member'}]},
+      resource_center:{version:1, seat:{name:'隔离席'}, budget:{used:0, remaining:0},
+        totals:{pools:1, online:1, held:0, blocked:3}, queue, pools:[{name:'test-pool', capacity:1,
+          generation:1, unit:'slot', mode:'logical', free:1, held:0, band:'free', online:true,
+          available:true, aliases:[]}], cycle:[], leases:[], resumes:{}, grants:[], incidents:[],
+        proposals:[], events:[], recovery:[],
+        dependencies:{reverse:{}, history:[], current:[]}}}
+  };
+  let permit = true;
+  const faults = [];
+  try {
+    await context.route('**/*', route => {
+      const request = route.request();
+      const url = new URL(request.url());
+      if (request.method()==='GET' && url.origin===origin) {
+        if (url.pathname==='/') return route.fulfill({contentType:'text/html; charset=utf-8',body:html});
+        if (url.pathname==='/favicon.ico') return route.fulfill({status:204});
+        if (url.pathname==='/api/status') {
+          if (permit && request.headers()['x-workflow-access']===access) return route.fulfill({json:snapshot});
+          return route.fulfill({status:403});
+        }
+      }
+      faults.push(request.method()+' '+url.pathname);
+      return route.abort();
+    });
+    const tab = await context.newPage();
+    tab.setDefaultTimeout(5000);
+    tab.on('pageerror', error => faults.push(error.message));
+    const link = name => tab.locator('nav button[data-page="'+name+'"]');
+    const selected = () => tab.locator('nav [aria-current="page"]').getAttribute('data-page');
+    const saved = () => tab.evaluate(() => history.state);
+    const resourceSummary = tab.locator('#resourceGateSummary');
+    const toggleFor = name => tab.locator('nav .nav-group').filter({
+      has:tab.locator('button[data-page="'+name+'"]')
+    }).locator('.nav-toggle');
+    const planToggle = toggleFor('plan'), resourceToggle = toggleFor('resources');
+
+    await tab.goto(origin+'/?page=resources#resources');
+    assert.equal(tab.url(), origin+'/');
+    assert.equal(await selected(), 'work');
+    await tab.evaluate(() => history.replaceState({page:'resources',view:1},''));
+    await tab.reload();
+    assert.equal(await selected(), 'work');
+    assert.equal(await link('resources').isVisible(), false);
+    assert.deepEqual(await saved(), {page:'work'});
+
+    await tab.goto(origin+'/?fixture=1#connect='+access);
+    await link('resources').waitFor();
+    await planToggle.click();
+    await resourceToggle.click();
+    await tab.locator('#workSearch').fill('合成工单 91');
+    await tab.locator('#workDetail button').filter({hasText:/阶段需求/}).click();
+    assert.equal(await selected(), 'resources');
+    assert.equal(await resourceToggle.getAttribute('aria-expanded'), 'true');
+    assert.equal(await tab.url(), origin+'/');
+    assert.deepEqual(await tab.locator('#resourceTotals dt').allTextContents(),
+      ['资源池','在线','占用中租约','综合受阻工单']);
+    assert.deepEqual(await tab.locator('#resourceTotals dd').allTextContents(), ['1','1','0','3']);
+    assert.match(await resourceSummary.innerText(), /Sprint 门禁限制 2 张，其中积压池待安排 1 张/);
+    assert.equal(await tab.locator('#resourceQuery').inputValue(), '#91');
+    assert.equal(await tab.locator('#resourceQueue [data-rank-job]').count(), 1);
+    const oldResource = await saved();
+    assert.deepEqual(Object.keys(oldResource).sort(), ['page','view']);
+    assert.equal(oldResource.page, 'resources');
+
+    await tab.goBack();
+    assert.equal(await selected(), 'work');
+    const oldWork = await saved();
+    assert.equal(await tab.locator('#workSearch').inputValue(), '合成工单 91');
+    await tab.goForward();
+    assert.equal(await selected(), 'resources');
+    assert.equal(await tab.locator('#resourceQuery').inputValue(), '#91');
+
+    await tab.reload();
+    await tab.locator('#resources').waitFor();
+    assert.equal(await selected(), 'resources');
+    assert.equal(await planToggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(await tab.locator('#resourceQuery').inputValue(), '');
+    assert.equal(await tab.locator('#resourceQueue [data-rank-job]').count(), 3);
+    const fresh = await context.newPage();
+    await fresh.goto(origin+'/');
+    await fresh.locator('nav button[data-page="resources"]').waitFor();
+    assert.equal(await fresh.locator('nav [aria-current="page"]').getAttribute('data-page'), 'work');
+    await fresh.close();
+
+    await tab.goBack();
+    assert.equal(await selected(), 'work');
+    assert.equal(await tab.locator('#workSearch').inputValue(), '');
+    await tab.goForward();
+    assert.equal(await selected(), 'resources');
+    assert.equal(await tab.locator('#resourceQuery').inputValue(), '');
+    await link('ops').click();
+    const newOps = await saved();
+    assert.equal(newOps.page, 'ops');
+    assert(![oldWork.view,oldResource.view].includes(newOps.view));
+    await tab.goBack();
+    assert.equal(await selected(), 'resources');
+    assert(![oldWork.view,oldResource.view].includes((await saved()).view));
+    await tab.goBack();
+    assert.equal(await selected(), 'work');
+    await tab.goForward();
+    assert.equal(await selected(), 'resources');
+    await tab.goForward();
+    assert.equal(await selected(), 'ops');
+
+    await link('resources').click();
+    permit = false;
+    await tab.reload();
+    await tab.waitForFunction(() => document.getElementById('connectionText').textContent==='访问失效');
+    assert.equal(await selected(), 'work');
+    assert.equal(await link('resources').isVisible(), false);
+    assert.deepEqual(await saved(), {page:'work'});
+    assert.deepEqual(faults, []);
+  } finally {
+    await context.close();
+  }
+}
+
 async function main() {
   const browser = await chromium.launch({
     channel: 'chrome', headless: true, chromiumSandbox: true,
@@ -185,7 +317,8 @@ async function main() {
   });
   try {
     for (const width of [1024, 1366, 1920]) await exercise(browser, width);
-    console.log('Desktop navigation passed at 1024, 1366 and 1920px without host requests.');
+    await exerciseHistory(browser);
+    console.log('Desktop navigation passed at 1024, 1366 and 1920px; reload, history and resource totals passed with synthetic replies.');
   } finally {
     await browser.close();
   }

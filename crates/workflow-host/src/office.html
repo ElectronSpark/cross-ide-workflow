@@ -1101,6 +1101,7 @@ body:has(dialog[open]){overflow:hidden}
     <div class="stack">
       <section class="panel padded stack" aria-label="资源概况">
         <dl id="resourceTotals" class="gateway-stats"></dl>
+        <small id="resourceGateSummary"></small>
         <div class="between"><span id="resourceBudget"></span><small id="resourceWatermark"></small></div>
         <div class="team-head">
           <label for="resourceQuery">查找资源</label>
@@ -1458,11 +1459,15 @@ function ticketNumber(query) {
   const number = Number(text.slice(1));
   return Number.isSafeInteger(number) ? number : 0;
 }
-// Browser history carries only a local view index. Filters and object IDs never enter the URL.
+// Only the eligible page name can be restored across reloads. Detailed views stay in this document.
+const viewSession = crypto.getRandomValues(new Uint32Array(4)).join("-");
 let viewSeq=0;
 const views=new Map();
+const currentPage = () => navigation.querySelector("[data-page][aria-current=page]")?.dataset.page || "work";
+const availablePage = name => [...navigation.querySelectorAll("button[data-page]:not([hidden])")]
+  .some(button => button.dataset.page===name);
 function viewState() {
-  return {name:document.querySelector("[data-page][aria-current=page]")?.dataset.page || "work",
+  return {name:currentPage(),
     feedbackTopic:$("topic").value,
     filter,selected,chosen,commandJob,designId,selectedResource,auditFilter,y:scrollY,
     // A return link restores the version actually read, even if a new one arrives meanwhile.
@@ -1470,24 +1475,38 @@ function viewState() {
     fields:Object.fromEntries(["workSearch","rankFilter","planSearch","phase","commandQuery","designQuery",
       "boardQuery","iteration","resourceQuery","auditType","auditQuery"].map(id=>[id,$(id).value]))};
 }
+function rememberPage(name,previousKey) {
+  if (!state) return {page:name};
+  const key = views.has(previousKey) ? previousKey : viewSession+":"+(++viewSeq);
+  views.set(key,viewState());
+  while(views.size>80) views.delete(views.keys().next().value);
+  return {page:name,view:key};
+}
+function restorePage(entry,waitingForStatus=false) {
+  const name = availablePage(entry?.page) ? entry.page : "work";
+  if (entry?.page !== undefined && name !== entry.page && !waitingForStatus)
+    history.replaceState({page:name},"");
+  if (name!==currentPage()) page(name);
+}
 function navigate(name,prepare) {
-  if (!state) return page(name);
-  const prev=viewState();
-  if (name===prev.name&&!prepare) return;
-  const key=history.state?.view ?? ++viewSeq;
-  views.set(key,prev);
-  history.replaceState({view:key},"");
+  if (!availablePage(name)) return;
+  const previous = currentPage();
+  if (name===previous&&!prepare) {
+    if (history.state?.page!==name) history.replaceState(rememberPage(name,history.state?.view),"");
+    return;
+  }
+  history.replaceState(rememberPage(previous,history.state?.view),"");
   page(name);
   scrollTo(0,0);
-  prepare?.();
-  const id=++viewSeq;
-  views.set(id,viewState());
-  history.pushState({view:id},"");
-  while(views.size>80) views.delete(views.keys().next().value);
+  if (state) prepare?.();
+  history.pushState(rememberPage(name),"");
 }
 window.addEventListener("popstate",event=>{
   const v=views.get(event.state?.view);
-  if(!state||!v||document.querySelector('[data-page="'+v.name+'"]')?.hidden) return;
+  if(!state||!v||v.name!==event.state?.page||!availablePage(v.name)) {
+    restorePage(event.state,!state&&!!access&&!denied);
+    return;
+  }
   for(const [id,value] of Object.entries(v.fields)) $(id).value=value;
   ({selected,chosen,commandJob,designId,designRevision,selectedResource,auditFilter}=v);
   page(v.name,v.feedbackTopic);
@@ -1547,6 +1566,7 @@ function commandFor(item,focus) {
   });
 }
 function page(name,feedbackTopic) {
+  if (!availablePage(name)) return;
   if (name === "feedback") selectFeedback(feedbackTopic ?? document.querySelector("[data-page][aria-current=page]")?.dataset.page);
   for (const button of all("[data-page]")) {
     const active = name === button.dataset.page;
@@ -1750,9 +1770,9 @@ function renderWorkDetail(item) {
     copy.append(el("p","批准 #"+verification.approval+" · "+(verification.reason||
       (verification.ready?"隔离验证已通过，签收时复核当前依据。":"还没有可用于签收的验证结果。"))));
     copy.append(viewButton("查看缺陷与回归",()=>defectForJob(item.id)));
-    copy.append(viewButton("查看隔离验证",()=>{
-      $("valJob").value=String(item.id);page("validation");
-    }));
+    copy.append(viewButton("查看隔离验证",()=>navigate("validation",()=>{
+      $("valJob").value=String(item.id);
+    })));
   }
   const next = group("between action",copy);
   if (item.state === "acceptance") {
@@ -2228,17 +2248,18 @@ function renderPlan(resetPhases=false) {
     const actions = [];
     const jump = (label,area,id) => actions.push(teamButton(label,() => {
       if (area==="work") return jumpToOrder(state.items.find(item=>item.id===id));
-      const filter = {board:"boardQuery",decisions:"decisionQuery",inbox:"inboxQuery"}[area];
-      $(filter).value = "";
-      if (area==="board") $("iteration").value = "";
-      $(filter).oninput();
-      page(area);
-      const row = $("plan-target-"+area+"-"+id);
-      if (row) {
-        row.tabIndex = -1;
-        row.focus({preventScroll:true});
-        row.scrollIntoView({block:"center"});
-      }
+      navigate(area,()=>{
+        const filter = {board:"boardQuery",decisions:"decisionQuery",inbox:"inboxQuery"}[area];
+        $(filter).value = "";
+        if (area==="board") $("iteration").value = "";
+        $(filter).oninput();
+        const row = $("plan-target-"+area+"-"+id);
+        if (row) {
+          row.tabIndex = -1;
+          row.focus({preventScroll:true});
+          row.scrollIntoView({block:"center"});
+        }
+      });
     }));
     for (const job of state.items.filter(j=>j.state!=="done"))
       jump("#"+job.id+" · "+job.title+" · "+statusOf(job)[0],"work",job.id);
@@ -2401,7 +2422,7 @@ function renderHost() {
     ["版本",state.version],["构建",state.build],["进程号",state.pid],["启动时间",format(state.runtime)],
     ["项目目录",state.root],["启动基线",state.baseline],
     ["记录版本",String(state.revision)],["最近备份",state.last_backup || "暂无"]);
-  $("reviewGeneration").replaceChildren(...(state.team?[viewButton("核对入口代次和权限",()=>page("gateway")),viewButton("核对受测提交和候选",()=>page("validation"))]:[]));
+  $("reviewGeneration").replaceChildren(...(state.team?[viewButton("核对入口代次和权限",()=>navigate("gateway")),viewButton("核对受测提交和候选",()=>navigate("validation"))]:[]));
   const schedule = state.scheduler;
   show("scheduler",Boolean(schedule));
   if (schedule) {
@@ -2508,6 +2529,9 @@ function update(snapshot) {
     refreshSavedFilter();
   }
   connection();
+  if (!before) restorePage(history.state);
+  else if (history.state?.page !== undefined && !availablePage(history.state.page))
+    history.replaceState({page:currentPage()},"");
 }
 let timer,reading,denied = false;
 let pairing = null;
@@ -2622,6 +2646,7 @@ async function readStatus() {
     if (reply.status === 403) {
       denied = true;
       disconnected("本机服务已响应，但本页访问已失效（403）。请在本页重新配对，无需重启或重交表单。");
+      if (!state) restorePage(history.state);
       return;
     }
     if (!reply.ok) {
@@ -5564,13 +5589,18 @@ function renderResources() {
     selectedResource = null;
     $("resourceQuery").value = "";
     for (const id of ["resourcePools","resourceDetail","resourceJob","resourceQueue","resourceProposals","resourceEvents",
-      "resourceTotals","resourceBudget","resourceWatermark","resourceCycle","resourceMatches"]) $(id).replaceChildren();
+      "resourceTotals","resourceGateSummary","resourceBudget","resourceWatermark","resourceCycle","resourceMatches"]) $(id).replaceChildren();
     return;
   }
   const {seat,budget,totals} = model;
   resourceActions($("resourceCreate"),null,null);
-  $("resourceTotals").replaceChildren(...[["资源池",totals.pools],["在线",totals.online],["占用中租约",totals.held],["资源受阻工单",totals.blocked]]
+  $("resourceTotals").replaceChildren(...[["资源池",totals.pools],["在线",totals.online],["占用中租约",totals.held],["综合受阻工单",totals.blocked]]
     .map(([k,v])=>group("",el("dt",k),el("dd",v))));
+  const sprintGates = model.queue.filter(row=>row.sprint_blocked===true);
+  const backlogJobs = new Set((state.team.sprint?.mapping || []).filter(row=>row.line==="backlog").map(row=>row.job));
+  const backlogGates = sprintGates.filter(row=>backlogJobs.has(row.job) || row.reason==="积压池待安排");
+  text("resourceGateSummary","综合受阻涵盖执行异常、前置条件和调度门禁等。当前队列受 Sprint 门禁限制 "+sprintGates.length+
+    " 张，其中积压池待安排 "+backlogGates.length+" 张。");
   text("resourceBudget",seat.name+" · "+(seat.pending == null ? "无在途操作" : "在途操作 "+seat.pending)+
     " · 原通道已用 "+budget.used+" 次 · "+(budget.remaining == null ? "额度待核准" : "剩余 "+budget.remaining+" 次")+
     (budget.until ? " · 到期 "+format(budget.until) : ""));
@@ -5731,7 +5761,7 @@ function renderGateway({epoch,codex,surfaces,routes,antigravity}) {
     const item = state.items.find(order => order.run === pendingRun);
     note.append(el("span","操作 "+pendingRun+" 尚未核清。仅在原工单核对回件，勿另建、补发或改投。"));
     const open = el("button",item ? "查看工单 #"+item.id : "核对原工单");
-    open.onclick = () => item ? jumpToOrder(item) : page("work");
+    open.onclick = () => item ? jumpToOrder(item) : navigate("work");
     note.append(open);
   }
   entries("surfaces",surfaces.map(surface => group("stack tight",
@@ -7370,8 +7400,7 @@ function defectJump(id){
   $("defectDetail").scrollIntoView({block:"start"});
 }
 function defectForJob(id){
-  $("defectSearch").value="工单 #"+id;
-  page("defects");
+  navigate("defects",()=>{ $("defectSearch").value="工单 #"+id; });
 }
 function defectProof(p,before){
   const status=p.passed?"测试通过":"测试失败";
@@ -7738,9 +7767,11 @@ function linkedEvidence(item){
  return buttons;
 }
 function jumpBatch(id){
- $("batchSearch").value=id;
- page("validation");renderBatches(state.team?.integration);
- $("batchTitle").scrollIntoView({block:"start"});
+ navigate("validation",()=>{
+  $("batchSearch").value=id;
+  renderBatches(state.team?.integration);
+  $("batchTitle").scrollIntoView({block:"start"});
+ });
 }
 function evidenceMatches(q,job,label){
  const exact=/^(?:工单\s*)?#?(\d+)$/.exec(q);
@@ -7785,7 +7816,9 @@ $("proofFind").onclick=async()=>{
    const cat=await valRead({op:"catalog"});
    if(cat.revision!==rev)throw Error("原件已变化，请重新查询。");
    for(const r of cat.runs)if(evidenceMatches(q,r.job,"验证 #"+r.id+" "+r.commit+" "+r.status+" "+validationLabel(r)))
-     rows.push(viewButton("验证 #"+r.id+" · 工单 #"+r.job+" · "+validationLabel(r),()=>{$("valJob").value=String(r.job);page("validation")}));
+     rows.push(viewButton("验证 #"+r.id+" · 工单 #"+r.job+" · "+validationLabel(r),()=>navigate("validation",()=>{
+       $("valJob").value=String(r.job);
+     })));
   }
   if(seq!==searchSerial||rev!==state.team?.version||$("finder").hidden)return;
   out.replaceChildren(el("small","匹配 "+rows.length+" 项 · 当前版本 "+rev),...rows);
@@ -8108,6 +8141,7 @@ $("download").onclick = () => {
   result("已请求下载反馈文件。请在浏览器的下载记录中核对。");
 };
 feedbackStatus();
+restorePage(history.state,!!access);
 readStatus();
 </script>
 </body>
