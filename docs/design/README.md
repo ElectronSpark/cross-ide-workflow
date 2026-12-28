@@ -1,5 +1,7 @@
 # KMOrchestrator（KanaMemoryOrchestrator）· 多代理与跨 IDE 协作框架第四版设计
 
+[DeepSeek Harness 插件与 API 接入](deepseek-harness.md)　#89 的本机只读岗位、独立配置、付费连通性测试和停用流程。
+
 **[S7.9 评审入口](s79.md)**　[试用离线原型](index.html#s79) · [对照原号与前置](s79-plan.json) · [Rust 接口](rust-modules.md#s79-host) · [逐单验收](acceptance.md#s79-checks) · [独立灾备](s79-recovery.md)。#47–76 只登记，按八轮重排建议评审图形工作流、资源与工单树、灾难恢复、RAG、Sprint 和 Filter。S7d 另行决定。
 
 **正式运行范围**　[S4a 协作与看板](s4a-acceptance.md)和 [S4b 入口与通道](s4b-acceptance.md)接入本机工作台。[S7a–c](s7-validation.md)在单工程 Codex 逻辑执行席上支持清单关联、自动续领和有限恢复。[5.8 系列](s75-validation.md)加入需求池、方案比较、基线签认、待批草案和变更影响核对。G5、G6、E4、I2 按本地模拟记录，S5 其余能力与 S6 限[隔离演练](lab-checks.md)。实际程序版本在工作台核对，使用方法见[运行说明](../../README.md)。
