@@ -347,10 +347,11 @@ impl Journal {
         let tree = self.transact(|_, state| {
             for row in &state.rows {
                 let original = &row.snapshot.allocation;
-                if state.replacements.contains_key(&row.ticket.tree)
-                    && (original.job == claim.job
-                        || original.branch == claim.branch
-                        || original.parts & parts != 0)
+                // Only an explicit replacement can reuse an observed job or branch.
+                if original.job == claim.job
+                    || original.branch == claim.branch
+                    || (state.replacements.contains_key(&row.ticket.tree)
+                        && original.parts & parts != 0)
                 {
                     return Err(Error::InvalidData);
                 }

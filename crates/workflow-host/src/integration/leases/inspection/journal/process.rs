@@ -469,27 +469,68 @@ fn interrupted_coordinator_reopens_one_intent_after_its_writer_stops() -> Check<
     let dirty_stop = stopped(&lab, dirty)?;
     let Lab { repo, leases } = lab;
     drop(leases);
-    let replacement_branch = "refs/heads/handoff-replacement";
-    repo.run(&["update-ref", replacement_branch, &base, ""])?;
+    let independent_branch = "refs/heads/handoff-independent";
+    repo.run(&["update-ref", independent_branch, &base, ""])?;
     let replacement_generation = {
         let mut replacement = Lab::new(repo)?;
+        let listing = [
+            "--no-optional-locks",
+            "worktree",
+            "list",
+            "--porcelain",
+            "-z",
+        ];
+        let registered = replacement.repo.run(&listing)?;
+        let next = replacement.repo.next_checkout_number()?;
+        let next_tree = root.join(format!("tree-{next}"));
+        for (job, branch) in [(1, independent_branch), (5, clean_branch)] {
+            blocked(
+                takeover.claim_new(
+                    &mut replacement,
+                    Claim {
+                        job,
+                        owner: clean.owner,
+                        branch,
+                        base: &base,
+                        parts: [Part::Right].into(),
+                        until: Instant::now() + Duration::from_secs(120),
+                    },
+                ),
+                "lease journal record or credentials do not match",
+            )?;
+            require(
+                head(&takeover)? == intent
+                    && replacement.repo.run(&listing)? == registered
+                    && replacement.repo.next_checkout_number()? == next
+                    && !next_tree.try_exists().map_err(io_error)?
+                    && replacement.leases.rows.is_empty()
+                    && replacement.leases.next_fence == 0,
+                "original job or branch rejection changed the journal or checkout",
+            )?;
+        }
         let active = takeover.claim_new(
             &mut replacement,
             Claim {
-                job: 1,
+                job: 5,
                 owner: clean.owner,
-                branch: replacement_branch,
+                branch: independent_branch,
                 base: &base,
                 parts: [Part::Left].into(),
                 until: Instant::now() + Duration::from_secs(120),
             },
         )?;
-        let replacement_tree = replacement.leases.held(active)?.dir.clone();
+        let lease = replacement.leases.held(active)?;
+        require(
+            lease.job == 5,
+            "current generation did not claim the independent job",
+        )?;
+        let replacement_tree = lease.dir.clone();
         require(
             active.generation == replacement.leases.generation
                 && active.generation > generation
                 && active.fence == clean.fence
                 && active.owner == clean.owner
+                && replacement_tree == next_tree
                 && replacement_tree != clean_tree
                 && replacement_tree != dirty_tree,
             "replacement did not isolate the same holder and fence in a newer generation",
@@ -505,7 +546,8 @@ fn interrupted_coordinator_reopens_one_intent_after_its_writer_stops() -> Check<
         replacement.repo.unchanged(&replacement_tree, &base)?;
         let revised = replacement.write(active, 1, edit())?;
         require(
-            replacement.repo.blob(&revised, "left")? == replacement_bytes,
+            replacement.repo.blob(&revised, "left")? == replacement_bytes
+                && fs::read(replacement_tree.join("left")).map_err(io_error)? == replacement_bytes,
             "current generation could not write its own checkout",
         )?;
         active.generation
@@ -548,7 +590,7 @@ fn interrupted_coordinator_reopens_one_intent_after_its_writer_stops() -> Check<
         fs::read(&draft).map_err(io_error)? == bytes
             && repo.oid(clean_branch)? == base
             && repo.oid(dirty_branch)? == base
-            && repo.oid(replacement_branch)? == base,
+            && repo.oid(independent_branch)? == base,
         "review changed a fixture branch or interrupted draft",
     )?;
     probe.unlock().map_err(io_error)

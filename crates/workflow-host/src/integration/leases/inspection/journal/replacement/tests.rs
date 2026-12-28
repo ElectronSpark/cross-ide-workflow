@@ -733,3 +733,88 @@ fn empty_checkout_obstruction_is_retained_and_independent_claim_skips_it() {
     assert!(empty.is_dir() && fs::read_dir(&empty).unwrap().next().is_none());
     current.repo.unchanged(&original, &base).unwrap();
 }
+
+fn registered_original_keeps_job_and_branch(requested: bool, finding: Option<Finding>) {
+    let mut repo = Repository::new(MAIN).unwrap();
+    let base = repo.oid(MAIN).unwrap();
+    repo.run(&["update-ref", OTHER, &base, ""]).unwrap();
+    let (journal, _) = Journal::create(&repo).unwrap();
+    let mut old = Lab::new(&mut repo).unwrap();
+    let (holder, _, ticket, tree) =
+        prepare(&mut old, &journal, claim(11, 12, MAIN, &base, Part::Left));
+    if finding == Some(Finding::Retain) {
+        fs::write(tree.join("left"), b"retained local edit").unwrap();
+    }
+    old.leases.stopped = true;
+    old.revoke(holder).unwrap();
+    let proof = stopped(&old, holder).unwrap();
+    if requested {
+        journal.begin(&ticket, 101).unwrap();
+    }
+    if let Some(expected) = finding {
+        assert_eq!(
+            journal.review(old.repo, &ticket, 101, &proof).unwrap(),
+            Outcome::Recorded(expected)
+        );
+    }
+    drop(old);
+
+    let mut current = Lab::new(&mut repo).unwrap();
+    assert!(current.leases.generation > holder.generation);
+    let head = journal.db.head().unwrap();
+    let trees = registered(current.repo);
+    let next = current.repo.next_checkout_number().unwrap();
+    let fence = current.leases.next_fence;
+    for overlap in [
+        claim(11, 30, OTHER, &base, Part::Right),
+        claim(21, 30, MAIN, &base, Part::Right),
+    ] {
+        assert!(
+            journal.claim_new(&mut current, overlap).is_err(),
+            "ordinary claim bypassed the registered original"
+        );
+        assert_eq!(current.leases.next_fence, fence);
+        assert!(current.leases.rows.is_empty());
+        assert_eq!(current.repo.next_checkout_number().unwrap(), next);
+        assert_eq!(registered(current.repo), trees);
+        assert_eq!(journal.db.head().unwrap(), head);
+    }
+
+    let unrelated = journal
+        .claim_new(&mut current, claim(21, 22, OTHER, &base, Part::Right))
+        .unwrap();
+    freeze(&current, unrelated).unwrap();
+    assert_eq!(journal.db.head().unwrap(), head);
+    if finding == Some(Finding::CleanStopped) {
+        let replacement = journal
+            .replace_once(
+                &mut current,
+                &ticket,
+                101,
+                &proof,
+                claim(11, 30, MAIN, &base, Part::Left),
+            )
+            .unwrap();
+        assert_ne!(current.leases.rows[&replacement.fence].dir, tree);
+    }
+}
+
+#[test]
+fn newly_registered_original_blocks_ordinary_job_and_branch_reuse() {
+    registered_original_keeps_job_and_branch(false, None);
+}
+
+#[test]
+fn original_awaiting_review_blocks_ordinary_job_and_branch_reuse() {
+    registered_original_keeps_job_and_branch(true, None);
+}
+
+#[test]
+fn retained_original_blocks_ordinary_job_and_branch_reuse() {
+    registered_original_keeps_job_and_branch(true, Some(Finding::Retain));
+}
+
+#[test]
+fn clean_stopped_original_blocks_ordinary_reuse_but_can_be_replaced() {
+    registered_original_keeps_job_and_branch(true, Some(Finding::CleanStopped));
+}
