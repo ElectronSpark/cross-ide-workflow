@@ -473,14 +473,17 @@ fn interrupted_coordinator_reopens_one_intent_after_its_writer_stops() -> Check<
     repo.run(&["update-ref", replacement_branch, &base, ""])?;
     let replacement_generation = {
         let mut replacement = Lab::new(repo)?;
-        let active = replacement.claim(Claim {
-            job: 1,
-            owner: clean.owner,
-            branch: replacement_branch,
-            base: &base,
-            parts: [Part::Left].into(),
-            until: Instant::now() + Duration::from_secs(120),
-        })?;
+        let active = takeover.claim_new(
+            &mut replacement,
+            Claim {
+                job: 1,
+                owner: clean.owner,
+                branch: replacement_branch,
+                base: &base,
+                parts: [Part::Left].into(),
+                until: Instant::now() + Duration::from_secs(120),
+            },
+        )?;
         let replacement_tree = replacement.leases.held(active)?.dir.clone();
         require(
             active.generation == replacement.leases.generation

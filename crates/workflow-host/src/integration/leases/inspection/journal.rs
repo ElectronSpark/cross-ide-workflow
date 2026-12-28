@@ -1,12 +1,13 @@
 //! Durable coordination evidence for a single private Git fixture.
-use super::super::{GENERATION, Leases, allocate_generation};
+use super::super::{Claim, GENERATION, Holder, Leases, Part, allocate_generation};
 use super::{
-    Finding, Hash, Lab, Repository, Snapshot, StopProof, hash, inspect, physical, require,
+    DirectoryIdentity, Finding, Hash, Lab, Repository, Snapshot, StopProof, directory_identity,
+    hash, inspect, physical, require,
 };
 use crate::batch::is_digest;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use workflow_application::{Error, Ledger, Tx};
 use workflow_store::SqliteLedger;
@@ -18,6 +19,7 @@ pub(in crate::integration::leases) use replacement::ReplacementStatus;
 
 const PROJECT: &str = "private-s717";
 const DIRECTORY: &str = "lease-journal";
+const JOURNALED: &str = "lease-journal-required";
 const META: &str = "lease-inspection";
 const ROWS: &str = "original-leases";
 const MAX_TREES: usize = 64;
@@ -77,6 +79,34 @@ struct State {
 pub(in crate::integration::leases) struct Journal {
     db: SqliteLedger,
     anchor: Anchor,
+    directory: PathBuf,
+    directory_id: DirectoryIdentity,
+    identity_file_id: Option<DirectoryIdentity>,
+}
+
+fn identity_file_id(directory: &Path) -> super::Check<Option<DirectoryIdentity>> {
+    // The ledger holds an exclusive lock on this file. Inspect metadata only.
+    let metadata = physical(&directory.join("identity"), false)?;
+    require(metadata.len() <= 4096, "oversized lease journal identity")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(Some((metadata.dev(), metadata.ino())))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(metadata.created().ok())
+    }
+}
+
+pub(in crate::integration::leases) fn require_unjournaled(repo: &Repository) -> super::Check<()> {
+    for name in [DIRECTORY, JOURNALED] {
+        match std::fs::symlink_metadata(repo.fixture_root().join(name)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return Err("persistent lease claims require the lease journal".into()),
+        }
+    }
+    Ok(())
 }
 
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, Error> {
@@ -211,7 +241,10 @@ impl Journal {
     ) -> super::Check<(Self, Anchor)> {
         let root = repo.fixture_root();
         let digest = root_id(root)?;
-        let db = SqliteLedger::init(&root.join(DIRECTORY), PROJECT)
+        let directory = root.join(DIRECTORY);
+        std::fs::File::create_new(root.join(JOURNALED))
+            .map_err(|_| "cannot mark the fixture as journaled")?;
+        let db = SqliteLedger::init(&directory, PROJECT)
             .map_err(|_| "cannot create the private lease journal")?;
         let anchor = db
             .transact(|tx| {
@@ -231,6 +264,9 @@ impl Journal {
             Self {
                 db,
                 anchor: anchor.clone(),
+                directory_id: directory_identity(&directory)?,
+                identity_file_id: identity_file_id(&directory)?,
+                directory,
             },
             anchor,
         ))
@@ -255,16 +291,62 @@ impl Journal {
         let journal = Self {
             db,
             anchor: anchor.clone(),
+            directory_id: directory_identity(&dir)?,
+            identity_file_id: identity_file_id(&dir)?,
+            directory: dir,
         };
         let highest = journal.transact(|_, state| Ok(state.meta.generation))?;
         GENERATION.fetch_max(highest, Ordering::Relaxed);
         Ok(journal)
     }
 
+    fn check_directory(&self) -> super::Check<()> {
+        require(
+            directory_identity(&self.directory)? == self.directory_id
+                && identity_file_id(&self.directory)? == self.identity_file_id,
+            "lease journal directory changed",
+        )?;
+        physical(&self.directory.join("active"), false)?;
+        Ok(())
+    }
+
+    pub(in crate::integration::leases) fn claim_new(
+        &self,
+        lab: &mut Lab<'_>,
+        claim: Claim<'_>,
+    ) -> super::Check<Holder> {
+        require(
+            root_id(lab.repo.fixture_root())? == self.anchor.root,
+            "lease journal fixture changed",
+        )?;
+        let parts = u8::from(claim.parts.contains(&Part::Left))
+            | (u8::from(claim.parts.contains(&Part::Right)) << 1);
+        self.transact(|_, state| {
+            for row in &state.rows {
+                let original = &row.snapshot.allocation;
+                if state.replacements.contains_key(&row.ticket.tree)
+                    && (original.job == claim.job
+                        || original.branch == claim.branch
+                        || original.parts & parts != 0)
+                {
+                    return Err(Error::InvalidData);
+                }
+            }
+            Ok(())
+        })?;
+        let holder = lab.claim_checked(claim)?;
+        if let Err(error) = self.check_directory() {
+            lab.revoke(holder)?;
+            return Err(error);
+        }
+        Ok(holder)
+    }
+
     fn transact<T>(
         &self,
         work: impl FnOnce(&mut dyn Tx, State) -> Result<T, Error>,
     ) -> super::Check<T> {
+        self.check_directory()?;
         self.db
             .transact(|tx| {
                 let state = State::load(tx, &self.anchor)?;
@@ -482,7 +564,9 @@ mod tests {
             .unwrap();
         let late_snapshot = {
             let mut late = Lab::new(old.repo).unwrap();
-            let holder = late.claim(claim(5, 6, late_branch, Part::Left)).unwrap();
+            let holder = journal
+                .claim_new(&mut late, claim(5, 6, late_branch, Part::Left))
+                .unwrap();
             freeze(&late, holder).unwrap()
         };
         let second_generation = journal.begin(&second_ticket, 9).unwrap();

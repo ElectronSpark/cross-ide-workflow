@@ -26,7 +26,7 @@ fn prepare(
     journal: &Journal,
     claim: Claim<'_>,
 ) -> (Holder, Snapshot, Ticket, PathBuf) {
-    let holder = old.claim(claim).unwrap();
+    let holder = journal.claim_new(old, claim).unwrap();
     let snapshot = freeze(old, holder).unwrap();
     let ticket = journal.register(&snapshot).unwrap();
     let tree = old.leases.rows[&holder.fence].dir.clone();
@@ -416,4 +416,48 @@ fn existing_disjoint_registration_in_current_generation_allows_replacement() {
     assert_ne!(current.leases.rows[&successor.fence].dir, a_tree);
     current.repo.unchanged(&a_tree, &base).unwrap();
     current.repo.unchanged(&b_tree, &base).unwrap();
+}
+
+#[test]
+fn renamed_journal_keeps_fixture_closed_to_unjournaled_claims() {
+    let mut repo = Repository::new(MAIN).unwrap();
+    let base = repo.oid(MAIN).unwrap();
+    let (journal, anchor) = Journal::create(&repo).unwrap();
+    let watermark = journal.db.head().unwrap();
+    let trees = registered(&repo);
+    drop(journal);
+
+    let root = repo.fixture_root().to_path_buf();
+    let journal_path = root.join("lease-journal");
+    let retained = root.join("lease-journal-retained");
+    fs::rename(&journal_path, &retained).unwrap();
+    assert!(!journal_path.exists());
+    assert!(retained.is_dir());
+    assert!(Journal::open(&repo, &anchor).is_err());
+    let mut lab = Lab::new(&mut repo).unwrap();
+    assert!(lab.claim(claim(11, 12, MAIN, &base, Part::Left)).is_err());
+    assert!(lab.leases.rows.is_empty());
+    assert_eq!(registered(lab.repo), trees);
+    fs::rename(retained, journal_path).unwrap();
+    let reopened = Journal::open(lab.repo, &anchor).unwrap();
+    assert_eq!(reopened.db.head().unwrap(), watermark);
+}
+
+#[test]
+fn claim_new_rejects_a_journal_from_another_fixture() {
+    let repo = Repository::new(MAIN).unwrap();
+    let (journal, _) = Journal::create(&repo).unwrap();
+    let watermark = journal.db.head().unwrap();
+    let mut foreign = Repository::new(MAIN).unwrap();
+    let base = foreign.oid(MAIN).unwrap();
+    let trees = registered(&foreign);
+    let mut lab = Lab::new(&mut foreign).unwrap();
+    assert!(
+        journal
+            .claim_new(&mut lab, claim(11, 12, MAIN, &base, Part::Left))
+            .is_err()
+    );
+    assert!(lab.leases.rows.is_empty());
+    assert_eq!(registered(lab.repo), trees);
+    assert_eq!(journal.db.head().unwrap(), watermark);
 }

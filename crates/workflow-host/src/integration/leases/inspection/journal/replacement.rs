@@ -234,7 +234,13 @@ impl Journal {
 
         #[cfg(all(test, any(unix, windows)))]
         super::process::replacement_checkpoint("intent");
-        let holder = lab.claim(claim)?;
+        self.transact(|_, state| {
+            if state.replacements.get(&ticket.tree) != Some(&intent) {
+                return Err(Error::InvalidData);
+            }
+            Ok(())
+        })?;
+        let holder = lab.claim_checked(claim)?;
         #[cfg(all(test, any(unix, windows)))]
         super::process::replacement_checkpoint("tree");
         let handed_back = (|| {

@@ -103,6 +103,11 @@ impl<'a> Lab<'a> {
     }
 
     fn claim(&mut self, claim: Claim<'_>) -> Check<Holder> {
+        inspection::journal::require_unjournaled(self.repo)?;
+        self.claim_checked(claim)
+    }
+
+    fn claim_checked(&mut self, claim: Claim<'_>) -> Check<Holder> {
         require(
             claim.job != 0
                 && claim.owner != 0
@@ -459,5 +464,14 @@ pub(super) fn exercise(repo: &mut Repository, branch: &str) -> Check<()> {
     blocked(next_lab.release(first, 1, true), "invalid holder")?;
     next_lab.write(next, 1, edit(&before, b"8\n"))?;
     next_lab.release(next, 1, true)?;
+    let registration = next_lab.repo.run(&["worktree", "list", "--porcelain"])?;
+    let Lab { repo, .. } = next_lab;
+    let mut empty = Lab::new(repo)?;
+    require(
+        journal.claim_new(&mut empty, replacement()).is_err()
+            && empty.leases.rows.is_empty()
+            && empty.repo.run(&["worktree", "list", "--porcelain"])? == registration,
+        "journal allowed the completed replacement to be claimed again",
+    )?;
     Ok(())
 }

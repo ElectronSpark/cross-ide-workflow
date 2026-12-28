@@ -1,6 +1,7 @@
 //! Parent witnesses for the three process exits during one replacement.
 use super::super::ReplacementStatus;
 use super::*;
+use std::collections::BTreeMap;
 
 const ORIGINAL: &str = "refs/heads/main";
 const OTHER: &str = "refs/heads/independent";
@@ -17,8 +18,47 @@ fn claim<'a>(job: u64, owner: u64, branch: &'a str, base: &'a str, part: Part) -
     }
 }
 
-fn worktrees(repo: &Repository) -> Check<String> {
-    repo.run(&["worktree", "list", "--porcelain"])
+type Worktrees = BTreeMap<PathBuf, Vec<String>>;
+
+fn worktrees(repo: &Repository) -> Check<Worktrees> {
+    let output = repo.run(&["worktree", "list", "--porcelain", "-z"])?;
+    let records = output
+        .strip_suffix("\0\0")
+        .ok_or("incomplete worktree registration")?;
+    let mut worktrees = BTreeMap::new();
+    for record in records.split("\0\0") {
+        let fields: Vec<_> = record.split('\0').map(str::to_owned).collect();
+        let path = Path::new(
+            fields[0]
+                .strip_prefix("worktree ")
+                .ok_or("missing worktree registration path")?,
+        );
+        require(path.is_absolute(), "relative worktree registration path")?;
+        let path = path.canonicalize().map_err(io_error)?;
+        require(
+            worktrees.insert(path, fields).is_none(),
+            "duplicate worktree registration",
+        )?;
+    }
+    Ok(worktrees)
+}
+
+fn added_worktree(
+    previous: &Worktrees,
+    mut current: Worktrees,
+    tree: &Path,
+    commit: &str,
+) -> Check<()> {
+    let path = tree.canonicalize().map_err(io_error)?;
+    let fields = current
+        .remove(&path)
+        .ok_or("expected worktree registration")?;
+    assert_eq!(
+        fields[1..],
+        [format!("HEAD {commit}"), "detached".to_owned()]
+    );
+    assert_eq!(&current, previous);
+    Ok(())
 }
 
 fn refs(repo: &Repository) -> Check<String> {
@@ -49,7 +89,7 @@ fn crash_at(point: &str, has_tree: bool, recorded: bool) -> Check<()> {
     let independent = root.join("tree-3");
     let (journal, anchor) = Journal::create(&repo)?;
     let mut old = Lab::new(&mut repo)?;
-    let holder = old.claim(claim(1, 2, ORIGINAL, &base, Part::Left))?;
+    let holder = journal.claim_new(&mut old, claim(1, 2, ORIGINAL, &base, Part::Left))?;
     let snapshot = freeze(&old, holder)?;
     let ticket = journal.register(&snapshot)?;
     old.leases.stopped = true;
@@ -97,11 +137,13 @@ fn crash_at(point: &str, has_tree: bool, recorded: bool) -> Check<()> {
     assert_eq!(child_tree.exists(), has_tree);
     assert_eq!(refs(&repo)?, original_refs);
     let crashed_registration = worktrees(&repo)?;
-    assert_eq!(
-        crashed_registration.matches("worktree ").count(),
-        original_registration.matches("worktree ").count() + usize::from(u8::from(has_tree))
-    );
     if has_tree {
+        added_worktree(
+            &original_registration,
+            crashed_registration.clone(),
+            &child_tree,
+            &base,
+        )?;
         repo.unchanged(&child_tree, &base)?;
     } else {
         assert_eq!(crashed_registration, original_registration);
@@ -166,8 +208,53 @@ fn crash_at(point: &str, has_tree: bool, recorded: bool) -> Check<()> {
     assert_eq!(worktrees(current.repo)?, crashed_registration);
     assert!(current.leases.rows.is_empty());
 
-    let other = current.claim(claim(8, 9, OTHER, &base, Part::Right))?;
+    let lease_before = (
+        current.leases.generation,
+        current.leases.next_fence,
+        current.leases.stopped,
+    );
+    assert!(
+        current
+            .claim(claim(1, 3, ORIGINAL, &base, Part::Left))
+            .is_err()
+    );
+    let mut partial = claim(8, 9, OTHER, &base, Part::Right);
+    partial.parts.insert(Part::Left);
+    assert!(journal.claim_new(&mut current, partial).is_err());
+    for overlapping in [
+        claim(1, 3, ORIGINAL, &base, Part::Left),
+        claim(1, 3, OTHER, &base, Part::Right),
+        claim(8, 9, ORIGINAL, &base, Part::Right),
+        claim(8, 9, OTHER, &base, Part::Left),
+    ] {
+        assert!(journal.claim_new(&mut current, overlapping).is_err());
+    }
+    assert!(
+        current
+            .claim(claim(8, 9, OTHER, &base, Part::Right))
+            .is_err()
+    );
+    assert_eq!(head(&journal)?, stable);
+    assert_eq!(journal.replacement_status(&ticket, REQUEST)?, crash_status);
+    assert_eq!(worktrees(current.repo)?, crashed_registration);
+    assert_eq!(
+        (
+            current.leases.generation,
+            current.leases.next_fence,
+            current.leases.stopped
+        ),
+        lease_before
+    );
+    assert!(current.leases.rows.is_empty());
+
+    let other = journal.claim_new(&mut current, claim(8, 9, OTHER, &base, Part::Right))?;
     assert_eq!(current.leases.held(other)?.dir, independent);
+    added_worktree(
+        &crashed_registration,
+        worktrees(current.repo)?,
+        &independent,
+        &base,
+    )?;
     let before = current.repo.blob(&base, "right")?;
     let commit = current.write(
         other,
@@ -185,10 +272,12 @@ fn crash_at(point: &str, has_tree: bool, recorded: bool) -> Check<()> {
     );
     assert_eq!(head(&journal)?, stable);
     assert_eq!(refs(current.repo)?, original_refs);
-    assert_eq!(
-        worktrees(current.repo)?.matches("worktree ").count(),
-        crashed_registration.matches("worktree ").count() + 1
-    );
+    added_worktree(
+        &crashed_registration,
+        worktrees(current.repo)?,
+        &independent,
+        &commit,
+    )?;
     current.repo.unchanged(&original, &base)?;
     assert_eq!(
         fs::read(original.join("left")).map_err(io_error)?,
