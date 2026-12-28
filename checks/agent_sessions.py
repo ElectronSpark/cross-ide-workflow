@@ -209,12 +209,15 @@ def browser_trial(pilot):
         Thread(target=read_handshake, daemon=True).start()
         try:
             pair = lines.get(timeout=40)
-            assert re.fullmatch(r'[a-f0-9]{20}', pair), 'Pilot browser pairing failed'
+            if not re.fullmatch(r'[a-f0-9]{20}', pair):
+                raise RuntimeError('Pilot browser pairing failed')
             pilot.call('approve-browser', dict(code=pair))
-            assert lines.get(timeout=35) == 'READY', 'Agent page did not open'
+            if lines.get(timeout=35) != 'READY':
+                raise RuntimeError('Agent page did not open')
             mutate(pilot, child, 'progress', 'blocked', usage=240)
             output, _ = browser.communicate('REFRESH\n', timeout=85)
-            assert browser.returncode == 0 and output.strip() == 'PASS'
+            if browser.returncode or output.strip() != 'PASS':
+                raise RuntimeError('Agent browser did not confirm completion')
         finally:
             if browser.poll() is None:
                 browser.kill()
