@@ -51,7 +51,12 @@ function copies() {
   const injected = original.replace(marker, replacement);
   const restored = injected.replace(replacement, marker);
   check(restored === original && injected !== original, 'isolation');
-  return Object.freeze({ original, injected, restored });
+  const first = original.replace(marker, marker.replace('...notes[t]', 'vote:notes[t].vote,note:notes[t].note'));
+  const second = original.replace(marker, marker.replace('t=>({topic:t,...notes[t]})',
+    'topic=>({topic,...notes[topic]})'));
+  return Object.freeze({ original, injected, restored, first, second,
+    recurrence: first.replace(marker.replace('...notes[t]', 'vote:notes[t].vote,note:notes[t].note'),
+      replacement.replace('...notes[t]', 'vote:notes[t].vote,note:notes[t].note')) });
 }
 
 function compare(data) {
@@ -95,7 +100,55 @@ async function download(page) {
   return { pass: compare(payload), digest: sha(bytes) };
 }
 
-async function run(browser, source, viewport, repeat = false) {
+// The parent authorizes exactly the first opinion. Wait with Chrome still open,
+// refusing timeout, early close or any command other than this session's stop.
+async function pauseAfterFirst(page, session) {
+  const snapshot = () => page.evaluate(() => ({
+    selected: document.querySelector('#topic').value,
+    vote: document.querySelector('#vote').value,
+    note: document.querySelector('#note').value,
+    count: document.querySelector('#count').textContent,
+    coverage: document.querySelector('#cover').innerHTML,
+  }));
+  const before = await snapshot();
+  check(before.count === '1' && before.selected === inputs[0].topic &&
+    before.vote === inputs[0].vote && before.note === inputs[0].note, 'first-opinion');
+  await page.evaluate(() => {
+    window.attemptsAfterPause = 0;
+    for (const event of ['input', 'change', 'click']) {
+      document.addEventListener(event, () => { window.attemptsAfterPause++; }, true);
+    }
+  });
+  const ready = { phase: 'paused', ...session, state: stamp(before) };
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      process.stdin.destroy();
+      reject(new Error('pause-timeout'));
+    }, 15000);
+    let command = '';
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', chunk => {
+      command += chunk;
+      if (command.length > 128) {
+        process.stdin.destroy();
+        reject(new Error('invalid-command'));
+      }
+    });
+    process.stdin.once('error', reject);
+    process.stdin.once('end', () => {
+      clearTimeout(timer);
+      if (command !== 'stop ' + session.binding + '\n') reject(new Error('stop-required'));
+      else resolve();
+    });
+    console.log(JSON.stringify(ready));
+  });
+  const state = stamp(await snapshot());
+  const furtherInputs = await page.evaluate(() => window.attemptsAfterPause);
+  check(state === ready.state && furtherInputs === 0, 'write-after-stop');
+  return { ...ready, phase: 'stopped', state, furtherInputs };
+}
+
+async function run(browser, source, viewport, repeat = false, session = null) {
   const context = await browser.newContext({
     viewport, deviceScaleFactor: 1, offline: true, acceptDownloads: true, permissions: [],
     serviceWorkers: 'block', locale: 'zh-CN', timezoneId: 'UTC', reducedMotion: 'reduce',
@@ -132,10 +185,19 @@ async function run(browser, source, viewport, repeat = false) {
       check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), 'horizontal-overflow');
     }
     check(await page.locator('#count').textContent() === '0', 'stale-feedback');
+    let downloads = 0;
+    page.on('download', () => { downloads++; });
     for (const item of inputs.slice(0, 2)) {
       await subject.selectOption(item.topic);
       await vote.selectOption(item.vote);
       await note.fill(item.note);
+      if (session) {
+        const stopped = await pauseAfterFirst(page, session);
+        check(!failed && context.pages().length === 1 && page.url() === 'about:blank', 'side-effect');
+        await context.close();
+        check(!failed && downloads === 0 && page.isClosed(), 'unexpected-download');
+        return { ...stopped, downloads };
+      }
     }
     await verifyForm();
     const first = await download(page);
@@ -153,8 +215,18 @@ async function run(browser, source, viewport, repeat = false) {
 }
 
 async function main() {
-  check(process.argv.length === 2 && expected.size === topics.length, 'arguments');
-  const { original, injected, restored } = copies();
+  const drill = process.argv[2];
+  const interrupt = drill === 'interrupt';
+  check((process.argv.length === 2 || (interrupt && process.argv.length === 5 &&
+    process.argv.slice(3).every(v => /^[a-f0-9]{64}$/.test(v))) || (process.argv.length === 3 &&
+    ['injected', 'first', 'second', 'recurrence'].includes(drill))) && expected.size === topics.length, 'arguments');
+  const pages = copies();
+  const { original, injected, restored } = pages;
+  // A Git blob is accepted solely as a byte-for-byte witness of a fixed local fixture.
+  // Do not navigate to a worktree, accept arbitrary HTML or carry over a browser profile.
+  const version = drill === 'recurrence' ? 'first' : drill;
+  if (interrupt) check(sha(injected) === process.argv[3], 'interrupted-source-drift');
+  else if (drill) check(fs.readFileSync(0).equals(Buffer.from(pages[version])), 'git-source-drift');
   const scriptDigest = sha(fs.readFileSync(__filename));
   const testPlan = stamp({ assertion, scriptDigest, topics, viewports, contract, design, pageTitle });
   const paths = [process.env.ProgramFiles, process.env['ProgramFiles(x86)']].filter(Boolean)
@@ -170,7 +242,32 @@ async function main() {
     const environment = { chrome: browser.version(), node: process.version, platform: os.platform(),
       system: os.release(), playwright: require('playwright/package.json').version,
       viewports, scale: 1, locale: 'zh-CN', timezone: 'UTC', offline: true };
+    if (interrupt) {
+      stage = 'interrupt';
+      return await run(browser, injected, viewports[1], false, {
+        binding: process.argv[4], source: sha(injected), test_plan_digest: testPlan,
+        environment_digest: stamp(environment), input_digest: stamp(inputs),
+      });
+    }
     const results = [];
+    if (drill) {
+      const green = drill === 'first' || drill === 'second';
+      for (const viewport of viewports) {
+        stage = viewport.width + '-' + drill;
+        const a = await run(browser, pages[drill], viewport, green);
+        const b = await run(browser, pages[drill], viewport);
+        check(a.pass === green && b.pass === green && a.digest === b.digest, 'unstable-drill');
+        results.push({ ...viewport, passes: [a.pass, b.pass], repeated: green, download: a.digest });
+      }
+      check(results[0].download === results[1].download, 'viewport-drift');
+      check(sha(fs.readFileSync(file)) === sha(original) &&
+        sha(fs.readFileSync(__filename)) === scriptDigest, 'input-drift');
+      return { schema: 'workflow-drill-export-v1', assertion, drill,
+        source_digest: sha(pages[version]), exercised_digest: sha(pages[drill]),
+        script_digest: scriptDigest, original_digest: sha(original), input_digest: stamp(inputs),
+        test_plan_digest: testPlan, environment_digest: stamp(environment), environment,
+        topics: topics.length, unreviewed: topics.length - 2, results };
+    }
     for (const viewport of viewports) {
       stage = viewport.width + '-clean';
       const clean = await run(browser, original, viewport);

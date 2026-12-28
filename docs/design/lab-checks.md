@@ -1,6 +1,6 @@
 # 从工作台派单到隔离复验
 
-[路线图及各阶段命令](roadmap.md) · [交权验收](s5d-acceptance.md) · [实际评审页回归](gui-export.md) · [样式修复与回退](s6c-acceptance.md)
+[路线图及各阶段命令](roadmap.md) · [三轮贯穿演练](through-drills.md) · [交权验收](s5d-acceptance.md) · [实际评审页回归](gui-export.md) · [样式修复与回退](s6c-acceptance.md)
 
 ## 如何判断任务已被领取
 

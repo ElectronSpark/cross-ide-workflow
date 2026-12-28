@@ -171,12 +171,20 @@ impl Admission<'_> {
     }
 }
 
+#[cfg_attr(test, derive(serde::Serialize, serde::Deserialize))]
 pub(super) struct Automatic {
     control: m::Control,
     ticket: Ticket,
 }
 
 impl Automatic {
+    // Used only by the separate drill target that imports this private module.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn reservation(&mut self) -> (&mut m::Control, Ticket) {
+        (&mut self.control, self.ticket)
+    }
+
     pub fn reconcile(&mut self, op: &Operation) -> Check<()> {
         let id = u64::from(op.id);
         let record = serde_json::to_vec(op).map_err(|_| "invalid operation")?;
