@@ -1,5 +1,6 @@
 //! S5b exercise. All input, approvals and worktrees belong to a disposable fixture.
 pub(crate) mod git;
+mod leases;
 mod release;
 use git::Repository;
 use std::collections::{BTreeMap, BTreeSet};
@@ -386,6 +387,7 @@ pub fn exercise() -> Result<Vec<String>, String> {
             && releases.counts() == (1, 1),
         "later change or release history lost",
     )?;
+    leases::exercise(&mut repo, next.branch)?;
     Ok(vec![
         format!("H3 blocked base/goal/branch drift and stale CAS, rebuilt from {moved}"),
         format!(

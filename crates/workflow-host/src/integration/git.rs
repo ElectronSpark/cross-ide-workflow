@@ -45,6 +45,26 @@ fn private_temp(parent: &Path) -> Check<()> {
     Ok(())
 }
 
+fn linked(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.file_type().is_symlink() || (meta.is_file() && meta.nlink() != 1)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(any(unix, windows)))]
+    meta.file_type().is_symlink()
+}
+
+fn unlinked_file(path: &Path) -> Check<()> {
+    let meta = fs::symlink_metadata(path).map_err(io)?;
+    require(meta.is_file() && !linked(&meta), "workspace drift")
+}
+
 impl Repository {
     pub(crate) fn new(branch: &str) -> Check<Self> {
         let temp = std::env::temp_dir();
@@ -125,7 +145,7 @@ impl Repository {
         child.wait_with_output().map_err(io)
     }
 
-    fn git(&self, cwd: &Path, args: &[&str]) -> Check<String> {
+    pub(super) fn git(&self, cwd: &Path, args: &[&str]) -> Check<String> {
         let out = self.invoke(cwd, args, None)?;
         Self::read(out, args[0])
     }
@@ -160,7 +180,7 @@ impl Repository {
         Ok(blob.stdout)
     }
 
-    fn checkout(&mut self, base: &str) -> Check<PathBuf> {
+    pub(super) fn checkout(&mut self, base: &str) -> Check<PathBuf> {
         self.next += 1;
         let dir = format!("../tree-{}", self.next);
         self.run(&["worktree", "add", "--detach", &dir, base])?;
@@ -180,6 +200,66 @@ impl Repository {
         Ok((dir, commit))
     }
 
+    pub(super) fn lease_identity(&self, dir: &Path) -> Check<Vec<u8>> {
+        let meta = fs::symlink_metadata(dir).map_err(io)?;
+        require(meta.is_dir() && !linked(&meta), "workspace drift")?;
+        let gitfile = dir.join(".git");
+        unlinked_file(&gitfile)?;
+        let identity = fs::read(gitfile).map_err(io)?;
+        self.lease_detached(dir)?;
+        Ok(identity)
+    }
+
+    fn lease_detached(&self, dir: &Path) -> Check<()> {
+        let head = self.invoke(dir, &["symbolic-ref", "-q", "HEAD"], None)?;
+        require(head.status.code() == Some(1), "lease HEAD must be detached")
+    }
+
+    pub(super) fn commit_lease_edit(
+        &self,
+        dir: &Path,
+        expected: &str,
+        name: &str,
+        bytes: &[u8],
+    ) -> Check<String> {
+        self.lease_detached(dir)?;
+        require(matches!(name, "left" | "right"), "unexpected path")?;
+        let path = dir.join(name);
+        unlinked_file(&path)?;
+        // Windows rejects reparse points above but does not inspect the hard-link
+        // count. Replace the directory entry without writing through the old inode.
+        let mut replacement = tempfile::NamedTempFile::new_in(dir).map_err(io)?;
+        replacement.write_all(bytes).map_err(io)?;
+        replacement.persist(&path).map_err(|e| io(e.error))?;
+        self.git(dir, &["add", "--", name])?;
+        let tree = self.git(dir, &["write-tree"])?;
+        let commit = self.git(
+            dir,
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                expected,
+                "-m",
+                "leased fixture edit",
+            ],
+        )?;
+        self.lease_detached(dir)?;
+        self.git(
+            dir,
+            &["update-ref", "--no-deref", "HEAD", &commit, expected],
+        )?;
+        self.lease_detached(dir)?;
+        require(
+            self.git(dir, &["rev-list", "--parents", "-n", "1", &commit])?
+                == format!("{commit} {expected}")
+                && self.git(dir, &["diff", "--name-only", expected, &commit])? == name
+                && self.blob(&commit, name)? == bytes,
+            "lease commit mismatch",
+        )?;
+        Ok(commit)
+    }
+
     pub(crate) fn unchanged(&self, dir: &Path, commit: &str) -> Check<()> {
         require(
             self.git(dir, &["rev-parse", "HEAD"])? == commit
@@ -196,13 +276,7 @@ impl Repository {
                 "unexpected path",
             )?;
             let path = dir.join(name);
-            let metadata = fs::symlink_metadata(&path).map_err(io)?;
-            require(metadata.is_file(), "workspace drift")?;
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                require(metadata.file_attributes() & 0x400 == 0, "workspace drift")?;
-            }
+            unlinked_file(&path)?;
             require(
                 fs::read(path).map_err(io)? == self.blob(commit, name)?,
                 "workspace drift",
