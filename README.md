@@ -8,6 +8,8 @@ A local Rust and SQLite workbench for AI agent handoffs, independent review and 
 
 ## 并行开发与验证
 
+[桌面工作台与并行回归](docs/design/desktop-parallel.md)介绍五组折叠导航和桌面测试入口。开发者可以继续修改自己的工作树，验收者用独立构建启动最多三个临时实例，分别检查页面操作与接口结果。
+
 [冒烟测试、并行 Git 工作树和批量集成操作指南](docs/design/batch-integration.md)介绍固定套件、工单与 PR 关联、失败隔离和新基线修订。工作台入口在“隔离验证 → 多分支集成”。
 
 ## 隔离演练
