@@ -515,6 +515,7 @@ fn wakes_scheduler(route: &Route) -> bool {
                 v["area"].as_str(),
                 Some(
                     "receipt_query"
+                        | "health_query"
                         | "filter"
                         | "view_query"
                         | "saved_views"

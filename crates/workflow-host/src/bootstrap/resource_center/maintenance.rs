@@ -44,6 +44,33 @@ impl Incident {
     }
 }
 impl Center {
+    fn watch_incident(&self, id: u64) -> Option<(&Incident, &Pool, [u64; 3])> {
+        let mut by_id = self.incidents.iter().filter(|incident| incident.id == id);
+        let incident = by_id.next()?;
+        let pool = self.pools.get(&incident.pool)?;
+        if id == 0
+            || by_id.next().is_some()
+            || incident.generation == 0
+            || pool.generation != incident.generation
+            || pool.name != incident.pool
+            || pool.mode != "logical"
+        {
+            return None;
+        }
+        match incident.state.as_str() {
+            "open" | "verifying" if !pool.online => {}
+            "verified" => {}
+            _ => return None,
+        }
+        let reports = incident
+            .log
+            .iter()
+            .filter(|event| event.get("op").and_then(Value::as_str) == Some("reported"))
+            .count();
+        let report = u64::try_from(reports).ok()?;
+        (report != 0).then_some((incident, pool, [id, incident.generation, report]))
+    }
+
     pub(super) fn faulty(&self, name: &str) -> bool {
         self.incidents
             .iter()
@@ -191,6 +218,39 @@ impl Center {
         Ok(json!({"id":id,"passed":passed,"actor":actor,"ticket":ticket}))
     }
 }
+
+/// Scope a new observer to one report of an open, offline logical-pool incident.
+pub(in crate::bootstrap) fn watch_scope(tx: &dyn Tx, id: u64) -> Result<Option<[u64; 3]>, Error> {
+    let center = Center::load(tx)?;
+    Ok(center
+        .watch_incident(id)
+        .filter(|(incident, _, _)| incident.state == "open")
+        .map(|(_, _, scope)| scope))
+}
+
+/// Project only the incident state visible to an already authorized observer.
+pub(in crate::bootstrap) fn watch_projection(
+    tx: &dyn Tx,
+    scope: [u64; 3],
+) -> Result<Option<Value>, Error> {
+    let center = Center::load(tx)?;
+    let Some((incident, pool, current)) = center.watch_incident(scope[0]) else {
+        return Ok(None);
+    };
+    if current != scope {
+        return Ok(None);
+    }
+    let [id, generation, report] = current;
+    Ok(Some(json!({
+        "id": id,
+        "generation": generation,
+        "report": report,
+        "state": incident.state,
+        "online": pool.online,
+        "affected": incident.jobs.len(),
+    })))
+}
+
 pub(in crate::bootstrap) fn assigned(
     tx: &dyn Tx,
     actor: u64,
@@ -219,4 +279,126 @@ pub(in crate::bootstrap) fn withdraw_reviewer(
         center.save(tx)?;
     }
     Ok(changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use workflow_store::MemoryLedger;
+
+    const POOL: &str = "test-builder";
+
+    fn report(center: &mut Center) {
+        center
+            .fault(
+                &Office::default(),
+                "test-epoch",
+                POOL.into(),
+                1,
+                "test outage".into(),
+                "test observation".into(),
+            )
+            .unwrap();
+    }
+
+    fn fixture() -> Center {
+        let mut center = Center::default();
+        center
+            .register(
+                Pool {
+                    name: POOL.into(),
+                    aliases: vec![],
+                    mode: "logical".into(),
+                    capacity: 1,
+                    unit: "slot".into(),
+                    online: true,
+                    generation: 1,
+                    until: 0,
+                    evidence: "test setup".into(),
+                },
+                true,
+            )
+            .unwrap();
+        report(&mut center);
+        center
+    }
+
+    #[test]
+    fn observer_reads_only_its_original_report() {
+        let db = MemoryLedger::default();
+        let mut center = fixture();
+        center.incidents[0].jobs.extend([12, 14]);
+        db.transact(|tx| center.save(tx)).unwrap();
+        let scope = [1, 1, 1];
+        let revision = db.transact(|tx| Ok(tx.revision())).unwrap();
+        assert_eq!(db.transact(|tx| watch_scope(tx, 1)), Ok(Some(scope)));
+        assert_eq!(db.transact(|tx| watch_scope(tx, 2)), Ok(None));
+        assert_eq!(
+            db.transact(|tx| watch_projection(tx, scope)),
+            Ok(Some(
+                json!({"id":1,"generation":1,"report":1,"state":"open","online":false,"affected":2})
+            ))
+        );
+        assert_eq!(db.transact(|tx| Ok(tx.revision())), Ok(revision));
+
+        center.incidents[0].state = "verifying".into();
+        center.incidents[0].log.push(json!({"op":"repair"}));
+        db.transact(|tx| center.save(tx)).unwrap();
+        assert_eq!(db.transact(|tx| watch_scope(tx, 1)), Ok(None));
+        assert_eq!(
+            db.transact(|tx| watch_projection(tx, scope))
+                .unwrap()
+                .unwrap()["state"],
+            "verifying"
+        );
+
+        report(&mut center);
+        db.transact(|tx| center.save(tx)).unwrap();
+        assert_eq!(db.transact(|tx| watch_projection(tx, scope)), Ok(None));
+        let new_scope = [1, 1, 2];
+        assert_eq!(db.transact(|tx| watch_scope(tx, 1)), Ok(Some(new_scope)));
+
+        center.incidents[0].state = "verified".into();
+        center.pools.get_mut(POOL).unwrap().online = true;
+        db.transact(|tx| center.save(tx)).unwrap();
+        assert_eq!(db.transact(|tx| watch_scope(tx, 1)), Ok(None));
+        assert_eq!(
+            db.transact(|tx| watch_projection(tx, new_scope)),
+            Ok(Some(
+                json!({"id":1,"generation":1,"report":2,"state":"verified","online":true,"affected":2})
+            ))
+        );
+        assert_eq!(db.transact(|tx| watch_projection(tx, [1, 2, 2])), Ok(None));
+    }
+
+    #[test]
+    fn observer_rejects_ambiguous_or_out_of_scope_records() {
+        let mut center = fixture();
+        assert!(center.watch_incident(0).is_none());
+        let duplicate = serde_json::to_value(&center.incidents[0]).unwrap();
+        center
+            .incidents
+            .push(serde_json::from_value(duplicate).unwrap());
+        assert!(center.watch_incident(1).is_none());
+        center.incidents.truncate(1);
+
+        let pool = center.pools.get_mut(POOL).unwrap();
+        pool.generation = 2;
+        assert!(center.watch_incident(1).is_none());
+        let pool = center.pools.get_mut(POOL).unwrap();
+        pool.generation = 1;
+        pool.mode = "observed".into();
+        assert!(center.watch_incident(1).is_none());
+        let pool = center.pools.get_mut(POOL).unwrap();
+        pool.mode = "logical".into();
+        pool.online = true;
+        assert!(center.watch_incident(1).is_none());
+        center.pools.get_mut(POOL).unwrap().online = false;
+
+        center.incidents[0].state = "unknown".into();
+        assert!(center.watch_incident(1).is_none());
+        center.incidents[0].state = "open".into();
+        center.incidents[0].log.clear();
+        assert!(center.watch_incident(1).is_none());
+    }
 }

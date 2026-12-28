@@ -407,7 +407,21 @@ impl Seats {
         // The Web writer serializes seat changes and role requests. Never
         // expose a replacement key before its invalidations have committed.
         let mut next = self.clone();
-        let reply = next.issue(bytes)?;
+        let reply = if cmd.op == "observe_health" {
+            filter::strict(bytes)?;
+            if cfg.mode != "pilot"
+                || !serde_json::from_slice::<Value>(bytes).is_ok_and(|value| value.is_object())
+                || cmd.guard.is_none()
+            {
+                return Err("仅可在 Pilot 按原故障号开立健康观察".into());
+            }
+            // Reuse ordinary read-only key issuance. The guarded scope is committed
+            // separately below, before the Web process makes this key usable.
+            let observe = json!({"op":"observe","actor":cmd.actor});
+            next.issue(&serde_json::to_vec(&observe).map_err(err)?)?
+        } else {
+            next.issue(bytes)?
+        };
         db.transact(|tx| registry::update(tx, &cmd, epoch, self.0.contains_key(&cmd.actor)))
             .map_err(err)?;
         *self = next;
@@ -415,10 +429,7 @@ impl Seats {
     }
     pub fn issue(&mut self, bytes: &[u8]) -> R<Value> {
         let cmd: SeatChange = serde_json::from_slice(bytes).map_err(err)?;
-        if cmd.actor == antigravity::ACTOR
-            || cmd.guard.is_some()
-            || !(2..=1_000_000).contains(&cmd.actor)
-        {
+        if !registry::is_independent_actor(cmd.actor) || cmd.guard.is_some() {
             return Err("仅可发放独立岗位".into());
         }
         match cmd.op.as_str() {
@@ -577,6 +588,29 @@ fn handle(
                 Ok(summary)
             })
             .map_err(err)?;
+    }
+    if cmd.area == "health_query" {
+        filter::strict(bytes)?;
+        let envelope: Value = serde_json::from_slice(bytes).map_err(err)?;
+        let id = cmd
+            .body
+            .as_object()
+            .filter(|body| body.len() == 1)
+            .and_then(|body| body.get("id"))
+            .and_then(Value::as_u64)
+            .filter(|&id| id != 0);
+        if !pilot
+            || !read_only
+            || !registry::is_independent_actor(actor)
+            || envelope.as_object().is_none_or(|fields| fields.len() != 2)
+        {
+            return Err("健康观察凭据或范围无效".into());
+        }
+        let id = id.ok_or("健康观察凭据或范围无效")?;
+        return db
+            .transact(|tx| registry::health_projection(tx, actor, epoch, id))
+            .map_err(err)?
+            .ok_or_else(|| "健康观察凭据或范围无效".into());
     }
     if read_only {
         return Err("该凭据仅限收件计数".into());

@@ -1,5 +1,10 @@
 # Rust 模块划分与接口约定 · 第四版
 
+<a id="s715"></a>
+## S7.15 [故障观察与处置交接](s715.md)
+
+宿主的 `team/registry.rs` 绑定只读观察范围，`team.rs` 核对本进程身份与角色。资源侧 `resource_center/maintenance.rs` 从原故障计算可见字段。上述接口仅 Pilot 可用，不更改普通观察权限。
+
 <a id="s714"></a>
 ## S7.14 [接续与回执核对](s714.md)
 
