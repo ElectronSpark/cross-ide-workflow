@@ -5,6 +5,7 @@ mod delta;
 mod history;
 mod sources;
 mod supplement;
+pub(super) mod trace;
 
 #[derive(Serialize, Deserialize, Default)]
 struct Links {
@@ -118,6 +119,9 @@ pub(super) fn check_alignment(bytes: &[u8]) -> R<()> {
 
 pub(super) fn apply(tx: &mut dyn Tx, s: &Office, b: &Value) -> Result<R<Value>, Error> {
     let mut links = load(tx)?;
+    if matches!(b["op"].as_str(), Some("trace" | "trace_batch" | "untrace")) {
+        return trace::apply(tx, s, b, &links);
+    }
     if b["op"] == "align" {
         let Some(reason) = b["reason"]
             .as_str()
@@ -144,6 +148,9 @@ pub(super) fn apply(tx: &mut dyn Tx, s: &Office, b: &Value) -> Result<R<Value>, 
         return Ok(Err("请填写依据，最多 512 字".into()));
     };
     let ids = links.active.entry(plan.to_owned()).or_default();
+    if b["op"] == "attach" && trace::protected(tx, s, group)? {
+        return Ok(Err("此目标保留为追溯依据，不能抵扣交付".into()));
+    }
     if plan.starts_with("S79") && b["op"] == "attach" {
         return Ok(Err("请先逐项核对来源和原号，再按预览关联".into()));
     }
@@ -171,7 +178,7 @@ pub(super) fn view(
     mode: &str,
 ) -> Result<Value, Error> {
     let links = load(tx)?;
-    let history = history::view(s, &links, design, mode)?;
+    let mut history = history::view(s, &links, design, mode)?;
     let mut rows = catalog(s);
     sources::index(tx, &mut rows)?;
     let goals = board["goals"].as_array().ok_or(Error::InvalidData)?;
@@ -217,18 +224,20 @@ pub(super) fn view(
         row["supplements"] = json!(notes);
         row["groups"] = json!(display);
     }
+    let mut reconcile = trace::view(tx, s, &rows, &mut history, &mut linked)?;
     let unlinked: Vec<_> = goals
         .iter()
         .filter_map(|g| g["group"].as_u64())
         .filter(|g| !linked.contains(g))
         .collect();
+    reconcile["orphans"] = json!(unlinked);
     let built_in = snapshot()?;
     let existing = built_in
         .iter()
         .filter(|r| rows.iter().any(|row| row["id"] == r["id"]))
         .count();
     Ok(
-        json!({"rows":rows,"unlinked":unlinked,"history":history,"unfinished":s.items.iter().filter(|j|j.state!="done").count(),
+        json!({"rows":rows,"unlinked":unlinked,"history":history,"reconcile":reconcile,"unfinished":s.items.iter().filter(|j|j.state!="done").count(),
         "snapshot":{"source":"docs/design/bootstrap.json","version":BUILD,
             "total":built_in.len(),"existing":existing,"added":if s.backlog.is_empty() {built_in.len()-existing} else {0},
             "incremental":rows.len()-s.backlog.len()}}),

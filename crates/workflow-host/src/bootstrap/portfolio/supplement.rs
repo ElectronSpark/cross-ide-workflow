@@ -1,7 +1,7 @@
 //! Curated, read-only follow-ups. Do not grant credit towards planned delivery.
 use super::*;
 
-fn fingerprint(s: &Office, group: u64) -> Option<String> {
+pub(super) fn fingerprint(s: &Office, group: u64) -> Option<String> {
     let mut digest = Sha256::new();
     let mut jobs = s.items.iter().filter(|j| j.group == group).peekable();
     if jobs.peek()?.id != group {

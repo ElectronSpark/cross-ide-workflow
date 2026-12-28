@@ -1,0 +1,106 @@
+[
+  {
+    "group": 1,
+    "hash": "37a56c594419caac296503b219211de31aa6947db30f559fb40dc26e61e49c27",
+    "kind": "history",
+    "links": [
+      {
+        "job": 1,
+        "plan": "DEC-S35"
+      },
+      {
+        "job": 2,
+        "plan": "DEC-S35"
+      }
+    ],
+    "note": "S3.5 正式失联指引和旧确认回归，仅供回查。"
+  },
+  {
+    "group": 3,
+    "hash": "01b0f9f51fa54a8b1903a56dfca6d4bd0b0d4ac6e513cd854fe9eab1fe579500",
+    "kind": "history",
+    "links": [
+      {
+        "job": 3,
+        "plan": "DEC-S35"
+      }
+    ],
+    "note": "S3.5 分离构建目录的历史修复。"
+  },
+  {
+    "group": 4,
+    "hash": "185b622552b6748f3af80f2883905707b5873dd5d12e7d5351a71aaac2e5a948",
+    "kind": "history",
+    "links": [
+      {
+        "job": 4,
+        "plan": "S4A-BOARD"
+      },
+      {
+        "job": 5,
+        "plan": "S4A-INBOX"
+      },
+      {
+        "job": 6,
+        "plan": "S4A-DECIDE"
+      }
+    ],
+    "note": "S4a 按子单追溯规则和反例，未覆盖整阶段。"
+  },
+  {
+    "group": 7,
+    "hash": "c615aeb1fe065b63077ff86673fbdb3419ee75fab8fd06f3d8e96beeb4cc3d07",
+    "kind": "history",
+    "links": [
+      {
+        "job": 7,
+        "plan": "S4B-GATE"
+      },
+      {
+        "job": 8,
+        "plan": "S4B-ROUTE"
+      },
+      {
+        "job": 9,
+        "plan": "S4B-EXT"
+      }
+    ],
+    "note": "S4b 固定入口、通道模拟和只读扩展按子单核验。"
+  },
+  {
+    "group": 10,
+    "hash": "5e99449846c93b32d997e3d3d56fcf86fae5950e1503f1a46eef2509181ebb88",
+    "kind": "history",
+    "links": [
+      {
+        "job": 10,
+        "plan": "S4B-EXT"
+      }
+    ],
+    "note": "Antigravity 一句话接入的合成断言，配置简化仍延期。"
+  },
+  {
+    "group": 11,
+    "hash": "97bf0d0884451349f43dcc2c430af8c2133ebd13ebb5fb7568e7f3b994e4a5af",
+    "kind": "history",
+    "links": [
+      {
+        "job": 11,
+        "plan": "S4B-EXT"
+      }
+    ],
+    "note": "Antigravity 首轮工具发现修正，不计延期任务。"
+  },
+  {
+    "group": 12,
+    "hash": "cca7607b93713284888ddefe83d5bdee8dbb5d3834788c1a15f22a9e4f84bf45",
+    "kind": "history",
+    "links": [
+      {
+        "job": 12,
+        "plan": "S5A-POOL"
+      }
+    ],
+    "note": "5.0.1 纠正单工程席位与派发资格显示，无跨工程证据。"
+  }
+]

@@ -9,6 +9,9 @@ fn goals(
     plans: &Value,
 ) -> Result<(), Error> {
     tree.node("project", "", "project", PROJECT, json!({}))?;
+    let traced: BTreeSet<_> = rows(&plans["reconcile"]["traces"])
+        .filter_map(|r| r["group"].as_u64())
+        .collect();
     let mut locations = BTreeMap::<u64, Vec<&str>>::new();
     for plan in rows(&plans["rows"]) {
         for group in rows(&plan["groups"]) {
@@ -41,6 +44,11 @@ fn goals(
         plans.dedup();
         let parent = if let Some(plan) = plans.first() {
             format!("plan:{plan}")
+        } else if traced.contains(&group) {
+            if !tree.keys.contains("trace") {
+                tree.node("trace", "project", "milestone", "追溯与独立登记", json!({}))?;
+            }
+            "trace".into()
         } else {
             if !tree.keys.contains("unassigned") {
                 tree.node("unassigned", "project", "milestone", "未归类", json!({}))?;

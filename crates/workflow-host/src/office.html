@@ -194,6 +194,17 @@ body:has(dialog[open]){overflow:hidden}
 }
 #teamDialog{width:min(625px,94vw)}
 #teamDialog .field small{text-align:left}
+#planActions,#traceAudit{margin-bottom:16px}
+#traceAudit .revision{padding:8px 12px}
+#traceAudit summary{font-size:14px}
+#traceAudit .revision[open] summary{margin-bottom:10px}
+.trace-list{max-height:clamp(220px,42vh,480px);overflow:auto;padding:5px}
+.trace-list .team-record+.team-record{padding-top:10px}
+.trace-checks{grid-template-columns:repeat(auto-fit,minmax(min(100%,295px),1fr))}
+.trace-checks>div{border-radius:8px;padding:10px 12px;background:var(--canvas)}
+.trace-entry{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:6px 12px;align-items:center}
+.trace-entry button,#traceAudit button{overflow-wrap:anywhere;text-align:left}
+@media(max-width:680px){.trace-entry{grid-template-columns:minmax(0,1fr)}}
 #planningJobs{max-height:14rem;overflow:auto;background:var(--canvas);padding:10px 14px;border-radius:9px}
 #planningJobs li+li{margin-top:8px;padding-top:8px;border-top:1px solid var(--line)}
 #planningJobs li{list-style:none}
@@ -1064,11 +1075,34 @@ body:has(dialog[open]){overflow:hidden}
       <button data-op="import" class="primary" id="import" hidden disabled>导入本版本内置快照</button>
     </div>
     <div class="panel padded stack tight" id="planActions" hidden></div>
+    <article class="panel padded stack tight" id="traceAudit" aria-labelledby="traceTitle" hidden>
+      <div class="between"><h2 id="traceTitle">自动对账</h2><div class="team-tools" role="status" id="traceCounts"></div></div>
+      <small>追溯只记录工单出处，不计入交付进度。待确认的目标仍属未归类。按工单号可在下方清单检索。</small>
+      <div id="traceConflicts" class="notice bad" hidden></div>
+      <details class="revision" id="traceChecks">
+        <summary id="traceCheckTitle">核对清单</summary>
+        <div class="stack tight trace-checks" id="traceCheckList"></div>
+      </details>
+      <details class="revision" id="tracePending" hidden>
+        <summary id="tracePendingTitle">待确认</summary>
+        <div class="stack tight trace-list" id="tracePreview"></div>
+      </details>
+      <div class="team-tools" id="traceConfirm" hidden></div>
+      <details class="revision" id="traceConfirmed" hidden>
+        <summary id="traceConfirmedTitle">已追溯</summary>
+        <div class="stack tight trace-list" id="traceHistory"></div>
+      </details>
+      <details class="revision" id="traceEvents" hidden>
+        <summary id="traceEventTitle">追溯记录</summary>
+        <div class="stack tight trace-list" id="traceEventList" tabindex="0" aria-label="追溯操作记录"></div>
+      </details>
+      <div class="team-tools" id="traceOrphans" hidden></div>
+    </article>
     <div class="split">
       <aside class="panel" aria-label="清单条目">
         <div class="filters">
           <div class="search"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="M15 15l6 6"/></svg>
-            <input type="search" id="planSearch" aria-label="搜索项目清单" placeholder="搜编号、标题、验收项或来源">
+            <input type="search" id="planSearch" aria-label="搜索项目清单" placeholder="搜工单号、清单编号、标题或来源">
           </div>
           <select id="phase" aria-label="筛选阶段"><option value="">全部阶段</option></select>
           <small id="planMatches"></small>
@@ -1268,7 +1302,9 @@ function planLink(row) {
   const button=viewButton("清单 "+row.id,()=>navigate("plan",()=>{
     $("phase").value="";
     $("planSearch").value=row.id;
-    chosen=row.id;renderPlan();showDetail("plan");
+    chosen=row.id;renderPlan();
+    $("planDetail").focus({preventScroll:true});
+    $("planDetail").scrollIntoView({block:"nearest"});
   }));
   button.dataset.planId=row.id;
   return button;
@@ -1472,7 +1508,9 @@ function renderWorkDetail(item) {
   const rank=priorityOf(item?.id);
   const verification=state.team?.validation_gates?.find(g=>g.job===item?.id);
   const merges=state.team?.integration?.filter(r=>r.issue===item?.id||r.batch.changes.some(c=>c.jobs.includes(item?.id)))||[];
-  const key = JSON.stringify([item,merges,receipt,rank,hint,verification,state.team?.command_center?.requests?.filter(r=>r.active&&r.job===item?.id),!!state.team?.resource_center,guidance,state.team?.portfolio?.rows.filter(r=>r.groups.includes(item?.group)).map(r=>r.id)]);
+  const traces=state.team?.portfolio?.reconcile?.traces.filter(t=>t.job===item?.id)||[];
+  const key = JSON.stringify([item,merges,receipt,rank,hint,verification,state.team?.command_center?.requests?.filter(r=>r.active&&r.job===item?.id),!!state.team?.resource_center,guidance,state.team?.portfolio?.rows.filter(r=>r.groups.includes(item?.group)).map(r=>r.id),
+    traces.length && [traces,state.team.version]]);
   if (detailKey === key) return;
   detailKey = key;
   if (!item) {
@@ -1541,6 +1579,7 @@ function renderWorkDetail(item) {
   if (state.team?.resource_center) related.append(resourceJobLink(item));
   for(const plan of state.team?.portfolio?.rows || []) if(plan.groups.includes(item.group)) related.append(planLink(plan));
   if (related.childElementCount) detail.append(related);
+  for(const trace of traces) detail.append(traceEntry(trace,"work"));
   if(state.team)detail.append(linkedEvidence(item));
   if (item.error) detail.append(el("p",item.error,"notice bad"));
   if (item.reason) detail.append(evidence("处理意见",item.reason));
@@ -1808,7 +1847,7 @@ function showRegistration(item) {
 function showHistoryReview(review) {
   if(!review) return;
   const labels={missing:"本条待补证",unlinked:"缺少原登记",conflict:"原件不符",deferred:"变更待复核"};
-  const goals={missing:"缺少原目标",conflict:"原件不符",unlinked:"仍未关联",linked:"关联已变更"};
+  const goals={missing:"缺少原目标",conflict:"原件不符",unlinked:"仍未关联",linked:"关联已变更",traced:"仅追溯"};
   const summary=Object.entries(review.outcomes).map(([k,n])=>(labels[k]||k)+" "+n).join(" · ");
   const box=group("stack tight",group("between",el("h3","历史验收核对"),
       badge(review.mode==="pilot"?"试运行对照":"原登记对照","info")),
@@ -1839,16 +1878,114 @@ function showHistoryReview(review) {
     const line=group("between",el("strong","目标 #"+g.id),badge(goals[g.status],"info"));
     line.dataset.oldGoal=g.id;
     const item=state.items.find(j=>j.id===g.id&&j.group===g.id);
-    if(item && (g.status==="linked"||g.status==="unlinked"))
+    if(item && ["linked","unlinked","traced"].includes(g.status))
       line.append(viewButton("回查工单 #"+g.id,()=>jumpToOrder(item)));
     box.append(line);
   }
   $("planDetail").append(box);
 }
 
+// A trace names one original job. Only withdrawal acts on the entire goal.
+const traceKinds={history:"历史原件",independent:"独立登记",followup:"后续核验",integration:"集成",maintenance:"维护",manual:"手动登记"};
+function traceEntry(t,area) {
+  const job=state.items.find(j=>j.id===t.job && j.group===t.group);
+  const refs=toolsRow();
+  if(area!=="work") {
+    if(job) {
+      const open=viewButton("工单 #"+job.id+" · "+job.title,()=>jumpToOrder(job));
+      open.dataset.traceJob=job.id;
+      refs.append(open);
+    } else refs.append(badge("工单 #"+t.job+" 原件不符","bad"));
+  }
+  if(area!=="plan") {
+    const row=state.team.portfolio.rows.find(r=>r.id===t.plan);
+    if(t.plan) refs.append(row ? planLink(row) : badge("清单 "+t.plan+" 缺失","bad"));
+    else refs.append(el("small","独立登记，未挂清单"));
+  }
+  if(t.design && area!=="design") appendDesignSources(refs,{source_ids:[t.design]});
+  const info=group("row",badge(area==="pending"?"待确认":"仅追溯","info"),
+    el("small","目标 #"+t.group+" · "+(traceKinds[t.kind]||t.kind)));
+  return group("trace-entry",group("stack tight",info,el("small",t.note)),refs);
+}
+function traceScope(rows) {
+  return rows.map(t=>"目标 #"+t.group+" · 工单 #"+t.job+" → "+(t.plan || "独立登记")+(t.design?" · 需求 #"+t.design:"")).join("\n");
+}
+function traceGroups(rows,area,audit) {
+  const groups=new Map();
+  for(const row of rows) {
+    if(!groups.has(row.group)) groups.set(row.group,[]);
+    groups.get(row.group).push(row);
+  }
+  return Array.from(groups,([id,items])=>{
+    const box=record(...items.map(row=>traceEntry(row,area)));
+    const digest=audit.fingerprints[id];
+    if(area!=="pending" && digest) {
+      const all=audit.traces.filter(t=>t.group===id);
+      const undo=teamButton("撤回目标 #"+id+" 的追溯",()=>teamForm("portfolio","撤回目标 #"+id+" 的追溯",
+        "同时撤回以下全部 "+all.length+" 条追溯。保留原工单与交付记录。\n"+traceScope(all),
+        {op:"untrace",group:id,digest},[explanation("撤回原因")],"确认撤回"));
+      undo.dataset.untrace=id;
+      box.append(toolsRow(undo,el("small","按目标撤回，共 "+all.length+" 条")));
+    }
+    return box;
+  });
+}
+let displayedAudit=null;
+function renderTraceAudit(audit) {
+  if(displayedAudit===audit) return;
+  displayedAudit=audit;
+  show("traceAudit",!!audit);
+  if(!audit) return;
+  const {orphans,traces,pending,checks,conflicts,digest,events=[]}=audit;
+  const confirmed=new Set(traces.map(t=>t.group)).size;
+  const waiting=new Set(pending.map(t=>t.group)).size;
+  $("traceCounts").replaceChildren(badge("已追溯 "+confirmed+" 个目标","info"),
+    badge("未归类 "+orphans.length+" 个目标",orphans.length?"warn":""),
+    badge("待确认 "+waiting+" 个目标",waiting?"warn":""),
+    badge("冲突 "+conflicts.length+" 处",conflicts.length?"bad":""));
+  notice("traceConflicts",conflicts.length?"追溯冲突，暂不能整批确认。\n"+conflicts.join("\n"):"");
+  const labels={matched:["已匹配","good"],missing:["有缺口","warn"],conflict:["有冲突","bad"],
+    excluded:["已排除",""],unplanned:["计划外","info"]};
+  const issues=checks.filter(c=>c.state==="missing"||c.state==="conflict").length;
+  text("traceCheckTitle","核对清单 · "+checks.length+" 项 · "+issues+" 项需核查");
+  entries("traceCheckList",checks.map(c=>{
+    const row=group("stack tight",group("between",el("strong",c.label),badge(...(labels[c.state]||["待核","warn"]))),
+      el("small","匹配 "+c.matched+" / "+c.expected+" · "+c.detail));
+    row.dataset.check=c.key;
+    return row;
+  }),"暂无核对项。");
+  for(const [section,list,rows,label,area] of [
+    ["tracePending","tracePreview",pending,"待确认 · 原件与清单对照","pending"],
+    ["traceConfirmed","traceHistory",traces,"已追溯 · 查看原件或撤回","confirmed"]]) {
+    show(section,rows.length>0);
+    text(section+"Title",label+" · "+rows.length+" 条");
+    $(list).replaceChildren(...traceGroups(rows,area,audit));
+  }
+  const confirm=pending.length>0 && !conflicts.length && !!digest;
+  show("traceConfirm",confirm);
+  $("traceConfirm").replaceChildren();
+  if(confirm) $("traceConfirm").append(teamButton("确认整批追溯",()=>teamForm("portfolio","确认整批追溯",
+    "请核对 "+waiting+" 个目标的 "+pending.length+" 条追溯。仅登记出处，不计交付，不建单或派发。\n"+traceScope(pending),
+    {op:"trace_batch",digest},[explanation("追溯依据")],"确认整批追溯"),"primary"),
+    el("small","仅登记本批对照表内的 "+pending.length+" 条追溯。"));
+  const actions={trace:"登记追溯",trace_batch:"整批确认",untrace:"撤回追溯"};
+  show("traceEvents",events.length>0);
+  text("traceEventTitle","追溯记录 · "+events.length+" 次操作");
+  $("traceEventList").replaceChildren(...events.slice().reverse().map(e=>record(
+    group("between",el("strong",(actions[e.op]||e.op)+" · 目标 "+ids(e.groups)),el("small",format(e.time))),
+    el("p",e.reason,"prose"),el("small",traceScope(e.records.flatMap(r=>r.links.map(t=>({...t,group:r.group})))),"prose"))));
+  show("traceOrphans",orphans.length>0);
+  $("traceOrphans").replaceChildren(el("small","未归类目标"),...orphans.map(id=>{
+    const job=state.items.find(j=>j.id===id && j.group===id);
+    return job ? viewButton("#"+id,()=>jumpToOrder(job)) : badge("#"+id+" 缺失","bad");
+  }));
+}
 function renderPlan(resetPhases=false) {
   if (!state) return;
   const portfolio = state.team?.portfolio;
+  const audit=portfolio?.reconcile;
+  const traces=audit?.traces || [];
+  renderTraceAudit(audit);
   const data = portfolio?.rows || state.backlog;
   const names = {history:"历史",decision:"待议",deferred:"延期",planned:"未关联",active:"在办",closable:"待关单",done:"已关闭",conflict:"待核对"};
   show("planActions",Boolean(portfolio));
@@ -1879,7 +2016,7 @@ function renderPlan(resetPhases=false) {
       jump("收件 #"+m.id+(m.expired?" 过期待核":" 待处理"),"inbox",m.id);
     $("planActions").replaceChildren(group("between",el("h2","当前待办"),badge(portfolio.unfinished+" 张未结工单","info")),
       actions.length ? toolsRow(...actions) : el("p","没有待处理的工单、关单、决定或收件。","small"),
-      el("small","未关联清单的目标　"+ids(portfolio.unlinked)+"　·　历史收件 "+inbox.messages.filter(m=>m.archived).length+" 条"));
+      el("small",(audit?"":"未关联清单的目标　"+ids(portfolio.unlinked)+"　·　")+"历史收件 "+inbox.messages.filter(m=>m.archived).length+" 条"));
   }
   const phase = $("phase");
   if (resetPhases) {
@@ -1901,41 +2038,53 @@ function renderPlan(resetPhases=false) {
   if (portfolio) {
     const source=portfolio.snapshot;
     text("planOverview","历史快照 "+state.backlog.length+" 项 · 增量 "+(source?.incremental??data.length-state.backlog.length)+
-      " 项 · 清单共 "+data.length+" 项。仅明确关联的目标计入进度。关联不会派发任务。"+
+      " 项 · 清单共 "+data.length+" 项。仅交付关联计入进度。登记追溯不会关单或派发任务。"+
       (source ? " 本版内置来源 "+source.source+" · v"+source.version+" · "+source.total+" 项。" : ""));
   }
   const query = $("planSearch").value.trim().toLowerCase();
-  const number=ticketNumber(query);
+  const number=ticketNumber(/^\d+$/.test(query)?"#"+query:query);
   const groupId=state.items.find(j=>j.id===number)?.group;
+  const progress=row=>row.progress==="planned" && traces.some(t=>t.plan===row.id) ? "仅追溯" : names[row.progress];
   const rows = data.filter(row => (!phase.value || phase.value === row.phase) &&
     (number===null ? (matches(row,query)||row.registration?.items.some(x=>matches(x,query)) ||
       (row.id==="S79B" && portfolio?.history?.items.some(x=>x.source.toLowerCase().includes(query)))) :
-      (groupId && row.groups?.includes(groupId)) || row.registration?.items.some(x=>x.id===number||x.origin===number)));
+      (groupId && row.groups?.includes(groupId)) || traces.some(t=>t.job===number && t.plan===row.id) ||
+      row.registration?.items.some(x=>x.id===number||x.origin===number)));
   const item = chosen!=null ? rows.find(row => row.id === chosen) : (!query || rows.length===1 ? rows[0] : null);
   if(item) chosen = item.id;
   show("import",state.mode === "selfhost" && !state.backlog.length);
   text("planMatches","显示 "+rows.length+" / "+data.length+" 项");
-  replaceList("plan",rows.map(row => listButton(row.id,row.title,el("span",names[row.progress] || row.phase,"tag info"),row.phase,row.id === chosen,
+  replaceList("plan",rows.map(row => listButton(row.id,row.title,el("span",progress(row) || row.phase,"tag info"),row.phase,row.id === chosen,
     () => { chosen = row.id; renderPlan(); showDetail("plan"); })),data.length ? "没有符合条件的条目" : "暂无项目清单");
   if (!item) {
+    if(!rows.length && number && audit && !phase.value && chosen==null) {
+      const records=traces.filter(t=>t.job===number);
+      const pending=audit.pending.filter(t=>t.job===number);
+      if(records.length || pending.length) {
+        $("planDetail").replaceChildren(el("h3","工单 #"+number+" · 对账记录"),
+          ...records.map(t=>traceEntry(t,"confirmed")),...pending.map(t=>traceEntry(t,"pending")));
+        return;
+      }
+    }
     const empty = state.mode === "selfhost" ? "可导入本版本内置的历史清单快照。" : "试运行模式不导入项目清单。";
     $("planDetail").replaceChildren(el("p",chosen!=null ? "清单 "+chosen+" 链接已失效，请重新选择。" :
       rows.length ? "请从匹配结果中选择一项。" : data.length ? "请调整阶段或搜索词。" : empty,"empty"));
     return;
   }
   $("planDetail").replaceChildren(
-    group("row",el("span",item.id,"mono"),el("span",item.phase,"tag info"),el("small",names[item.progress] || "历史快照 · 只读")),
+    group("row",el("span",item.id,"mono"),el("span",item.phase,"tag info"),el("small",progress(item) || "历史快照 · 只读")),
     el("h2",item.title),el("p",item.summary,"prose"),
     group("fragment",fieldList(["阶段",item.phase],["依赖",item.depends || "无"],["验收编号",item.checks || "未指定"],["来源",item.source])),
     el("small","验收编号用于追溯判据，实际结果以来源中的记录为准。"));
   if (portfolio) {
     const tools = toolsRow();
+    const reserved=new Set([...traces,...(audit?.pending||[])].map(t=>t.group));
     for (const [op,label] of [["attach","关联目标"],["detach","解除关联"]]) {
       if(item.registration&&op==="attach") continue;
-      const choices = state.team.board.goals.filter(g=>!item.supplements?.some(n=>n.group===g.group)&&item.groups.includes(g.group)===(op==="detach"))
+      const choices = state.team.board.goals.filter(g=>!reserved.has(g.group)&&!item.supplements?.some(n=>n.group===g.group)&&item.groups.includes(g.group)===(op==="detach"))
         .map(g=>[g.group,"#"+g.group+" · "+state.items.find(i=>i.id===g.group)?.title]);
       if (choices.length) tools.append(teamButton(label,()=>teamForm("portfolio",label,
-        "清单 "+item.id+" · 不改变目标、权限或执行顺序。",{op,plan:item.id},
+        "清单 "+item.id+" · 此操作会更新交付进度。若只登记历史出处，请取消并选择「只追溯目标」。",{op,plan:item.id},
         [field("group","执行目标","number",{choices:[["","请选择执行目标"],...choices]}),explanation("关联或更正依据")])));
     }
     const jumps=toolsRow();
@@ -1945,7 +2094,21 @@ function renderPlan(resetPhases=false) {
       jumps.append(open);
     }
     appendDesignSources(jumps,item);
-    $("planDetail").append(el("strong","关联目标　"+ids(item.groups)),jumps,tools);
+    const deliveries=item.groups.filter(id=>!item.supplements?.some(n=>n.group===id));
+    $("planDetail").append(el("strong","交付关联目标　"+ids(deliveries)),jumps,tools);
+    const records=traces.filter(t=>t.plan===item.id);
+    const manual=audit?.manual?.filter(id=>audit.fingerprints[id] && audit.orphans.includes(id) && !reserved.has(id)) || [];
+    const canTrace=manual.length && item.id.toUpperCase()!=="S7D" && !["待议","延期"].includes(item.phase);
+    if(records.length || canTrace) {
+      const title=group("between",el("h3","仅追溯 · "+records.length+" 条"));
+      if(canTrace) title.append(teamButton("只追溯目标",()=>teamForm("portfolio","只追溯目标",
+        "清单 "+item.id+" · "+item.title+"。登记所选目标下全部工单的出处，不计入交付进度。",
+        {op:"trace",plan:item.id},[field("group","未归类目标","number",{wide:true,
+          choices:[["","请选择目标"],...manual.map(id=>[id,"#"+id+" · "+state.items.find(j=>j.id===id)?.title])]}),
+          explanation("追溯依据")],"确认追溯")));
+      $("planDetail").append(group("fragment stack tight",title,el("small","保留原件和签收记录。追溯不代表本阶段已完成。"),
+        ...traceGroups(records,"plan",audit)));
+    }
     showRegistration(item);
     if(item.id==="S79B") showHistoryReview(portfolio.history);
     for(const entry of item.audit) $("planDetail").append(el("small",format(entry.time)+" · "+
@@ -2516,6 +2679,7 @@ let edit = null;
 function teamForm(area,title,lead,fixed,fields=[],submit="确认") {
   if (!online || sending || !state.team || $("teamDialog").open) return;
   edit = {area,token,expected:state.team.version,fixed,fields};
+  if (area === "portfolio" && fixed.op === "trace") edit.fingerprints=state.team.portfolio.reconcile.fingerprints;
   if (area === "seat" && fixed.actor === AG_ACTOR) edit.agEnabled = state.team.gateway.antigravity.enabled;
   text("teamTitle",title);
   text("teamIntro",lead);
@@ -2601,6 +2765,7 @@ $("teamForm").onsubmit = async event => {
   try {
     if (edit.ballot) body.answers = collectBallot(edit.ballot);
     for (const spec of fields) if (!spec.input.disabled) body[spec.name] = parseField(spec);
+    if (edit.fingerprints) body.digest=edit.fingerprints[body.group];
     if (edit.resourceBody) body = edit.resourceBody(body);
     if (edit.sprintBody) body = edit.sprintBody(body);
     if (edit.retrievalBody) body = edit.retrievalBody(body);
@@ -4669,6 +4834,9 @@ function renderDesignDetail(item,empty) {
     body.append(el("small","当前清单未找到对应来源，请核对原编号与导入记录。"));
   for(const row of linked)
     body.append(toolsRow(planLink(row),el("small","关联目标 "+ids(row.groups)+" · 仅追溯，实施结果不代表设计签认。")));
+  const traces=state.team.portfolio?.reconcile?.traces.filter(t=>t.design===item.id)||[];
+  if(traces.length) body.append(group("fragment stack tight",el("h3","需求原号追溯 · 不计入本版交付"),
+    ...traces.map(t=>traceEntry(t,"design"))));
   if (version.reason) body.append(evidence("修订理由",version.reason));
   if (version.proposal || !version.baseline) body.append(designProposal(item,version,latest));
   if (version.disputed || version.baseline || (latest && version.proposal)) body.append(designDecision(item,version));

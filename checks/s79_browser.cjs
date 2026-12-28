@@ -3,6 +3,7 @@ const assert=require('node:assert/strict');
 const {chromium}=require('playwright');
 
 const scenarios={
+  trace:require('./s710_trace_ui.cjs'),
   batch:async({page,ui,submit})=>{
     let raw='';
     for await(const chunk of process.stdin)raw+=chunk;

@@ -681,6 +681,13 @@ fn handle(
         design::check_call(bytes)?;
     } else if cmd.area == "portfolio" && cmd.body["op"] == "align" {
         portfolio::check_alignment(bytes)?;
+    } else if cmd.area == "portfolio"
+        && matches!(
+            cmd.body["op"].as_str(),
+            Some("trace" | "trace_batch" | "untrace")
+        )
+    {
+        portfolio::trace::check_call(bytes)?;
     } else if cmd.area == "gateway" {
         gateway::check_call(bytes)?;
     } else if cmd.area == "command_center" {
