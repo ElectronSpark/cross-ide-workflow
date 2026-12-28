@@ -3,6 +3,22 @@ const assert=require('node:assert/strict');
 const {chromium}=require('playwright');
 
 const scenarios={
+  batch:async({page,ui,submit})=>{
+    let raw='';
+    for await(const chunk of process.stdin)raw+=chunk;
+    const {id}=JSON.parse(raw);
+    await ui('[data-page=validation]').click();
+    await ui('#batchTitle').waitFor();
+    await ui('#batchInput').locator('xpath=ancestor::details/summary').click();
+    await ui('#batchInput').fill(raw);
+    await ui('#batchRecord').click();
+    await ui('#team-reason').fill('synthetic UI test');
+    await submit('integration','record');
+    await page.waitForFunction(id=>state.team.integration.some(r=>r.id===id),id);
+    assert.match(await ui('#batchList').innerText(),/故障跟踪/);
+    await ui('#batchList button').filter({hasText:'工单 #6'}).first().click();
+    await ui('#workDetail').getByText(/故障 #6/).first().waitFor();
+  },
   race: async({page,ui})=>{
     await ui('[data-page=validation]').waitFor();
     const ver=await page.evaluate(()=>state.team.version);

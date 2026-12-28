@@ -346,6 +346,7 @@ pub(super) fn view(db: &SqliteLedger, s: &Office, epoch: &str, cfg: &Config) -> 
         v["design"]=design::view(tx,s)?;
         v["board"]=project(tx,s,&v["design"])?;
         v["validation_gates"]=validation::gates(tx,s)?;
+        v["integration"]=batches::view(tx,s)?;
           v["sprint"]=sprint::view(tx,s,&v["board"])?;
         v["portfolio"]=portfolio::view(tx,s,&v["board"],&v["design"],&cfg.mode)?;
         v["resource_center"]=resource_center::view(tx,s,epoch)?;
@@ -658,6 +659,7 @@ fn handle(
                 | "workflow"
                 | "validation"
                 | "proposal"
+                | "integration"
                 | "sprint"
                 | "defects"
                 | "retrieval"
@@ -691,6 +693,8 @@ fn handle(
         workflow::check_call(bytes)?;
     } else if cmd.area == "validation" {
         validation::check_call(bytes)?;
+    } else if cmd.area == "integration" {
+        batches::check_call(bytes)?;
     } else if cmd.area == "proposal" {
         validation::proposal::check_call(bytes)?;
     } else if cmd.area == "sprint" {
@@ -741,6 +745,7 @@ fn handle(
                 "planning" => planning::apply(tx, &mut s, &cmd.body, epoch)?,
                 "saved_views" => saved_views::apply(tx, actor, epoch, pilot, &cmd.body)?,
                 "workflow" => workflow::apply(tx, &mut s, epoch, &cmd.body)?,
+                "integration" => batches::apply(tx, &mut s, &cmd.body)?,
                 "proposal" => validation::proposal::apply(
                     tx,
                     &mut s,
@@ -775,7 +780,7 @@ fn handle(
         if reply.as_ref().is_ok_and(|value| {
             !matches!(
                 cmd.area.as_str(),
-                "design" | "command_center" | "resource_center" | "portfolio"
+                "design" | "command_center" | "resource_center" | "portfolio" | "integration"
             ) || value["unchanged"] != true
         }) {
             if !matches!(
@@ -789,6 +794,7 @@ fn handle(
                     | "workflow"
                     | "validation"
                     | "proposal"
+                    | "integration"
                     | "sprint"
                     | "defects"
                     | "retrieval"

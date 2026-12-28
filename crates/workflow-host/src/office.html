@@ -838,6 +838,16 @@ body:has(dialog[open]){overflow:hidden}
       <button id="valRefresh">刷新验证记录</button>
     </div>
     <div class="stack">
+      <section class="panel padded stack" aria-labelledby="batchTitle" style="overflow-wrap:anywhere;min-width:0">
+        <h3 id="batchTitle">多分支集成</h3>
+        <p>在独立副本试合并，固定套件确认后导入。只记录本地候选，失败工单按批次去重。</p>
+        <details><summary>导入本项目的批次报告</summary>
+          <label>本地验证报告 JSON<textarea id="batchInput" rows="4" maxlength="58000" spellcheck="false"></textarea></label>
+          <button id="batchRecord">核对关联工单</button>
+          <div id="batchError" class="notice warn" role="alert" hidden></div>
+        </details>
+        <div id="batchList" class="stack"></div>
+      </section>
       <div id="valNotice" class="notice warn" role="alert" hidden></div>
       <section class="panel padded stack" aria-labelledby="extraChecksTitle">
         <div class="between"><h3 id="extraChecksTitle">验证提案</h3><button id="extraLoad">查看冻结记录</button></div>
@@ -1435,7 +1445,8 @@ function renderWorkDetail(item) {
   const receipt = state.registration?.jobs?.[item?.id];
   const rank=priorityOf(item?.id);
   const verification=state.team?.validation_gates?.find(g=>g.job===item?.id);
-  const key = JSON.stringify([item,receipt,rank,hint,verification,state.team?.command_center?.requests?.filter(r=>r.active&&r.job===item?.id),!!state.team?.resource_center,guidance,state.team?.portfolio?.rows.filter(r=>r.groups.includes(item?.group)).map(r=>r.id)]);
+  const merges=state.team?.integration?.filter(r=>r.issue===item?.id||r.batch.changes.some(c=>c.jobs.includes(item?.id)))||[];
+  const key = JSON.stringify([item,merges,receipt,rank,hint,verification,state.team?.command_center?.requests?.filter(r=>r.active&&r.job===item?.id),!!state.team?.resource_center,guidance,state.team?.portfolio?.rows.filter(r=>r.groups.includes(item?.group)).map(r=>r.id)]);
   if (detailKey === key) return;
   detailKey = key;
   if (!item) {
@@ -1448,6 +1459,11 @@ function renderWorkDetail(item) {
   const nextHelp = live(item) && item.state === "queued" && position > 0 && !finished(siblings[position-1])
     ? "等待前一项 #"+siblings[position-1].id+" 通过验收。" : help;
   const copy = group("copy",el("h3",hint?.stage || title),el("p",hint?.text || nextHelp));
+  for(const r of merges){
+    const refs=r.batch.changes.filter(c=>c.jobs.includes(item.id)).map(c=>"PR "+c.pr+" · "+batchState(r,c.pr));
+    copy.append(el("p",(refs.join("、")||"集成故障")+" · 候选 "+r.tip.slice(0,12)+(r.issue?" · 故障 #"+r.issue:"")));
+    copy.append(viewButton("查看批次 "+r.id.slice(0,12),()=>{page("validation");$("batchTitle").scrollIntoView()}));
+  }
   if (guidance && !hint) copy.append(el("p",guidance));
   if (hint?.kind==="approval" || hint?.kind==="activate") {
     const r=state.team.command_center.requests.find(r=>r.active&&r.id===hint.request);
@@ -2589,7 +2605,7 @@ $("teamForm").onsubmit = async event => {
       const message = rejection(response.error);
       if (reply.status === 412 || (reply.status === 409 &&
           /版本.*(?:冲突|变化|不符|过期)|请求号冲突|修订不匹配|StaleVersion/.test(message))) {
-        if (area === "design" || area === "command_center" || area === "planning" || area === "saved_views" || area === "workflow" || area === "sprint" || area === "validation" || area === "proposal" || area === "defects" || area === "retrieval") {
+        if (area === "design" || area === "integration" || area === "command_center" || area === "planning" || area === "saved_views" || area === "workflow" || area === "sprint" || area === "validation" || area === "proposal" || area === "defects" || area === "retrieval") {
           edit.locked = true;
           notice("teamError","版本已变。请先复制本次内容，关闭后查看最新记录，勿直接重交。");
           return;
@@ -2634,7 +2650,7 @@ $("teamForm").onsubmit = async event => {
       result($("teamTitle").textContent+"已完成"+(id ? " · 编号 #"+id : "")+"。");
     }
   } catch {
-    if ((area === "design" || area === "command_center" || area === "planning" || area === "saved_views" || area === "workflow" || area === "sprint" || area === "validation" || area === "proposal" || area === "defects" || area === "retrieval") && edit) {
+    if ((area === "design" || area === "integration" || area === "command_center" || area === "planning" || area === "saved_views" || area === "workflow" || area === "sprint" || area === "validation" || area === "proposal" || area === "defects" || area === "retrieval") && edit) {
       edit.locked = true;
       notice("teamError","回执未确认。请先复制内容，关闭后核对原件，不要重交。操作号 "+data.request);
       return;
@@ -7219,7 +7235,43 @@ async function extraSuggest(checks){
   }catch(e){if(gen===extraGeneration)notice("extraIssue",e.message)}
 }
 
+function renderBatches(rows) {
+  const list=$("batchList");
+  list.replaceChildren();
+  if(!rows?.length){list.append(el("p","还没有集成记录。"));return}
+  for(const r of rows){
+    const box=group("stack tight",el("h4","批次 "+r.id.slice(0,12)+" · "+(r.issue?"失败后重试通过":"全部通过")));
+    box.append(el("p","已通过 PR "+(r.passed.join("、")||"无")+" · 等待调整 "+(r.excluded.join("、")||"无")+" · 实测 "+r.probes+" 次"));
+    const link=id=>viewButton("工单 #"+id,()=>jumpToOrder(state.items.find(j=>j.id===id)));
+    if(r.issue){
+      box.append(group("row",el("strong","故障跟踪"),link(r.issue)));
+      for(const set of r.diagnosis)box.append(el("p","最小复现组合 PR "+set.join(" + ")));
+    }
+    const evidence=el("details");
+    evidence.append(el("summary","查看分支、合并对象和验证依据"),el("p","基线 "+r.batch.base),el("p","候选 "+r.tip),el("p","固定套件 "+r.suite),el("p",r.reason));
+    for(const c of r.batch.changes){
+      evidence.append(el("p","PR "+c.pr+" · "+c.head+" · "+batchState(r,c.pr)),group("row",...c.jobs.map(link)));
+    }
+    for(const f of r.failures)evidence.append(el("p",(f.outcome==="conflict"?"合并冲突":"测试失败")+" · PR "+f.prs.join(" + ")+" · 证据 "+f.proof));
+    box.append(evidence);list.append(box);
+  }
+}
+function batchState(r,pr){
+  return r.passed.includes(pr)?"已通过":r.diagnosis.flat().includes(pr)?"需要修订":"等待前置";
+}
+$("batchRecord").onclick=()=>{
+  try{
+    const {id,report}=JSON.parse($("batchInput").value);
+    const jobs=report.batch.changes.flatMap(c=>c.jobs);
+    if(!/^[a-f0-9]{64}$/.test(id)||!jobs.length||!jobs.every(n=>state.items.some(j=>j.id===n)))throw Error();
+    notice("batchError","");
+    teamForm("integration","确认导入本项目批次","批次 "+id.slice(0,12)+" · 工单 "+jobs.join("、")+"。"+
+      (report.diagnosis.length?"复现失败将登记一张故障单，按原授权排队。":"全部通过，不新增工单。")+"请核对本地来源。不会合入主分支。",
+      {op:"record",id,report},[valReason()],"登记");
+  }catch{notice("batchError","请粘贴本工程完整的本地 JSON 报告，并核对关联工单。")}
+};
 function renderTeam() {
+  renderBatches(state.team?.integration);
   if(!state.team)clearDefects();
   else if(!$("defects").hidden&&defectCatalog?.revision!==state.team.version)loadDefects();
   const model = state.team;

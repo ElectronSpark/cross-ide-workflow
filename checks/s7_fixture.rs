@@ -51,7 +51,7 @@ fn main() {
         .read_to_string(&mut prompt)
         .unwrap();
     assert!(prompt.len() <= 32_768);
-    let labels: Vec<_> = ["S7-A1", "S7-A2", "S7-B1"]
+    let labels: Vec<_> = ["S7-A1", "S7-A2", "S7-B1", "集成故障"]
         .iter()
         .copied()
         .filter(|label| prompt.contains(*label))

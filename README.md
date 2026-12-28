@@ -6,6 +6,10 @@ KMOrchestrator 用一个本机 Web 工作台管理多个 AI 代理的工单、�
 
 A local Rust and SQLite workbench for AI agent handoffs, independent review and recovery across IDEs. The interface and most documentation are in Chinese. [MIT License](LICENSE).
 
+## 并行开发与验证
+
+[冒烟测试、并行 Git 工作树和批量集成操作指南](docs/design/batch-integration.md)介绍固定套件、工单与 PR 关联、失败隔离和新基线修订。工作台入口在“隔离验证 → 多分支集成”。
+
 ## 隔离演练
 
 `workflow-lab` 支持 `s5a` 到 `s5d` 和 `s6a` 到 `s6c`。例如运行 `s5a` 可以观察两个工程竞争同一席位，以及断线恢复后怎样核销重复回执。Git 演练需要本机 Git。最后两个阶段还需 Node.js、可由 Node 解析的 Playwright 和本机浏览器，已完整验证 Chrome。参阅[实际结果与开放边界](docs/design/lab-checks.md)。

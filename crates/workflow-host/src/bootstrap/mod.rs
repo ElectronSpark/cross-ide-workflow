@@ -11,6 +11,7 @@ use std::{
 use workflow_application::{Error, Ledger, Tx};
 use workflow_store::{Head, SqliteLedger};
 mod antigravity;
+mod batches;
 mod codex;
 mod command_center;
 mod defects;
@@ -30,7 +31,7 @@ mod web;
 mod workflow;
 
 const PROJECT: &str = "workflow-35";
-const BUILD: &str = "5.39.1";
+const BUILD: &str = "5.39.2";
 const ORDER_FLOOR: &[u8] = b"1+order";
 // Resource layout 1 with a reader requirement. A 5.25 reader would silently
 // discard a seat withdrawal and could permit an obsolete decision to pass.
@@ -183,6 +184,9 @@ fn delivery_floor(tx: &dyn Tx) -> Result<(bool, bool), Error> {
 // own list of understood features is identical, including on a partial restore.
 fn reader_features(tx: &dyn Tx, trust: bool, delivery: bool, stages: bool) -> Result<Value, Error> {
     let mut features = Vec::new();
+    if tx.get("office", "batches_v1")?.is_some() {
+        features.push("batches-v1");
+    }
     if let Some(version) = tx.get("office", "priority_version")? {
         if version != b"1" {
             return Err(Error::InvalidData);
