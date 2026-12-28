@@ -183,7 +183,20 @@ def follow_replay(repo, failed, revised, *, issue, query, status, pilot_root, st
         bound = True
         original_start()
         check_binding()
-        result = run_reserved(repo, failed, revised, pilot_root=pilot_root, status=live_status, **options)
+        def guarded_status():
+            current = live_status()
+            original_start()
+            check_binding()
+            return current
+
+        def guarded_query(frame):
+            response = lookup(frame)
+            original_start()
+            check_binding()
+            return response
+
+        fresh = dict(options, query=guarded_query)
+        result = run_reserved(repo, failed, revised, pilot_root=pilot_root, status=guarded_status, **fresh)
         source = 'fresh'
     else:
         require(bound, 'original replay continuation binding is missing')

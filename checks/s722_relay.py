@@ -361,7 +361,7 @@ def drift_after_reservation(p, material, engine, engine_digest, location):
     assert snapshot(repo, source) == before_git
 
 
-def follow_case(p, material, engine, engine_digest, host_digest, version, location):
+def follow_case(p, material, engine, engine_digest, host_digest, version, location, *, fence_fault=None):
     source, repo, good, failed, revised = material
     alternate = deepcopy(revised)
     passed = next(row for row in alternate['report']['attempts'] if row['outcome'] == 'passed')
@@ -390,11 +390,28 @@ def follow_case(p, material, engine, engine_digest, host_digest, version, locati
     start_offline = True
     corrupt_start = False
     start_reservation = start / receipts.RESERVATION
+    follow_intent = start.parent / 'replay-follow.intent'
+    fault_seen = []
+
+    def break_start(point):
+        assert not fault_seen
+        start_reservation.write_bytes(b'{')
+        fault_seen.append(point)
+
+    def read_status():
+        current = p.status()
+        if (fence_fault == 'status' and not fault_seen and follow_intent.is_file()
+                and (directory / receipts.RESERVATION).is_file()):
+            break_start('status')
+        return current
 
     def query(frame):
         if frame == packet_frame:
             value = p.call('team', frame)['result']
             assert same_json_value(value, packet)
+            if fence_fault == 'packet' and not fault_seen and follow_intent.is_file():
+                assert not (directory / receipts.RESERVATION).exists()
+                break_start('packet')
             return value
         assert frame['area'] == 'receipt_query'
         original = frame['body']
@@ -429,7 +446,7 @@ def follow_case(p, material, engine, engine_digest, host_digest, version, locati
 
     def follow(*, allow_worker=False, send=None):
         return follow_replay(
-            repo, failed, alternate, issue=fields['issue'], query=query, status=p.status,
+            repo, failed, alternate, issue=fields['issue'], query=query, status=read_status,
             pilot_root=pilot_root, start=start, directory=directory, engine=engine,
             engine_sha256=engine_digest, allow_worker=allow_worker, send_result=send)
 
@@ -455,6 +472,20 @@ def follow_case(p, material, engine, engine_digest, host_digest, version, locati
         assert lookups == ['unresolved'] and frozen(p) == pending
         worker.assert_not_called()
         send_result.assert_not_called()
+
+        if fence_fault is not None:
+            worker.side_effect = AssertionError('changed startup evidence must stop before worker')
+            reject_run(lambda: follow(allow_worker=True, send=send_result))
+            assert fault_seen == [fence_fault]
+            assert start_reservation.read_bytes() == b'{' and start_intent.read_bytes() == intent_bytes
+            assert follow_intent.is_file() and not directory_bytes(outbox)
+            assert not (directory / receipts.OUTCOME).exists()
+            assert (directory / receipts.RESERVATION).is_file() == (fence_fault == 'status')
+            assert frozen(p) == pending and snapshot(repo, source) == original_git
+            assert wire([failed, revised, alternate]) == proofs
+            worker.assert_not_called()
+            send_result.assert_not_called()
+            return
 
         startup_parent_entries = set(start.parent.iterdir())
         lookups.clear()
@@ -569,6 +600,12 @@ def main():
                 follow_case(p, material, engine, digests[1], digests[0], args.expected_version,
                             work / 'follow')
                 stop(p)
+            for point in ('packet', 'status'):
+                with isolated(host, fixture, 'pilot', digests[0]) as (p, _):
+                    assert p.status()['version'] == args.expected_version
+                    follow_case(p, material, engine, digests[1], digests[0], args.expected_version,
+                                work / f'follow-fence-{point}', fence_fault=point)
+                    stop(p)
         assert [binary(path, synthetic=path == fixture) for path in programs] == digests
     except Exception as exc:
         trace = exc.__traceback__
