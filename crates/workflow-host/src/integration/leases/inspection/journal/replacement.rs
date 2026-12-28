@@ -205,19 +205,20 @@ impl Journal {
             self.lookup_claim(generation, claim)
         };
         let original = read()?;
-        let result = original.as_ref().map(|record| match record {
+        let result = original.as_ref().and_then(|record| match record {
             ClaimRecord::Pending {
                 intent,
-                first: true,
-            } => site::observe_first_claim(repo, &intent.base),
+                allow_missing_admin: true,
+            } => Some(site::observe_without_admin(repo, intent.tree, &intent.base)),
             ClaimRecord::Pending {
                 intent,
-                first: false,
-            } => site::observe(repo, intent.tree, &intent.base),
+                allow_missing_admin: false,
+            } => Some(site::observe(repo, intent.tree, &intent.base)),
             ClaimRecord::Registered(row) => {
                 let a = &row.snapshot.allocation;
-                site::observe(repo, a.tree, &a.base)
+                Some(site::observe(repo, a.tree, &a.base))
             }
+            ClaimRecord::Settled(_) => None,
         });
         require(
             read()? == original,
@@ -313,6 +314,7 @@ impl Journal {
                 || state.tree_count() >= MAX_TREES
                 || planned_tree <= old.tree
                 || generation < state.meta.generation
+                || state.has_settled_generation(generation)
                 || state.meta.pending.iter().any(|intent| {
                     intent.generation == generation && intent.fence > lab.leases.next_fence
                 })
@@ -337,7 +339,7 @@ impl Journal {
             }
             intent.save(tx)?;
             state.meta.generation = generation;
-            tx.put("office", META, encode(&state.meta)?)?;
+            save_meta(tx, &state.meta)?;
             Ok((intent, planned_tree))
         })?;
 

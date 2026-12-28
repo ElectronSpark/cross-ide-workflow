@@ -241,7 +241,7 @@ fn inspect(
     repo: &Repository,
     number: usize,
     base: &str,
-    first_claim: bool,
+    allow_missing_admin: bool,
 ) -> Check<ReplacementSite> {
     require(
         number > 0 && matches!(base.len(), 40 | 64) && is_digest(base, base.len()),
@@ -256,12 +256,10 @@ fn inspect(
     let admin = worktrees.join(name);
     physical(&source, true)?;
     physical(&git, true)?;
-    if first_claim && !directory_present(&worktrees)? {
+    if allow_missing_admin && !directory_present(&worktrees)? {
         require(
-            number == 1
-                && !directory_present(&tree)?
-                && !registered(repo, &fixture, &tree, base, true)?,
-            "first claim absence does not match its Git site",
+            !directory_present(&tree)? && !registered(repo, &fixture, &tree, base, true)?,
+            "claim absence does not match its Git site",
         )?;
         return Ok(ReplacementSite::Absent);
     }
@@ -303,6 +301,10 @@ pub(super) fn observe(repo: &Repository, number: usize, base: &str) -> Replaceme
     inspect(repo, number, base, false).unwrap_or(ReplacementSite::Retain)
 }
 
-pub(super) fn observe_first_claim(repo: &Repository, base: &str) -> ReplacementSite {
-    inspect(repo, 1, base, true).unwrap_or(ReplacementSite::Retain)
+pub(super) fn observe_without_admin(
+    repo: &Repository,
+    number: usize,
+    base: &str,
+) -> ReplacementSite {
+    inspect(repo, number, base, true).unwrap_or(ReplacementSite::Retain)
 }

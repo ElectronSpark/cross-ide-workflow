@@ -26,6 +26,8 @@ const JOURNALED: &str = "lease-journal-required";
 const META: &str = "lease-inspection";
 const ROWS: &str = "original-leases";
 const MAX_TREES: usize = 64;
+const MAX_SETTLED: usize = 4;
+const MAX_RECORD_BYTES: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,6 +59,8 @@ struct Meta {
     generation: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pending: Vec<Pending>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    settled: Vec<Pending>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,7 +81,11 @@ struct Entry {
 
 #[derive(PartialEq, Eq)]
 enum ClaimRecord {
-    Pending { intent: Pending, first: bool },
+    Pending {
+        intent: Pending,
+        allow_missing_admin: bool,
+    },
+    Settled(Pending),
     Registered(Box<Entry>),
 }
 
@@ -93,6 +101,7 @@ pub(in crate::integration::leases) struct Journal {
     directory: PathBuf,
     directory_id: DirectoryIdentity,
     identity_file_id: Option<DirectoryIdentity>,
+    cold_prepared: Option<Vec<Pending>>,
 }
 
 fn identity_file_id(directory: &Path) -> super::Check<Option<DirectoryIdentity>> {
@@ -125,7 +134,7 @@ fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, Error> {
 }
 
 fn decode<T: DeserializeOwned + Serialize>(raw: &[u8]) -> Result<T, Error> {
-    if raw.len() > 4096 {
+    if raw.len() > MAX_RECORD_BYTES {
         return Err(Error::InvalidData);
     }
     let value = serde_json::from_slice(raw).map_err(|_| Error::InvalidData)?;
@@ -133,6 +142,14 @@ fn decode<T: DeserializeOwned + Serialize>(raw: &[u8]) -> Result<T, Error> {
         return Err(Error::InvalidData);
     }
     Ok(value)
+}
+
+fn save_meta(tx: &mut dyn Tx, meta: &Meta) -> Result<(), Error> {
+    let bytes = encode(meta)?;
+    if bytes.len() > MAX_RECORD_BYTES {
+        return Err(Error::InvalidData);
+    }
+    tx.put("office", META, bytes)
 }
 
 fn root_id(root: &Path) -> super::Check<Hash> {
@@ -281,6 +298,31 @@ impl State {
             }
             highest = highest.max(intent.generation);
         }
+        if state.meta.settled.len() > MAX_SETTLED {
+            return Err(Error::InvalidData);
+        }
+        for (index, settled) in state.meta.settled.iter().enumerate() {
+            let conflicts = |generation, fence, job, branch: &str| {
+                generation == settled.generation
+                    && (fence == settled.fence || job == settled.job || branch == settled.branch)
+            };
+            if !settled.valid()
+                || !settled.prepared
+                || settled.generation > state.meta.generation
+                || state.has_review_generation(settled.generation)
+                || state.meta.settled[..index]
+                    .iter()
+                    .chain(&state.meta.pending)
+                    .any(|other| conflicts(other.generation, other.fence, other.job, &other.branch))
+                || state.rows.iter().any(|row| {
+                    let a = &row.snapshot.allocation;
+                    conflicts(a.generation, a.fence, a.job, &a.branch)
+                })
+            {
+                return Err(Error::InvalidData);
+            }
+            highest = highest.max(settled.generation);
+        }
         if highest != state.meta.generation {
             return Err(Error::InvalidData);
         }
@@ -327,6 +369,13 @@ impl State {
         })
     }
 
+    fn has_settled_generation(&self, generation: u64) -> bool {
+        self.meta
+            .settled
+            .iter()
+            .any(|row| row.generation == generation)
+    }
+
     fn check_claim(
         &self,
         generation: u64,
@@ -342,6 +391,7 @@ impl State {
                     || (intent.generation == generation && intent.fence >= fence)
             })
             || self.has_review_generation(generation)
+            || self.has_settled_generation(generation)
         {
             return Err(Error::InvalidData);
         }
@@ -376,6 +426,7 @@ impl State {
         if self.tree_count() >= MAX_TREES
             || self.slot_taken(ticket.tree)
             || self.has_review_generation(allocation.generation)
+            || self.has_settled_generation(allocation.generation)
             || self.meta.pending.iter().any(|intent| {
                 intent.overlaps(allocation.job, &allocation.branch, allocation.parts)
                     || (intent.generation == allocation.generation
@@ -385,7 +436,7 @@ impl State {
             return Err(Error::InvalidData);
         }
         self.meta.generation = self.meta.generation.max(snapshot.allocation.generation);
-        tx.put("office", META, encode(&self.meta)?)?;
+        save_meta(tx, &self.meta)?;
         save(
             tx,
             &Entry {
@@ -427,8 +478,9 @@ impl Journal {
                     anchor: anchor.clone(),
                     generation: 0,
                     pending: vec![],
+                    settled: vec![],
                 };
-                tx.put("office", META, encode(&meta)?)?;
+                save_meta(tx, &meta)?;
                 Ok(anchor)
             })
             .map_err(|_| "cannot bind the private lease journal")?;
@@ -438,6 +490,7 @@ impl Journal {
                 anchor: anchor.clone(),
                 directory_id: directory_identity(&directory)?,
                 identity_file_id: identity_file_id(&directory)?,
+                cold_prepared: None,
                 directory,
             },
             anchor,
@@ -460,14 +513,26 @@ impl Journal {
         physical(&dir, true)?;
         let db = SqliteLedger::open(&dir, PROJECT)
             .map_err(|_| "cannot open the private lease journal")?;
-        let journal = Self {
+        let mut journal = Self {
             db,
             anchor: anchor.clone(),
             directory_id: directory_identity(&dir)?,
             identity_file_id: identity_file_id(&dir)?,
+            cold_prepared: None,
             directory: dir,
         };
-        let highest = journal.transact(|_, state| Ok(state.meta.generation))?;
+        let (highest, prepared) = journal.transact(|_, state| {
+            Ok((
+                state.meta.generation,
+                state
+                    .meta
+                    .pending
+                    .into_iter()
+                    .filter(|row| row.prepared)
+                    .collect(),
+            ))
+        })?;
+        journal.cold_prepared = Some(prepared);
         GENERATION.fetch_max(highest, Ordering::Relaxed);
         Ok(journal)
     }
@@ -504,7 +569,7 @@ impl Journal {
             state.check_claim(generation, fence, claim.job, claim.branch, intent.parts)?;
             state.meta.pending.push(intent.clone());
             state.meta.generation = generation;
-            tx.put("office", META, encode(&state.meta)?)?;
+            save_meta(tx, &state.meta)?;
             Ok(intent)
         })?;
         #[cfg(all(test, any(unix, windows)))]
@@ -522,7 +587,7 @@ impl Journal {
                 .ok_or(Error::InvalidData)?;
             current.prepared = false;
             let launched = current.clone();
-            tx.put("office", META, encode(&state.meta)?)?;
+            save_meta(tx, &state.meta)?;
             Ok(launched)
         })?;
         #[cfg(all(test, any(unix, windows)))]
@@ -627,9 +692,9 @@ impl Journal {
                     && base == claim.base
                     && mask == parts
             };
-            let first = state.meta.pending.len() == 1
-                && state.rows.is_empty()
-                && state.replacements.is_empty();
+            let no_registered_trees = state.rows.is_empty() && state.replacements.is_empty();
+            let single_intent = state.meta.pending.len() == 1;
+            let all_prepared = state.meta.pending.iter().all(|intent| intent.prepared);
             let mut pending = state
                 .meta
                 .pending
@@ -639,13 +704,33 @@ impl Journal {
                 let a = &row.snapshot.allocation;
                 matches(a.generation, a.job, &a.branch)
             });
+            let mut settled = state
+                .meta
+                .settled
+                .into_iter()
+                .filter(|a| matches(a.generation, a.job, &a.branch));
+            let closed = settled.next();
             let intent = pending.next();
             let row = registered.next();
             if pending.next().is_some()
                 || registered.next().is_some()
+                || settled.next().is_some()
                 || (intent.is_some() && row.is_some())
+                || (closed.is_some() && (generation.is_none() || intent.is_some() || row.is_some()))
             {
                 return Err(Error::InvalidData);
+            }
+            if let Some(closed) = closed {
+                if !exact(
+                    closed.job,
+                    closed.owner,
+                    &closed.branch,
+                    &closed.base,
+                    closed.parts,
+                ) {
+                    return Err(Error::InvalidData);
+                }
+                return Ok(Some(ClaimRecord::Settled(closed)));
             }
             if let Some(intent) = intent {
                 if !exact(
@@ -657,8 +742,13 @@ impl Journal {
                 ) {
                     return Err(Error::InvalidData);
                 }
-                let first = first && intent.tree == 1;
-                return Ok(Some(ClaimRecord::Pending { intent, first }));
+                // Preserve the original first-slot observation for launched and old intents.
+                let allow_missing_admin =
+                    no_registered_trees && (all_prepared || (single_intent && intent.tree == 1));
+                return Ok(Some(ClaimRecord::Pending {
+                    intent,
+                    allow_missing_admin,
+                }));
             }
             if let Some(row) = row {
                 let a = &row.snapshot.allocation;
@@ -685,7 +775,54 @@ impl Journal {
         Ok(self.find_claim(None, claim)?.map(|record| match record {
             ClaimRecord::Pending { intent, .. } => intent.generation,
             ClaimRecord::Registered(row) => row.snapshot.allocation.generation,
+            ClaimRecord::Settled(row) => row.generation,
         }))
+    }
+
+    /// Record that an original prepared claim never started from this cold-open journal.
+    pub(in crate::integration::leases) fn settle_unstarted(
+        &self,
+        repo: &Repository,
+        generation: u64,
+        claim: &Claim<'_>,
+    ) -> super::Check<bool> {
+        require(
+            root_id(repo.fixture_root())? == self.anchor.root,
+            "lease journal fixture changed",
+        )?;
+        let cold = self
+            .cold_prepared
+            .as_ref()
+            .ok_or("settlement requires a cold-open lease journal")?;
+        let original = match self.lookup_claim(generation, claim)? {
+            Some(ClaimRecord::Settled(_)) => return Ok(false),
+            Some(ClaimRecord::Pending { intent, .. })
+                if intent.prepared && cold.contains(&intent) =>
+            {
+                intent
+            }
+            _ => return Err("original claim is not a cold-open prepared intent".into()),
+        };
+        require(
+            repo.oid(claim.branch)? == claim.base
+                && self.claim_site(repo, generation, claim)? == Some(ReplacementSite::Absent)
+                && repo.oid(claim.branch)? == claim.base,
+            "prepared claim does not have an absent checkout at its original base",
+        )?;
+        self.transact(|tx, mut state| {
+            if state.meta.settled.len() >= MAX_SETTLED {
+                return Err(Error::InvalidData);
+            }
+            let index = state
+                .meta
+                .pending
+                .iter()
+                .position(|intent| intent == &original)
+                .ok_or(Error::InvalidData)?;
+            state.meta.settled.push(state.meta.pending.remove(index));
+            save_meta(tx, &state.meta)?;
+            Ok(true)
+        })
     }
 
     /// Inspect whether an original pending claim is still before Git launch.
@@ -710,7 +847,7 @@ impl Journal {
                 Err("lease journal record or credentials do not match".into())
             }
             Some(ClaimRecord::Registered(row)) => Ok(Some(row.ticket)),
-            None => Ok(None),
+            Some(ClaimRecord::Settled(_)) | None => Ok(None),
         }
     }
 
@@ -744,7 +881,7 @@ impl Journal {
             });
             save(tx, row)?;
             state.meta.generation = generation;
-            tx.put("office", META, encode(&state.meta)?)?;
+            save_meta(tx, &state.meta)?;
             Ok(generation)
         })
     }
@@ -1377,12 +1514,320 @@ mod tests {
                 let mut state = State::load(tx, &anchor)?;
                 state.meta.generation = 1;
                 state.meta.pending = invalid;
-                tx.put("office", META, encode(&state.meta)?)?;
+                save_meta(tx, &state.meta)?;
                 assert!(State::load(tx, &anchor).is_err());
                 Err(Error::InvalidData)
             });
             assert!(result.is_err());
             assert_eq!(journal.db.head().unwrap(), before);
+        }
+    }
+
+    fn seed_settlement(journal: &Journal, generation: u64, claim: &Claim<'_>, prepared: bool) {
+        let mut intent = Pending::new(1, generation, 1, claim);
+        intent.prepared = prepared;
+        journal
+            .transact(|tx, mut state| {
+                state.meta.generation = generation;
+                state.meta.pending.push(intent);
+                save_meta(tx, &state.meta)
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn settlement_requires_cold_prepared_evidence_and_rejects_late_registration() {
+        let branch = "refs/heads/main";
+        let mut repo = Repository::new(branch).unwrap();
+        let base = repo.oid(branch).unwrap();
+        let claim = || Claim {
+            job: 1,
+            owner: 2,
+            branch,
+            base: &base,
+            parts: [Part::Left].into(),
+            until: Instant::now() + Duration::from_secs(120),
+        };
+        let mut lab = Lab::new(&mut repo).unwrap();
+        let generation = lab.leases.generation;
+        let (journal, anchor) = Journal::create(lab.repo).unwrap();
+        seed_settlement(&journal, generation, &claim(), false);
+        drop(journal);
+        let journal = Journal::open(lab.repo, &anchor).unwrap();
+        let before = journal.db.head().unwrap();
+        assert_eq!(
+            journal.claim_prepared(generation, &claim()).unwrap(),
+            Some(false)
+        );
+        assert!(
+            journal
+                .settle_unstarted(lab.repo, generation, &claim())
+                .is_err()
+        );
+        assert_eq!(journal.db.head().unwrap(), before);
+
+        // Emulate a newly prepared intent in the test fixture's own ledger.
+        journal
+            .transact(|tx, mut state| {
+                state.meta.pending[0].prepared = true;
+                save_meta(tx, &state.meta)
+            })
+            .unwrap();
+        let prepared = journal.db.head().unwrap();
+        assert!(
+            journal
+                .settle_unstarted(lab.repo, generation, &claim())
+                .is_err()
+        );
+        assert_eq!(journal.db.head().unwrap(), prepared);
+        drop(journal);
+        let journal = Journal::open(lab.repo, &anchor).unwrap();
+        let tree = lab.repo.oid(&format!("{base}^{{tree}}")).unwrap();
+        let drift = lab
+            .repo
+            .run(&[
+                "commit-tree",
+                &tree,
+                "-p",
+                &base,
+                "-m",
+                "fixture branch drift",
+            ])
+            .unwrap();
+        lab.repo
+            .run(&["update-ref", branch, &drift, &base])
+            .unwrap();
+        assert!(
+            journal
+                .settle_unstarted(lab.repo, generation, &claim())
+                .is_err()
+        );
+        assert_eq!(journal.db.head().unwrap(), prepared);
+        lab.repo
+            .run(&["update-ref", branch, &base, &drift])
+            .unwrap();
+
+        assert!(
+            journal
+                .settle_unstarted(lab.repo, generation, &claim())
+                .unwrap()
+        );
+        let settled = journal.db.head().unwrap();
+        assert_eq!(settled.revision, prepared.revision + 1);
+        let late = lab.claim_checked(claim(), Some(1)).unwrap();
+        let snapshot = freeze(&lab, late).unwrap();
+        assert!(journal.register(&snapshot).is_err());
+        assert!(
+            !journal
+                .settle_unstarted(lab.repo, generation, &claim())
+                .unwrap()
+        );
+        assert_eq!(journal.db.head().unwrap(), settled);
+    }
+
+    #[test]
+    fn settlement_bound_retains_history_and_highest_generation_on_reopen() {
+        let branch = "refs/heads/main";
+        let mut repo = Repository::new(branch).unwrap();
+        let base = repo.oid(branch).unwrap();
+        let claim = || Claim {
+            job: 1,
+            owner: 2,
+            branch,
+            base: &base,
+            parts: [Part::Left].into(),
+            until: Instant::now() + Duration::from_secs(120),
+        };
+        let (journal, anchor) = Journal::create(&repo).unwrap();
+        drop(journal);
+        let mut originals = Vec::new();
+        for _ in 0..=MAX_SETTLED {
+            let lab = Lab::new(&mut repo).unwrap();
+            let generation = lab.leases.generation;
+            let journal = Journal::open(lab.repo, &anchor).unwrap();
+            seed_settlement(&journal, generation, &claim(), true);
+            drop(journal);
+            let journal = Journal::open(lab.repo, &anchor).unwrap();
+            let before = journal.db.head().unwrap();
+            if originals.len() == MAX_SETTLED {
+                assert!(
+                    journal
+                        .settle_unstarted(lab.repo, generation, &claim())
+                        .is_err()
+                );
+                assert_eq!(journal.db.head().unwrap(), before);
+                assert_eq!(
+                    journal.claim_prepared(generation, &claim()).unwrap(),
+                    Some(true)
+                );
+                journal
+                    .transact(|_, state| {
+                        let closed: Vec<_> = state
+                            .meta
+                            .settled
+                            .iter()
+                            .map(|row| row.generation)
+                            .collect();
+                        assert_eq!(closed, originals);
+                        Ok(())
+                    })
+                    .unwrap();
+                let bad_highest: Result<(), Error> = journal.db.transact(|tx| {
+                    let mut state = State::load(tx, &anchor).unwrap();
+                    state.meta.generation += 1;
+                    save_meta(tx, &state.meta).unwrap();
+                    assert!(matches!(State::load(tx, &anchor), Err(Error::InvalidData)));
+                    Err(Error::InvalidData)
+                });
+                assert!(matches!(bad_highest, Err(Error::InvalidData)));
+                journal
+                    .transact(|tx, mut state| {
+                        state.meta.pending[0]
+                            .branch
+                            .push_str(&"x".repeat(MAX_RECORD_BYTES));
+                        assert!(matches!(
+                            save_meta(tx, &state.meta),
+                            Err(Error::InvalidData)
+                        ));
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(journal.db.head().unwrap(), before);
+            } else {
+                assert!(
+                    journal
+                        .settle_unstarted(lab.repo, generation, &claim())
+                        .unwrap()
+                );
+                originals.push(generation);
+                drop(journal);
+                let reopened = Journal::open(lab.repo, &anchor).unwrap();
+                let receipt = reopened.db.head().unwrap();
+                assert!(
+                    !reopened
+                        .settle_unstarted(lab.repo, generation, &claim())
+                        .unwrap()
+                );
+                assert_eq!(reopened.db.head().unwrap(), receipt);
+                reopened
+                    .transact(|_, state| {
+                        assert_eq!(state.meta.generation, generation);
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn two_prepared_slots_without_git_administration_can_close_in_either_order() {
+        let branch = "refs/heads/main";
+        let other = "refs/heads/prepared-right";
+        for order in [[0, 1], [1, 0]] {
+            let mut repo = Repository::new(branch).unwrap();
+            let base = repo.oid(branch).unwrap();
+            repo.run(&["update-ref", other, &base, ""]).unwrap();
+            let claim = |index| Claim {
+                job: index as u64 + 1,
+                owner: 2,
+                branch: if index == 0 { branch } else { other },
+                base: &base,
+                parts: [if index == 0 { Part::Left } else { Part::Right }].into(),
+                until: Instant::now() + Duration::from_secs(120),
+            };
+            let generations = [
+                Lab::new(&mut repo).unwrap().leases.generation,
+                Lab::new(&mut repo).unwrap().leases.generation,
+            ];
+            let (journal, anchor) = Journal::create(&repo).unwrap();
+            journal
+                .transact(|tx, mut state| {
+                    state.meta.generation = generations[1];
+                    for (index, generation) in generations.into_iter().enumerate() {
+                        let mut intent = Pending::new(index + 1, generation, 1, &claim(index));
+                        intent.prepared = true;
+                        state.meta.pending.push(intent);
+                    }
+                    save_meta(tx, &state.meta)
+                })
+                .unwrap();
+            drop(journal);
+
+            let root = repo.fixture_root().to_path_buf();
+            let admin = root.join("source/.git/worktrees");
+            assert!(!admin.exists());
+            let journal = Journal::open(&repo, &anchor).unwrap();
+            let before = journal.db.head().unwrap();
+            let [first, second] = order;
+            for index in order {
+                assert_eq!(
+                    journal
+                        .claim_site(&repo, generations[index], &claim(index))
+                        .unwrap(),
+                    Some(ReplacementSite::Absent)
+                );
+            }
+
+            let obstruction = root.join(format!("tree-{}", first + 1));
+            fs::create_dir(&obstruction).unwrap();
+            assert_eq!(
+                journal
+                    .claim_site(&repo, generations[first], &claim(first))
+                    .unwrap(),
+                Some(ReplacementSite::Retain)
+            );
+            assert!(
+                journal
+                    .settle_unstarted(&repo, generations[first], &claim(first))
+                    .is_err()
+            );
+            assert!(fs::read_dir(&obstruction).unwrap().next().is_none());
+            assert_eq!(journal.db.head().unwrap(), before);
+            fs::remove_dir(&obstruction).unwrap();
+
+            assert!(
+                journal
+                    .settle_unstarted(&repo, generations[first], &claim(first))
+                    .unwrap()
+            );
+            assert_eq!(
+                journal
+                    .claim_site(&repo, generations[second], &claim(second))
+                    .unwrap(),
+                Some(ReplacementSite::Absent)
+            );
+            assert_eq!(
+                journal
+                    .claim_prepared(generations[second], &claim(second))
+                    .unwrap(),
+                Some(true)
+            );
+            assert!(!admin.exists());
+            assert!(
+                journal
+                    .settle_unstarted(&repo, generations[second], &claim(second))
+                    .unwrap()
+            );
+            assert_eq!(journal.db.head().unwrap().revision, before.revision + 2);
+            drop(journal);
+
+            let journal = Journal::open(&repo, &anchor).unwrap();
+            let mut lab = Lab::new(&mut repo).unwrap();
+            for index in order {
+                assert!(
+                    !journal
+                        .settle_unstarted(lab.repo, generations[index], &claim(index))
+                        .unwrap()
+                );
+                let fresh = journal.claim_new(&mut lab, claim(index)).unwrap();
+                assert!(fresh.generation > generations[index]);
+                assert_eq!(
+                    journal
+                        .claim_site(lab.repo, generations[index], &claim(index))
+                        .unwrap(),
+                    None
+                );
+            }
         }
     }
 }

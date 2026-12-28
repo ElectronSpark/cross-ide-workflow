@@ -99,6 +99,15 @@ fn interrupted_claim_recovers_a_review_ticket_without_write_authority() -> Check
 }
 
 fn claim_crash(stage: &str) -> Check<()> {
+    claim_crash_case(stage, false)
+}
+
+#[test]
+fn prepared_claim_can_be_settled_after_interruption() -> Check<()> {
+    claim_crash_case("intent", true)
+}
+
+fn claim_crash_case(stage: &str, settle: bool) -> Check<()> {
     let mut repo = Repository::new(MAIN)?;
     let root = repo.fixture_root().to_path_buf();
     let base = repo.oid(MAIN)?;
@@ -174,6 +183,100 @@ fn claim_crash(stage: &str) -> Check<()> {
     assert!(journal.registered_ticket(0, &proposal).is_err());
     assert!(journal.claim_site(&repo, 0, &proposal).is_err());
     assert_eq!(head(&journal)?, stable);
+
+    assert!(journal.settle_unstarted(&repo, generation, &wrong).is_err());
+    assert!(
+        journal
+            .settle_unstarted(&repo, initial.generation, &proposal)
+            .is_err()
+    );
+    assert!(
+        journal
+            .settle_unstarted(&repo, generation, &absent)
+            .is_err()
+    );
+    if stage != "intent" {
+        assert!(
+            journal
+                .settle_unstarted(&repo, generation, &proposal)
+                .is_err()
+        );
+    }
+    assert_eq!(head(&journal)?, stable);
+
+    if settle {
+        let child_tree = root.join("tree-2");
+        let registration = repo.run(LIST)?;
+        fs::create_dir(&child_tree).map_err(io_error)?;
+        assert!(
+            journal
+                .settle_unstarted(&repo, generation, &proposal)
+                .is_err()
+        );
+        assert!(child_tree.is_dir());
+        assert!(
+            fs::read_dir(&child_tree)
+                .map_err(io_error)?
+                .next()
+                .is_none()
+        );
+        assert_eq!(head(&journal)?, stable);
+        assert_eq!(journal.claim_prepared(generation, &proposal)?, Some(true));
+        fs::remove_dir(&child_tree).map_err(io_error)?;
+
+        assert!(journal.settle_unstarted(&repo, generation, &proposal)?);
+        let settled = head(&journal)?;
+        assert_eq!(settled.revision, stable.revision + 1);
+        assert!(!journal.settle_unstarted(&repo, generation, &proposal)?);
+        assert_eq!(head(&journal)?, settled);
+        assert!(!child_tree.try_exists().map_err(io_error)?);
+        assert_eq!(repo.next_checkout_number()?, cursor);
+        assert_eq!(repo.run(LIST)?, registration);
+        assert_eq!(repo.run(REFS)?, original_refs);
+        assert_eq!(index(&root, "tree-1")?, first_index);
+        assert_eq!(
+            fs::read(root.join("tree-1/left")).map_err(io_error)?,
+            first_bytes
+        );
+        drop(journal);
+
+        let journal = Journal::open(&repo, &anchor)?;
+        assert!(!journal.settle_unstarted(&repo, generation, &proposal)?);
+        assert_eq!(head(&journal)?, settled);
+        let mut next_lab = Lab::new(&mut repo)?;
+        let next = journal.claim_new(&mut next_lab, independent(&base))?;
+        assert!(next.generation > generation);
+        assert_eq!(next_lab.leases.held(next)?.dir, child_tree);
+        let next_ticket = journal
+            .registered_ticket(next.generation, &proposal)?
+            .ok_or("new claim ticket was not registered")?;
+        let claimed = head(&journal)?;
+        assert_eq!(claimed.revision, settled.revision + 3);
+        assert!(!journal.settle_unstarted(next_lab.repo, generation, &proposal)?);
+        assert!(
+            journal
+                .settle_unstarted(next_lab.repo, next.generation, &proposal)
+                .is_err()
+        );
+        assert!(!matches!(
+            journal.registered_ticket(generation, &proposal),
+            Ok(Some(_))
+        ));
+        assert!(journal.claim_generation(&proposal).is_err());
+        assert_eq!(
+            journal.registered_ticket(next.generation, &proposal)?,
+            Some(next_ticket)
+        );
+        assert_eq!(head(&journal)?, claimed);
+        assert_eq!(next_lab.repo.run(REFS)?, original_refs);
+        assert_eq!(index(&root, "tree-1")?, first_index);
+        assert_eq!(
+            fs::read(root.join("tree-1/left")).map_err(io_error)?,
+            first_bytes
+        );
+        next_lab.repo.unchanged(&root.join("tree-1"), &base)?;
+        return Ok(());
+    }
 
     if stage != "written" {
         let child_tree = root.join("tree-2");

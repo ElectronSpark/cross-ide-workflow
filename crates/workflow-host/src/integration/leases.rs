@@ -448,6 +448,12 @@ pub(super) fn exercise(repo: &mut Repository, branch: &str) -> Check<()> {
                 .is_none(),
         "original lease generation could not be recovered",
     )?;
+    require(
+        journal
+            .settle_unstarted(next_lab.repo, renewed.generation, &replacement())
+            .is_err(),
+        "registered lease could be settled as unstarted",
+    )?;
     let next = journal.replace_once(&mut next_lab, &ticket, 1, &renewed_stopped, replacement())?;
     let inspection::journal::ReplacementStatus::Recorded(next_ticket) =
         journal.replacement_status(&ticket, 1)?
