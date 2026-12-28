@@ -462,7 +462,17 @@ pub(super) fn exercise(repo: &mut Repository, branch: &str) -> Check<()> {
     )?;
     blocked(next_lab.revoke(first), "invalid holder")?;
     blocked(next_lab.release(first, 1, true), "invalid holder")?;
+    require(
+        journal.replacement_site(next_lab.repo, &ticket, 1)?
+            == inspection::journal::ReplacementSite::RegisteredAtBase,
+        "replacement checkout was not observed at its planned base",
+    )?;
     next_lab.write(next, 1, edit(&before, b"8\n"))?;
+    require(
+        journal.replacement_site(next_lab.repo, &ticket, 1)?
+            == inspection::journal::ReplacementSite::Retain,
+        "replacement checkout changes were not preserved",
+    )?;
     next_lab.release(next, 1, true)?;
     let registration = next_lab.repo.run(&["worktree", "list", "--porcelain"])?;
     let Lab { repo, .. } = next_lab;

@@ -15,7 +15,7 @@ use workflow_store::SqliteLedger;
 #[cfg(test)]
 mod process;
 mod replacement;
-pub(in crate::integration::leases) use replacement::ReplacementStatus;
+pub(in crate::integration::leases) use replacement::{ReplacementSite, ReplacementStatus};
 
 const PROJECT: &str = "private-s717";
 const DIRECTORY: &str = "lease-journal";
@@ -227,6 +227,14 @@ impl State {
         })
     }
 
+    fn slot_taken(&self, tree: usize) -> bool {
+        self.rows.iter().any(|row| row.ticket.tree == tree)
+            || self
+                .replacements
+                .values()
+                .any(|intent| intent.planned_tree == Some(tree))
+    }
+
     fn row(&mut self, ticket: &Ticket) -> Result<&mut Entry, Error> {
         self.rows
             .iter_mut()
@@ -321,7 +329,11 @@ impl Journal {
         )?;
         let parts = u8::from(claim.parts.contains(&Part::Left))
             | (u8::from(claim.parts.contains(&Part::Right)) << 1);
+        let tree = lab.repo.next_checkout_number()?;
         self.transact(|_, state| {
+            if state.slot_taken(tree) {
+                return Err(Error::InvalidData);
+            }
             for row in &state.rows {
                 let original = &row.snapshot.allocation;
                 if state.replacements.contains_key(&row.ticket.tree)
@@ -367,7 +379,7 @@ impl Journal {
                 }
                 return Ok(ticket);
             }
-            if state.rows.len() == MAX_TREES {
+            if state.rows.len() == MAX_TREES || state.slot_taken(ticket.tree) {
                 return Err(Error::InvalidData);
             }
             if state.rows.iter().any(|row| {

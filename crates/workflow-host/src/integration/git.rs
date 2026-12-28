@@ -269,13 +269,19 @@ impl Repository {
         Ok(blob.stdout)
     }
 
+    pub(super) fn next_checkout_number(&self) -> Check<usize> {
+        self.next
+            .checked_add(1)
+            .ok_or_else(|| "fixture worktree sequence exhausted".into())
+    }
+
     pub(super) fn checkout(&mut self, base: &str) -> Check<PathBuf> {
         #[cfg(test)]
         if self.borrowed_root.is_some() {
             require(self.next == 1, "borrowed fixture permits one checkout")?;
             Self::check_child_checkout(&self.fixture_root().canonicalize().map_err(io)?)?;
         }
-        self.next += 1;
+        self.next = self.next_checkout_number()?;
         let dir = format!("../tree-{}", self.next);
         self.run(&["worktree", "add", "--detach", &dir, base])?;
         Ok(self.fixture_root().join(format!("tree-{}", self.next)))

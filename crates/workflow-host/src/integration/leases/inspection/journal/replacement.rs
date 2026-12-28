@@ -3,8 +3,10 @@ use super::super::super::{Claim, Holder, Instant, Part};
 use super::super::{Allocation, Check, allocation, freeze};
 use super::*;
 
+mod site;
 #[cfg(test)]
 mod tests;
+pub(in crate::integration::leases) use site::ReplacementSite;
 
 const REPLACEMENTS: &str = "lease-replacements";
 
@@ -23,6 +25,8 @@ pub(super) struct Replacement {
     job: u64,
     owner: u64,
     generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) planned_tree: Option<usize>,
     completed: Option<Ticket>,
 }
 
@@ -51,6 +55,7 @@ impl Replacement {
         }
         let mut replacements = BTreeMap::new();
         let mut assigned = BTreeSet::new();
+        let mut planned = BTreeSet::new();
         for (key, bytes) in stored {
             let intent: Self = decode(&bytes)?;
             let row = original(rows, &intent.ticket, intent.review_request)?;
@@ -65,6 +70,16 @@ impl Replacement {
                         .intent
                         .is_some_and(|i| i.generation == intent.generation)
                 })
+            {
+                return Err(Error::InvalidData);
+            }
+            if let Some(tree) = intent.planned_tree
+                && (tree <= old.tree
+                    || !planned.insert(tree)
+                    || match &intent.completed {
+                        Some(ticket) => ticket.tree != tree,
+                        None => rows.iter().any(|r| r.ticket.tree == tree),
+                    })
             {
                 return Err(Error::InvalidData);
             }
@@ -127,6 +142,39 @@ impl Journal {
                 },
             })
         })
+    }
+
+    pub(in crate::integration::leases) fn replacement_site(
+        &self,
+        repo: &Repository,
+        ticket: &Ticket,
+        review_request: u64,
+    ) -> Check<ReplacementSite> {
+        let read = || {
+            require(
+                root_id(repo.fixture_root())? == self.anchor.root,
+                "lease journal fixture changed",
+            )?;
+            self.transact(|_, state| {
+                let original = original(&state.rows, ticket, review_request)?;
+                let intent = state
+                    .replacements
+                    .get(&ticket.tree)
+                    .ok_or(Error::InvalidData)?;
+                Ok((original.snapshot.clone(), intent.clone()))
+            })
+        };
+        let (original, intent) = read()?;
+        let site = intent
+            .planned_tree
+            .map_or(ReplacementSite::Unknown, |tree| {
+                site::observe(repo, tree, &original.allocation.base)
+            });
+        require(
+            read()? == (original, intent),
+            "replacement record changed during observation",
+        )?;
+        Ok(site)
     }
 
     pub(in crate::integration::leases) fn replace_once(
@@ -197,12 +245,14 @@ impl Journal {
                 .map(|(row, _)| row)
             })
             .collect::<Check<Vec<_>>>()?;
+        let planned_tree = lab.repo.next_checkout_number()?;
         let mut intent = Replacement {
             ticket: ticket.clone(),
             review_request,
             job: claim.job,
             owner: claim.owner,
             generation,
+            planned_tree: Some(planned_tree),
             completed: None,
         };
         self.transact(|tx, mut state| {
@@ -211,6 +261,8 @@ impl Journal {
                 || row.finding != Some(Finding::CleanStopped)
                 || state.replacements.contains_key(&ticket.tree)
                 || state.rows.len() >= MAX_TREES
+                || planned_tree <= old.tree
+                || state.slot_taken(planned_tree)
                 || generation < state.meta.generation
                 || (generation == state.meta.generation
                     && !state
@@ -240,6 +292,10 @@ impl Journal {
             }
             Ok(())
         })?;
+        require(
+            lab.repo.next_checkout_number()? == planned_tree,
+            "replacement checkout number changed",
+        )?;
         let holder = lab.claim_checked(claim)?;
         #[cfg(all(test, any(unix, windows)))]
         super::process::replacement_checkpoint("tree");
@@ -257,6 +313,7 @@ impl Journal {
                     || state.replacements.get(&ticket.tree) != Some(&intent)
                     || state.meta.generation != generation
                     || state.rows.len() >= MAX_TREES
+                    || allocation.tree != planned_tree
                     || state.rows.iter().any(|r| r.ticket.tree == allocation.tree)
                     || !no_registered_overlap(&state, ticket, old)
                     || !same_scope(old, allocation)

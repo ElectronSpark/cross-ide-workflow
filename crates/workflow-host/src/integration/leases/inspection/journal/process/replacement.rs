@@ -1,5 +1,5 @@
 //! Parent witnesses for the three process exits during one replacement.
-use super::super::ReplacementStatus;
+use super::super::{ReplacementSite, ReplacementStatus};
 use super::*;
 use std::collections::BTreeMap;
 
@@ -179,6 +179,19 @@ fn crash_at(point: &str, has_tree: bool, recorded: bool) -> Check<()> {
     } else {
         None
     };
+    let expected = if has_tree {
+        ReplacementSite::RegisteredAtBase
+    } else {
+        ReplacementSite::Absent
+    };
+    assert_eq!(journal.replacement_site(&repo, &ticket, REQUEST)?, expected);
+    assert!(
+        journal
+            .replacement_site(&repo, &ticket, REQUEST + 1)
+            .is_err()
+    );
+    assert_eq!(head(&journal)?, stable);
+    assert_eq!(worktrees(&repo)?, crashed_registration);
     assert_eq!(journal.register(&snapshot)?, ticket);
     assert_eq!(journal.begin(&ticket, REQUEST)?, reviewed_generation);
     assert_eq!(

@@ -1,11 +1,12 @@
 //! Private Git and journal fixtures for clean, one-shot lease replacement.
 use super::super::super::{Finding, Snapshot, StopProof, freeze, stopped};
-use super::super::{Journal, Outcome, ReplacementStatus, Ticket};
+use super::super::{Journal, Outcome, ReplacementSite, ReplacementStatus, Ticket};
 use crate::integration::{
     git::Repository,
     leases::{Claim, Duration, Edit, Holder, Instant, Lab, Part},
 };
 use std::{fs, path::PathBuf};
+use workflow_application::Ledger;
 
 const MAIN: &str = "refs/heads/main";
 const OTHER: &str = "refs/heads/second";
@@ -80,6 +81,7 @@ fn clean_original_reopens_once_and_two_disjoint_replacements_can_write() {
         prepare(&mut old, &journal, claim(21, 22, OTHER, &base, Part::Right));
     let a_stop = review(&mut old, &journal, a, &a_ticket, 101);
     let b_stop = review(&mut old, &journal, b, &b_ticket, 102);
+    assert!(journal.replacement_site(old.repo, &a_ticket, 101).is_err());
     let a_original = fs::read(a_tree.join("left")).unwrap();
     let b_original = fs::read(b_tree.join("right")).unwrap();
     drop(old);
@@ -128,6 +130,36 @@ fn clean_original_reopens_once_and_two_disjoint_replacements_can_write() {
         ReplacementStatus::Recorded(_)
     ));
     let b_new_dir = current.leases.rows[&next_b.fence].dir.clone();
+    let site_watermark = journal.db.head().unwrap();
+    assert_eq!(
+        journal
+            .replacement_site(current.repo, &b_ticket, 102)
+            .unwrap(),
+        ReplacementSite::RegisteredAtBase
+    );
+
+    let root = current.repo.fixture_root();
+    let reverse = root
+        .join("source/.git/worktrees")
+        .join(b_new_dir.file_name().unwrap())
+        .join("gitdir");
+    let index = reverse.with_file_name("index");
+    let saved_index = fs::read(&index).unwrap();
+    let saved_reverse = fs::read(&reverse).unwrap();
+    fs::write(&reverse, b"missing-fixture-gitdir\n").unwrap();
+    let damaged = journal.replacement_site(current.repo, &b_ticket, 102);
+    assert_eq!(fs::read(&reverse).unwrap(), b"missing-fixture-gitdir\n");
+    fs::write(&reverse, saved_reverse).unwrap();
+    assert_eq!(damaged.unwrap(), ReplacementSite::Retain);
+
+    let moved = b_new_dir.with_file_name("retained-replacement");
+    fs::rename(&b_new_dir, &moved).unwrap();
+    let displaced = journal.replacement_site(current.repo, &b_ticket, 102);
+    assert_eq!(fs::read(moved.join("right")).unwrap(), b_original);
+    fs::rename(&moved, &b_new_dir).unwrap();
+    assert_eq!(displaced.unwrap(), ReplacementSite::Retain);
+    assert_eq!(fs::read(index).unwrap(), saved_index);
+    assert_eq!(journal.db.head().unwrap(), site_watermark);
     assert_ne!(b_new_dir, b_tree);
     assert!(
         current
@@ -138,6 +170,12 @@ fn clean_original_reopens_once_and_two_disjoint_replacements_can_write() {
         .write(next_b, 401, edit(Part::Right, &b_original, b"5\n"))
         .unwrap();
     assert_eq!(fs::read(b_new_dir.join("right")).unwrap(), b"5\n");
+    assert_eq!(
+        journal
+            .replacement_site(current.repo, &b_ticket, 102)
+            .unwrap(),
+        ReplacementSite::Retain
+    );
     assert_eq!(fs::read(a_new_dir.join("left")).unwrap(), b"7\n");
     current.repo.unchanged(&a_tree, &base).unwrap();
     current.repo.unchanged(&b_tree, &base).unwrap();
@@ -209,6 +247,7 @@ fn invalid_replacement_never_records_an_intent_or_overwrites_local_changes() {
         tree: a_ticket.tree + 100,
         ..a_ticket.clone()
     };
+    assert!(journal.replacement_site(current.repo, &wrong, 101).is_err());
     let mut expanded = good();
     expanded.parts.insert(Part::Right);
     let mut expired = good();
@@ -352,6 +391,13 @@ fn checkout_failure_leaves_one_intent_and_cannot_reissue_after_reopen() {
         ReplacementStatus::Pending
     );
     let pending = journal.db.head().unwrap();
+    assert_eq!(
+        journal
+            .replacement_site(current.repo, &ticket, 101)
+            .unwrap(),
+        ReplacementSite::Retain
+    );
+    assert_eq!(journal.db.head().unwrap(), pending);
     assert!(pending.revision > before.revision);
     assert_eq!(registered(current.repo), trees);
     assert!(current.leases.rows.is_empty());
@@ -377,6 +423,58 @@ fn checkout_failure_leaves_one_intent_and_cannot_reissue_after_reopen() {
     assert_eq!(journal.db.head().unwrap(), pending);
     assert_eq!(registered(reopened.repo), trees);
     assert!(reopened.leases.rows.is_empty());
+    drop(reopened);
+
+    // Rewrite only this fixture using the historical wire format, then cold-open.
+    let key = ticket.tree.to_string();
+    let intent = journal
+        .transact(|_, state| Ok(state.replacements[&ticket.tree].clone()))
+        .unwrap();
+    assert_eq!(intent.planned_tree, Some(2));
+    let replace_fixture_record = |journal: &Journal, planned_tree| {
+        let mut record = intent.clone();
+        record.planned_tree = planned_tree;
+        let bytes = super::encode(&record).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json.get("planned_tree").is_some(), planned_tree.is_some());
+        journal
+            .db
+            .transact(|tx| tx.put(super::REPLACEMENTS, &key, bytes))
+            .unwrap();
+    };
+    replace_fixture_record(&journal, None);
+    drop(journal);
+
+    let journal = Journal::open(&repo, &anchor).unwrap();
+    let legacy_head = journal.db.head().unwrap();
+    assert_eq!(
+        journal.replacement_status(&ticket, 101).unwrap(),
+        ReplacementStatus::Pending
+    );
+    assert_eq!(
+        journal.replacement_site(&repo, &ticket, 101).unwrap(),
+        ReplacementSite::Unknown
+    );
+    assert_eq!(journal.db.head().unwrap(), legacy_head);
+    assert_eq!(registered(&repo), trees);
+    assert_eq!(
+        fs::read(obstruction.join("keep")).unwrap(),
+        b"fixture obstruction"
+    );
+
+    // A new-format pending intent may not claim an already registered slot.
+    replace_fixture_record(&journal, Some(ticket.tree));
+    let corrupt_head = journal.db.head().unwrap();
+    assert!(journal.replacement_status(&ticket, 101).is_err());
+    assert!(journal.replacement_site(&repo, &ticket, 101).is_err());
+    assert_eq!(journal.db.head().unwrap(), corrupt_head);
+    drop(journal);
+    assert!(Journal::open(&repo, &anchor).is_err());
+    assert_eq!(registered(&repo), trees);
+    assert_eq!(
+        fs::read(obstruction.join("keep")).unwrap(),
+        b"fixture obstruction"
+    );
 }
 
 #[test]
