@@ -250,8 +250,8 @@ def main():
 
             material = reports(git_root, engine)
             for label in ('different', 'matched', 'no-report'):
-                directory = root / label
-                directory.mkdir()
+                directory = root / label / 'receipt'
+                directory.mkdir(parents=True)
                 def scenario(p):
                     exercise(p, *material, engine, digests[1], directory,
                              divergent=label == 'different', version=args.expected_version,

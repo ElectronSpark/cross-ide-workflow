@@ -463,7 +463,8 @@ def replay_phases(checks, programs, version):
               markers=('PASS Pilot replay: isolated revision, divergence, restart and no dispatch',),
               exact_markers=True, timeout=600),
         Phase('s720-resume', (*python, checks / REPLAY_SCRIPTS[2], *common), inputs,
-              markers=('PASS Pilot replay receipt: lost final read, cold history and no rerun',),
+              markers=('PASS Pilot replay receipt: lost final read, cold history and no rerun',
+                       'PASS S7.20f replay intent: replaced and sibling directories cannot rerun'),
               exact_markers=True, timeout=600),
     )
     if 'previous_report' in programs:

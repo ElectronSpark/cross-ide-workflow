@@ -241,8 +241,72 @@ def exercise(p, source, repo, good, failed, revised, engine, digest, directory, 
         forbidden_worker.assert_not_called()
     assert receipt_bytes(directory) == saved
 
-    replaceable = directory.parent / 'replaceable'
-    displaced = directory.parent / 'displaced'
+    intent = receipts.intent_path(directory, fields)
+    original_intent = intent.read_bytes()
+    sibling = directory.with_name('sibling-receipt')
+    sibling.mkdir()
+    renamed = directory.with_name('renamed-original')
+    with patch.object(receipts, 'run_worker', side_effect=AssertionError('duplicate replay')) as worker:
+        directory.rename(renamed)
+        directory.mkdir()
+        try:
+            expect_failure(resume)
+            expect_failure(lambda: resume(location=sibling))
+            expect_failure(lambda: recover(location=renamed))
+            assert not any(directory.iterdir()) and not any(sibling.iterdir())
+            assert receipt_bytes(renamed) == saved and intent.read_bytes() == original_intent
+        finally:
+            directory.rmdir()
+            renamed.rename(directory)
+        moved_intent = intent.with_name('retained-intent')
+        intent.rename(moved_intent)
+        try:
+            expect_failure(recover)
+            expect_failure(resume)
+            assert not intent.exists() and moved_intent.read_bytes() == original_intent
+        finally:
+            moved_intent.rename(intent)
+
+        query_calls.clear()
+        def drift_intent_on_final(message):
+            result = query(message)
+            if len(query_calls) == 2:
+                intent.write_bytes(b'{damaged intent')
+            return result
+
+        try:
+            expect_failure(lambda: recover(callback=drift_intent_on_final))
+            assert query_calls == [query_frame, query_frame]
+            assert intent.read_bytes() == b'{damaged intent'
+        finally:
+            intent.write_bytes(original_intent)
+        assert recover() == result and receipt_bytes(directory) == saved
+        worker.assert_not_called()
+
+    legacy = directory.parent.parent / 'legacy-parent' / 'receipt'
+    legacy.mkdir(parents=True)
+    legacy_binding = dict(read_json(saved[receipts.RESERVATION])['binding'])
+    legacy_binding.pop('parent')
+    legacy_binding.update(receipts.locations(repo, legacy))
+    (legacy / receipts.LOCK).write_bytes(b'')
+    receipts.persist(legacy / receipts.RESERVATION, 'reservation', legacy_binding)
+    receipts.persist(legacy / receipts.OUTCOME, 'outcome', legacy_binding,
+                     observed_sha256=fields['next_sha256'])
+    original_legacy = receipt_bytes(legacy)
+    legacy_sibling = legacy.with_name('sibling-receipt')
+    legacy_sibling.mkdir()
+    with patch.object(receipts, 'run_worker', side_effect=AssertionError('legacy history cannot rerun')) as worker:
+        expect_failure(lambda: resume(location=legacy_sibling))
+        assert not any(legacy_sibling.iterdir())
+        assert recover(location=legacy) == result
+        assert resume(location=legacy) == result
+        worker.assert_not_called()
+    assert receipt_bytes(legacy) == original_legacy and set(legacy.parent.iterdir()) == {legacy, legacy_sibling}
+
+    replaceable_parent = directory.parent.parent / 'replaceable-parent'
+    replaceable_parent.mkdir()
+    replaceable = replaceable_parent / 'replaceable'
+    displaced = replaceable_parent / 'displaced'
     replaceable.mkdir()
 
     def replace_on_first_read(message):
@@ -255,8 +319,8 @@ def exercise(p, source, repo, good, failed, revised, engine, digest, directory, 
         expect_failure(lambda: resume(callback=replace_on_first_read, location=replaceable))
     assert displaced.is_dir() and not any(displaced.iterdir()) and not any(replaceable.iterdir())
 
-    abandoned = directory.parent / 'interrupted-worker'
-    abandoned.mkdir()
+    abandoned = directory.parent.parent / 'abandoned-parent' / 'interrupted-worker'
+    abandoned.mkdir(parents=True)
     with patch.object(receipts, 'run_worker', side_effect=OSError('fixture interrupts worker')) as broken_worker:
         expect_failure(lambda: resume(location=abandoned), OSError)
         broken_worker.assert_called_once()
@@ -363,8 +427,8 @@ def main():
             root = Path(temporary).resolve()
             git_root = root / 'git'
             git_root.mkdir()
-            directory = root / 'receipt'
-            directory.mkdir()
+            directory = root / 'receipt-parent' / 'receipt'
+            directory.mkdir(parents=True)
             source, repo, good, failed, revised = reports(git_root, engine)
             with isolated(exe, fixture, 'pilot', digests[0]) as (p, _):
                 assert p.status()['version'] == args.expected_version
@@ -372,8 +436,8 @@ def main():
                          directory, args.expected_version, digests[0])
                 p.action('stop')
                 assert p.p.wait(15) == 0
-            divergent_directory = root / 'divergent'
-            divergent_directory.mkdir()
+            divergent_directory = root / 'divergent-parent' / 'divergent'
+            divergent_directory.mkdir(parents=True)
             with isolated(exe, fixture, 'pilot', digests[0]) as (p, _):
                 assert p.status()['version'] == args.expected_version
                 divergent_history(p, source, repo, good, failed, revised, engine, digests[1],
@@ -391,6 +455,7 @@ def main():
         print(f'Pilot replay resume failed at line {line}', file=sys.stderr)
         return 1
     print('PASS Pilot replay receipt: lost final read, cold history and no rerun')
+    print('PASS S7.20f replay intent: replaced and sibling directories cannot rerun')
     return 0
 
 

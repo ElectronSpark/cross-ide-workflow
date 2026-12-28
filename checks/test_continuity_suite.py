@@ -113,7 +113,10 @@ class ContinuitySuite(unittest.TestCase):
             's722-relay': [
                 'PASS S7.22d replay relay: different confirmed, matched pending, restart without resend',
             ],
-            's720-resume': ['PASS Pilot replay receipt: lost final read, cold history and no rerun'],
+            's720-resume': [
+                'PASS Pilot replay receipt: lost final read, cold history and no rerun',
+                'PASS S7.20f replay intent: replaced and sibling directories cannot rerun',
+            ],
             's718-parallel': [
                 'S7.18b 通过 · 同岗双故障分别查效，原查无未重发，两池分步恢复，无派发',
                 'S7.18b 双票通过 · 原票独立，新版本逐案复验与批量查效，无派发',
@@ -997,6 +1000,29 @@ class ContinuitySuite(unittest.TestCase):
         self.assertEqual(tuple(phase.name for phase in self.commands), REPLAY[:2])
         self.assertTrue(summary['phases'][-1]['evidence_ok'])
         self.assertFalse(summary['phases'][-1]['exit_ok'])
+
+    def test_replay_resume_requires_both_success_lines_in_order(self):
+        for defect in ('missing-intent', 'reversed', 'repeated-intent'):
+            with self.subTest(defect=defect):
+                self.commands.clear()
+
+                def alter(phase, stdout, stderr):
+                    if phase.name != 's720-resume':
+                        return stdout, stderr
+                    first, second = stdout.splitlines(keepends=True)
+                    if defect == 'missing-intent':
+                        return first, stderr
+                    if defect == 'reversed':
+                        return second + first, stderr
+                    return stdout + second, stderr
+
+                self.alter = alter
+                result, output, _ = self.cli('--suite', 'replay')
+                self.assertEqual(result, 1)
+                phases = json.loads(output)['phases']
+                self.assertEqual([item['phase'] for item in phases], list(REPLAY))
+                self.assertEqual([item['phase'] for item in phases if not item['passed']], ['s720-resume'])
+                self.assertFalse(phases[-1]['evidence_ok'])
 
     def test_replay_rejects_candidate_drift_even_with_valid_packet_evidence(self):
         def drift(phase, stdout, stderr):

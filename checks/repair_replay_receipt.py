@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import stat
+from tempfile import gettempdir
 
 from batch_git import atomic_json, digest64, exclusive, git, physical, read_json, read_regular, require, sha
 from repair_handoff import _same
@@ -104,6 +105,29 @@ def recover(repo, failed, revised, *, issue, query, engine, engine_sha256, direc
                     engine_sha256=engine_sha256, directory=directory, history_only=True)
 
 
+def intent_path(directory, fields):
+    return directory.parent / f'replay-{sha(canonical(fields))}.intent'
+
+
+def _intent_context(repo, directory, identity):
+    parent = _local(directory.parent, stat.S_ISDIR)
+    temporary = Path(gettempdir()).resolve(strict=True)
+    require(parent != temporary and parent.is_relative_to(temporary),
+            'replay requires a dedicated isolated temporary parent')
+    require(locations(repo, directory) == identity, 'replay receipt directory identity changed')
+    return directory_identity(parent)
+
+
+def _fresh_parent(directory):
+    relay = directory.with_name(directory.name + '.relay')
+    names = entries(directory.parent)
+    require(names in ({directory.name}, {directory.name, relay.name}) and not entries(directory),
+            'new replay requires a dedicated empty receipt directory')
+    if relay.name in names:
+        _local(relay, stat.S_ISDIR)
+        require(not entries(relay), 'new replay requires an empty relay directory')
+
+
 def _receipt(repo, failed, revised, *, issue, query, engine, engine_sha256, directory, history_only):
     require(callable(query), 'verification query required')
     failed, revised = deepcopy(failed), deepcopy(revised)
@@ -118,6 +142,47 @@ def _receipt(repo, failed, revised, *, issue, query, engine, engine_sha256, dire
     require(original_entries in allowed, 'replay receipt is incomplete or has unknown files')
     lock_path = directory / LOCK
     initial_lock = lock_identity(lock_path) if original_entries else None
+    intent = intent_path(directory, fields)
+    if original_entries:
+        reservation = read_json(read_regular(directory / RESERVATION, limit=8192))
+        stored_binding = reservation.get('binding') if type(reservation) is dict else None
+        require(type(stored_binding) is dict, 'invalid replay reservation binding')
+        guarded = 'parent' in stored_binding
+    else:
+        guarded = True
+    if guarded:
+        binding['parent'] = _intent_context(repo, directory, identity)
+
+    intent_identity = None
+
+    def check_intent():
+        nonlocal intent_identity
+        if guarded:
+            require(_intent_context(repo, directory, identity) == binding['parent'],
+                    'replay intent parent identity changed')
+            try:
+                info = physical(intent, stat.S_ISREG)
+                observed_identity = (info.st_dev, info.st_ino)
+                require(info.st_ino != 0 and (intent_identity is None or intent_identity == observed_identity),
+                        'replay intent file identity changed')
+                checked_record(intent, 'replay_intent', binding, {'version', 'kind', 'binding'})
+                after = physical(intent, stat.S_ISREG)
+                require((after.st_dev, after.st_ino) == observed_identity, 'replay intent file identity changed')
+                intent_identity = observed_identity
+            except FileNotFoundError:
+                raise ValueError('original replay intent is missing') from None
+        else:
+            require(not os.path.lexists(intent), 'legacy replay conflicts with a guarded intent')
+
+    def check_records(expected_entries, locked):
+        check_intent()
+        return checked_receipts(directory, expected_entries, locked, binding)
+
+    if original_entries:
+        original_observed = check_records(original_entries, initial_lock)
+    else:
+        require(not os.path.lexists(intent), 'original replay intent already exists')
+        _fresh_parent(directory)
 
     def read():
         envelope = dict(area='integration_query', body=dict(op='verification_packet', **fields))
@@ -126,43 +191,51 @@ def _receipt(repo, failed, revised, *, issue, query, engine, engine_sha256, dire
 
     read()
     validate_source(repo, expected)
-    fresh = False
-    if not original_entries:
-        require(locations(repo, directory) == identity and not entries(directory),
-                'replay directory changed before creating its lock')
+    fresh = not original_entries
+    if fresh:
+        require(_intent_context(repo, directory, identity) == binding['parent']
+                and not entries(directory) and not os.path.lexists(intent),
+                'replay directory or intent changed before reservation')
+        _fresh_parent(directory)
         try:
+            persist(intent, 'replay_intent', binding)
+            check_intent()
+            require(not entries(directory), 'replay directory changed before creating its lock')
             with lock_path.open('xb'):
-                fresh = True
+                pass
         except FileExistsError:
-            pass
+            raise ValueError('original replay reservation already exists') from None
     locked = lock_identity(lock_path)
     require(initial_lock is None or locked == initial_lock, 'replay lock changed')
-    lock = exclusive(lock_path, existing=True) if history_only else exclusive(lock_path)
+    lock = exclusive(lock_path, existing=True)
     with lock:
         require(locations(repo, directory) == identity, 'replay directory identity changed')
         require(lock_identity(lock_path) == locked, 'replay lock changed')
         state = entries(directory)
         final_entries = original_entries if history_only else COMPLETE
-        if fresh and state == {LOCK}:
+        if fresh:
+            require(state == {LOCK}, 'unexpected files in new replay receipt')
+            check_intent()
             persist(directory / RESERVATION, 'reservation', binding)
-            checked_receipts(directory, RESERVED, locked, binding)
+            check_records(RESERVED, locked)
             observed = run_worker(repo, spec, suite, engine, engine_sha256)
             require(digest64(observed), 'invalid independent replay digest')
             require(locations(repo, directory) == identity, 'replay directory identity changed')
-            checked_receipts(directory, RESERVED, locked, binding)
+            check_records(RESERVED, locked)
             persist(directory / OUTCOME, 'outcome', binding, observed_sha256=observed)
-            require(checked_receipts(directory, COMPLETE, locked, binding) == observed,
+            require(check_records(COMPLETE, locked) == observed,
                     'replay result changed after saving')
             source = 'fresh'
         else:
-            observed = checked_receipts(directory, final_entries, locked, binding)
+            observed = check_records(final_entries, locked)
+            require(observed == original_observed, 'replay result changed during initial query')
             source = 'history'
 
         read()
         require(locations(repo, directory) == identity, 'replay directory identity changed')
         validate_source(repo, expected)
         validate_engine(engine, engine_sha256)
-        require(checked_receipts(directory, final_entries, locked, binding) == observed,
+        require(check_records(final_entries, locked) == observed,
                 'replay result changed during final query')
         if observed is None:
             return dict(**fields, source='history', state='unresolved')
