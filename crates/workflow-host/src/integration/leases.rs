@@ -441,6 +441,10 @@ pub(super) fn exercise(repo: &mut Repository, branch: &str) -> Check<()> {
     )?;
     let mut next_lab = Lab::new(lab.repo)?;
     let replacement = || claim(branch, Part::Left);
+    require(
+        journal.claim_generation(&replacement())? == Some(renewed.generation),
+        "original lease generation could not be recovered",
+    )?;
     let next = journal.replace_once(&mut next_lab, &ticket, 1, &renewed_stopped, replacement())?;
     let inspection::journal::ReplacementStatus::Recorded(next_ticket) =
         journal.replacement_status(&ticket, 1)?

@@ -128,6 +128,14 @@ fn crash_at(point: &str, has_tree: bool, recorded: bool) -> Check<()> {
         before.revision + if recorded { 2 } else { 1 }
     );
     let crash_status = journal.replacement_status(&ticket, REQUEST)?;
+    let original_claim = claim(1, 2, ORIGINAL, &base, Part::Left);
+    let other_claim = || claim(8, 9, OTHER, &base, Part::Right);
+    assert!(journal.claim_generation(&original_claim).is_err());
+    assert_eq!(
+        journal.registered_ticket(holder.generation, &original_claim)?,
+        Some(ticket.clone())
+    );
+    assert_eq!(journal.claim_generation(&other_claim())?, None);
     if recorded {
         let ReplacementStatus::Recorded(new_ticket) = &crash_status else {
             panic!("replacement registration was not durable");
@@ -264,12 +272,17 @@ fn crash_at(point: &str, has_tree: bool, recorded: bool) -> Check<()> {
     assert!(current.leases.rows.is_empty());
 
     assert_eq!(current.repo.next_checkout_number()?, 2);
-    let other = journal.claim_new(&mut current, claim(8, 9, OTHER, &base, Part::Right))?;
+    let other = journal.claim_new(&mut current, other_claim())?;
     let custody = head(&journal)?;
     assert_eq!(custody.revision, stable.revision + 2);
     let other_snapshot = freeze(&current, other)?;
     let other_ticket = journal.register(&other_snapshot)?;
     assert_eq!(other_ticket.tree, 3);
+    assert_eq!(
+        journal.claim_generation(&other_claim())?,
+        Some(other.generation)
+    );
+    assert!(journal.claim_generation(&original_claim).is_err());
     assert_eq!(head(&journal)?, custody);
     assert_eq!(current.repo.next_checkout_number()?, 4);
     assert_eq!(current.leases.held(other)?.dir, independent);

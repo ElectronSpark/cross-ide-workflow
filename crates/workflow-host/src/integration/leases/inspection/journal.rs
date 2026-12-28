@@ -575,15 +575,23 @@ impl Journal {
         self.transact(|tx, mut state| state.register_snapshot(tx, &self.anchor, snapshot))
     }
 
-    /// Match exactly one historical allocation. The write deadline is irrelevant.
     fn lookup_claim(
         &self,
         generation: u64,
         claim: &Claim<'_>,
     ) -> super::Check<Option<ClaimRecord>> {
+        self.find_claim(Some(generation), claim)
+    }
+
+    /// Match exactly one historical allocation. The write deadline is irrelevant.
+    fn find_claim(
+        &self,
+        generation: Option<u64>,
+        claim: &Claim<'_>,
+    ) -> super::Check<Option<ClaimRecord>> {
         let parts = requested_parts(claim);
         require(
-            generation != 0
+            generation != Some(0)
                 && claim.job != 0
                 && claim.owner != 0
                 && parts != 0
@@ -594,7 +602,8 @@ impl Journal {
         )?;
         self.transact(|_, state| {
             let matches = |epoch, job, branch: &str| {
-                epoch == generation && (job == claim.job || branch == claim.branch)
+                generation.is_none_or(|value| epoch == value)
+                    && (job == claim.job || branch == claim.branch)
             };
             let exact = |job, owner, branch: &str, base: &str, mask| {
                 job == claim.job
@@ -638,13 +647,30 @@ impl Journal {
             }
             if let Some(row) = row {
                 let a = &row.snapshot.allocation;
-                if !exact(a.job, a.owner, &a.branch, &a.base, a.parts) {
+                if !exact(a.job, a.owner, &a.branch, &a.base, a.parts)
+                    || (generation.is_none()
+                        && state
+                            .replacements
+                            .get(&row.ticket.tree)
+                            .is_some_and(replacement::Replacement::pending))
+                {
                     return Err(Error::InvalidData);
                 }
                 return Ok(Some(ClaimRecord::Registered(Box::new(row))));
             }
             Ok(None)
         })
+    }
+
+    /// Locate the unique generation of an original claim after a lost response.
+    pub(in crate::integration::leases) fn claim_generation(
+        &self,
+        claim: &Claim<'_>,
+    ) -> super::Check<Option<u64>> {
+        Ok(self.find_claim(None, claim)?.map(|record| match record {
+            ClaimRecord::Pending { intent, .. } => intent.generation,
+            ClaimRecord::Registered(row) => row.snapshot.allocation.generation,
+        }))
     }
 
     pub(in crate::integration::leases) fn registered_ticket(

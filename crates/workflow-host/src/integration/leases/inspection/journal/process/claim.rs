@@ -24,9 +24,9 @@ thread_local! {
     static STAGE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
 }
 
-pub(super) fn checkpoint(stage: &str, generation: u64) {
+pub(super) fn checkpoint(stage: &str, _generation: u64) {
     if STAGE.with(|selected| selected.get() == Some(stage)) {
-        if announce(format_args!("{stage}:{generation}")).is_ok() {
+        if announce(stage).is_ok() {
             thread::sleep(Duration::from_secs(45));
         }
         std::process::exit(1);
@@ -82,8 +82,7 @@ pub(super) fn run_child(root: &Path) -> Check<()> {
         },
     )?;
     assert_eq!(lab.repo.blob(&commit, "right")?, WRITTEN);
-    // Only the generation crosses the process boundary, never a Holder or Ticket.
-    announce(holder.generation)?;
+    announce("written")?;
     thread::sleep(Duration::from_secs(45));
     drop(journal);
     Err("fixture parent did not interrupt the claim child".into())
@@ -134,17 +133,7 @@ fn claim_crash(stage: &str) -> Check<()> {
     let mut input = child.0.stdin.take().ok_or("missing fixture claim pipe")?;
     serde_json::to_writer(&mut input, &packet).map_err(|_| "cannot send fixture claim packet")?;
     drop(input);
-    let signal = child.ready()?;
-    let generation: u64 = if stage == "written" {
-        signal.as_str()
-    } else {
-        let (point, value) = signal.split_once(':').ok_or("missing claim crash point")?;
-        assert_eq!(point, stage);
-        value
-    }
-    .parse()
-    .map_err(|_| "invalid claim generation")?;
-    assert!(generation > initial.generation);
+    assert_eq!(child.ready()?, stage);
     assert!(Journal::open(&repo, &anchor).is_err());
     child.interrupt()?;
 
@@ -154,6 +143,31 @@ fn claim_crash(stage: &str) -> Check<()> {
         stable.revision,
         waterline.revision + if stage == "written" { 2 } else { 1 }
     );
+    let proposal = independent(&base);
+    let generation = journal
+        .claim_generation(&proposal)?
+        .ok_or("claim generation was lost")?;
+    assert!(generation > initial.generation);
+    let mut wrong = independent(&base);
+    wrong.owner += 1;
+    assert!(journal.claim_generation(&wrong).is_err());
+    let mut wrong_part = independent(&base);
+    wrong_part.parts = [Part::Left].into();
+    assert!(journal.claim_generation(&wrong_part).is_err());
+    let mut wrong_job = independent(&base);
+    wrong_job.job = 7;
+    assert!(journal.claim_generation(&wrong_job).is_err());
+    let mut wrong_branch = independent(&base);
+    wrong_branch.branch = LATER;
+    assert!(journal.claim_generation(&wrong_branch).is_err());
+    let mut absent = independent(&base);
+    absent.job = 7;
+    absent.branch = LATER;
+    assert_eq!(journal.claim_generation(&absent)?, None);
+    assert!(journal.registered_ticket(0, &proposal).is_err());
+    assert!(journal.claim_site(&repo, 0, &proposal).is_err());
+    assert_eq!(head(&journal)?, stable);
+
     if stage != "written" {
         let child_tree = root.join("tree-2");
         let has_tree = stage == "checkout";
@@ -163,7 +177,6 @@ fn claim_crash(stage: &str) -> Check<()> {
         if has_tree {
             repo.unchanged(&child_tree, &base)?;
         }
-        let proposal = independent(&base);
         assert!(journal.registered_ticket(generation, &proposal).is_err());
         assert_eq!(
             journal.claim_site(&repo, generation, &proposal)?,
@@ -241,7 +254,6 @@ fn claim_crash(stage: &str) -> Check<()> {
         WRITTEN
     );
 
-    let proposal = independent(&base);
     assert_eq!(
         journal.claim_site(&repo, generation, &proposal)?,
         Some(ReplacementSite::Retain)
@@ -294,6 +306,35 @@ fn claim_crash(stage: &str) -> Check<()> {
     assert!(later.leases.rows.is_empty());
     assert_eq!(later.repo.next_checkout_number()?, cursor);
     assert_eq!(head(&journal)?, begun);
+    legacy_generation_ambiguity()
+}
+
+fn legacy_generation_ambiguity() -> Check<()> {
+    let mut repo = Repository::new(INDEPENDENT)?;
+    let base = repo.oid(INDEPENDENT)?;
+    let mut first = Lab::new(&mut repo)?;
+    let first_holder = first.claim(independent(&base))?;
+    let first_snapshot = freeze(&first, first_holder)?;
+    drop(first);
+    let mut second = Lab::new(&mut repo)?;
+    let second_holder = second.claim(independent(&base))?;
+    let second_snapshot = freeze(&second, second_holder)?;
+    assert_ne!(first_holder.generation, second_holder.generation);
+    let (journal, _) = Journal::create(second.repo)?;
+    let first_ticket = journal.register(&first_snapshot)?;
+    let second_ticket = journal.register(&second_snapshot)?;
+    let stable = head(&journal)?;
+    let proposal = independent(&base);
+    assert!(journal.claim_generation(&proposal).is_err());
+    assert_eq!(
+        journal.registered_ticket(first_holder.generation, &proposal)?,
+        Some(first_ticket)
+    );
+    assert_eq!(
+        journal.registered_ticket(second_holder.generation, &proposal)?,
+        Some(second_ticket)
+    );
+    assert_eq!(head(&journal)?, stable);
     Ok(())
 }
 
