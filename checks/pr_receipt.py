@@ -314,7 +314,7 @@ def confirm(directory, instance, original, *, query, send):
 
 
 @contextmanager
-def existing_checkpoint(directory, instance):
+def _checkpoint_reader(directory, instance):
     require(type(instance) is str and re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', instance)
             is not None, 'invalid Pilot identifier')
     root = workspace(directory)
@@ -322,7 +322,16 @@ def existing_checkpoint(directory, instance):
     fingerprint = sha256(instance.encode('ascii')).hexdigest()
     require(physical(root / LOCK, stat.S_ISREG, optional=True), 'no original PR checkpoint')
     with exclusive(root / LOCK, existing=True) as lock:
-        yield path, load(path, lock, fingerprint, initialize=False)
+        def read():
+            return load(path, lock, fingerprint, initialize=False)
+
+        yield path, read
+
+
+@contextmanager
+def existing_checkpoint(directory, instance):
+    with _checkpoint_reader(directory, instance) as (path, read):
+        yield path, read()
 
 
 def disposition(rows):
