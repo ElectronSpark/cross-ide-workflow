@@ -1,6 +1,7 @@
 //! Discovery and verification never mint usage rights.
 use super::*;
 mod delegate;
+pub(in crate::bootstrap) use delegate::repair_assignments;
 
 fn repair_key(pool: &str, generation: u64, incident: u64) -> String {
     format!("{pool}/{generation}/{incident}")

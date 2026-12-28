@@ -27,6 +27,30 @@ impl Handoff {
         .then_some(handoff)
     }
 
+    fn current(incident: &Incident, scope: [u64; 3]) -> Option<Self> {
+        Self::last(incident).filter(|handoff| handoff.scope == scope && handoff.grant != 0)
+    }
+
+    fn permits_submit(&self, incident: &Incident, actor: u64, epoch: &str, at: u64) -> bool {
+        self.active_at(epoch, at)
+            && actor == self.worker_binding.0
+            && actor != self.verifier_binding.0
+            && !incident.worked_by(self.verifier_binding.0)
+    }
+
+    fn current_verifier(
+        &self,
+        tx: &dyn Tx,
+        actor: u64,
+        epoch: &str,
+    ) -> Result<Option<team::Reviewer>, Error> {
+        let worker = team::reviewer(tx, actor, epoch)?;
+        let verifier = team::reviewer(tx, self.verifier_binding.0, epoch)?;
+        Ok((worker.matches(Some(self.worker_binding))
+            && verifier.matches(Some(self.verifier_binding)))
+        .then_some(verifier))
+    }
+
     fn active_at(&self, epoch: &str, at: u64) -> bool {
         self.epoch == epoch
             && self.time <= at
@@ -35,7 +59,46 @@ impl Handoff {
     }
 }
 
+pub(in crate::bootstrap) fn repair_assignments(
+    tx: &dyn Tx,
+    s: &Office,
+    actor: u64,
+    epoch: &str,
+) -> Result<Vec<Value>, Error> {
+    let mut rows = Vec::new();
+    if !s.items.is_empty() || s.paused {
+        return Ok(rows);
+    }
+    match workflow_application::control::check_global(tx) {
+        Ok(()) => {}
+        Err(Error::Stopped) => return Ok(rows),
+        Err(error) => return Err(error),
+    }
+    let center = Center::load(tx)?;
+    let at = now();
+    for incident in &center.incidents {
+        let Some((incident, _, scope)) = center.open_repair_scope(incident.id) else {
+            continue;
+        };
+        let Some(handoff) = Handoff::current(incident, scope) else {
+            continue;
+        };
+        if handoff.permits_submit(incident, actor, epoch, at)
+            && handoff.current_verifier(tx, actor, epoch)?.is_some()
+        {
+            let [id, generation, report] = scope;
+            rows.push(json!({"id":id,"generation":generation,"report":report,
+                "grant":handoff.grant,"verifier":handoff.verifier_binding.0,"until":handoff.until}));
+        }
+    }
+    Ok(rows)
+}
+
 impl Center {
+    fn open_repair_scope(&self, id: u64) -> Option<(&Incident, &Pool, [u64; 3])> {
+        self.watch_incident(id)
+            .filter(|(incident, _, _)| incident.state == "open")
+    }
     fn record_delegation(&mut self, id: u64, event: Value) -> R<()> {
         let incident = self
             .incidents
@@ -80,10 +143,7 @@ impl Center {
             }
             workflow_application::control::check_global(tx)?;
         }
-        let Some((incident, _, scope)) = self
-            .watch_incident(id)
-            .filter(|(incident, _, _)| incident.state == "open")
-        else {
+        let Some((incident, _, scope)) = self.open_repair_scope(id) else {
             return Ok(Err("须使用当前代离线逻辑池的原故障".into()));
         };
         let at = now();
@@ -123,8 +183,7 @@ impl Center {
                 .map(|()| json!({"id":id,"grant":grant,"worker":worker,"verifier":verifier})));
         }
 
-        let Some(handoff) = Handoff::last(incident).filter(|h| h.scope == scope && h.grant != 0)
-        else {
+        let Some(handoff) = Handoff::current(incident, scope) else {
             return Ok(Err("原故障没有当前处置授权".into()));
         };
         match action {
@@ -136,19 +195,10 @@ impl Center {
                 .map(|()| json!({"id":id,"grant":grant,"withdrawn":true}))),
             Change::SubmitRepair {
                 grant, evidence, ..
-            } if grant == handoff.grant
-                && handoff.active_at(epoch, at)
-                && actor == handoff.worker_binding.0
-                && actor != handoff.verifier_binding.0
-                && !incident.worked_by(handoff.verifier_binding.0) =>
-            {
-                let worker = team::reviewer(tx, actor, epoch)?;
-                let verifier = team::reviewer(tx, handoff.verifier_binding.0, epoch)?;
-                if !worker.matches(Some(handoff.worker_binding))
-                    || !verifier.matches(Some(handoff.verifier_binding))
-                {
+            } if grant == handoff.grant && handoff.permits_submit(incident, actor, epoch, at) => {
+                let Some(verifier) = handoff.current_verifier(tx, actor, epoch)? else {
                     return Ok(Err("处置或复验岗位已变更，请重新授权".into()));
-                }
+                };
                 let ticket = s.revision.checked_add(1).ok_or(Error::SequenceExhausted)?;
                 Ok(self.open_repair(id, ticket, evidence, &verifier, epoch, Some((actor, grant))))
             }

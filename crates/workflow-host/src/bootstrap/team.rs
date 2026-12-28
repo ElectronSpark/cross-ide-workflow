@@ -695,6 +695,12 @@ fn handle(
                 if !jobs.is_empty() {
                     data["repair_checks"] = json!(jobs);
                 }
+                if pilot && registry::is_independent_actor(actor) {
+                    let assignments = resource_center::repair_assignments(tx, &s, actor, epoch)?;
+                    if !assignments.is_empty() {
+                        data["repair_assignments"] = json!(assignments);
+                    }
+                }
                 Ok(Ok(data))
             })
             .map_err(err)?;

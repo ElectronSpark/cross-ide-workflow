@@ -8,7 +8,7 @@ mod discovery;
 mod maintenance;
 mod migration;
 pub(super) use maintenance::{assigned, withdraw_reviewer};
-pub(in crate::bootstrap) use maintenance::{watch_projection, watch_scope};
+pub(in crate::bootstrap) use maintenance::{repair_assignments, watch_projection, watch_scope};
 pub(super) use migration::preflight;
 mod fair;
 mod grants;
