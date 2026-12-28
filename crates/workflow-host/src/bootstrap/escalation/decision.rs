@@ -360,6 +360,71 @@ mod tests {
     }
 
     #[test]
+    fn role_selection_uses_the_current_committed_decision_for_complex_work() {
+        let (ledger, mut office) = fixture("work");
+        let report = ledger
+            .transact(|tx| {
+                let mut book = load(tx)?;
+                let case = &mut book.cases[0];
+                case.report.complexity = "complex".into();
+                case.key = case.report.key();
+                case.deadline = now() + 60;
+                let report = case.report.clone();
+                save(tx, &mut book)?;
+                Ok(report)
+            })
+            .unwrap();
+        let body = command(&ledger, "resume", "按核定复杂范围续办原单");
+        ledger
+            .transact(|tx| {
+                apply(tx, &mut office, "test", &body)?.unwrap();
+                let pick = crate::bootstrap::resource_center::models::legacy(
+                    tx,
+                    &office,
+                    &office.items[0],
+                )
+                .unwrap();
+                assert_eq!(pick.model, "gpt-6.3-astra");
+                Ok(())
+            })
+            .unwrap();
+
+        office.serial += 1;
+        let job = &mut office.items[0];
+        job.run = office.serial;
+        job.attempt += 1;
+        job.state = "blocked".into();
+        ledger
+            .transact(|tx| super::super::record(tx, job, report))
+            .unwrap();
+        assert_eq!(
+            ledger
+                .transact(|tx| super::super::model_context(tx, 1))
+                .unwrap(),
+            (false, false)
+        );
+        let body = command(&ledger, "supplement", "同因新增的脱敏样例");
+        ledger
+            .transact(|tx| apply(tx, &mut office, "test", &body))
+            .unwrap()
+            .unwrap();
+        let body = command(&ledger, "reject", "否决复杂化，沿普通修订继续");
+        ledger
+            .transact(|tx| {
+                apply(tx, &mut office, "test", &body)?.unwrap();
+                let pick = crate::bootstrap::resource_center::models::legacy(
+                    tx,
+                    &office,
+                    &office.items[0],
+                )
+                .unwrap();
+                assert_eq!(pick.model, "gpt-6.2-sol");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn strict_wire_and_sensitive_text() {
         let (ledger, mut office) = fixture("work");
         let valid = command(&ledger, "resume", "补齐原输入");

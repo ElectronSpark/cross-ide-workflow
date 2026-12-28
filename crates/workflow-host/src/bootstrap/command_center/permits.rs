@@ -77,6 +77,9 @@ fn eligible(c: &Center, b: &Value, unfinished: &[u64], at: u64) -> R<(Vec<u64>, 
             .find(|r| r["key"] == *key && r["active"] == true && r["kind"] == "dispatch")
             .ok_or("请重新核对派发申请")?;
         let answer = latest(c, key).ok_or("请先明确答复")?;
+        if answer["role_policy"] != resource_center::models::ROLE_POLICY_VERSION {
+            return Err("旧答复须按现行模型分工重新核准".into());
+        }
         if answer["models"] != b["models"]
             || (!b["models"].is_null() && keys.len() != 1)
             || answer["route"] != b["route"]
@@ -122,8 +125,13 @@ pub(super) fn change(
     let gate = s.native.view(epoch, s.paused, unfinished.first().copied());
     let version = &gate["version"];
     let op = b["op"].as_str().ok_or("缺少核准操作")?;
-    if op == "narrow" && (s.native.dual.is_some() || s.native.models.is_some()) {
-        return Err("双端单次许可只能停止，不能转成通用额度".into());
+    if op == "narrow" {
+        if s.native.dual.is_some() || s.native.models.is_some() {
+            return Err("双端单次许可只能停止，不能转成通用额度".into());
+        }
+        if s.native.role_policy != Some(resource_center::models::ROLE_POLICY_VERSION) {
+            return Err("旧许可须按现行模型分工重新核准".into());
+        }
     }
     let mut ids = Vec::new();
     let evidence = if op == "codex_stop" {
@@ -215,7 +223,15 @@ pub(super) fn change(
     }
     if !b["route"].is_null() {
         let route = deepseek::parse(&b["route"])?;
-        if op != "activate" || proposed.scope_groups() != [route.job] || !route.eligible(s) {
+        let bindings = resource_center::models::dual_roles(tx, s, &route)?;
+        if op != "activate"
+            || proposed.scope_groups() != [route.job]
+            || ids.len() != 1
+            || !c
+                .answers
+                .iter()
+                .any(|a| a["id"] == ids[0] && a["role_bindings"] == bindings)
+        {
             return Err("双端许可与待办或制作输入不符".into());
         }
         proposed.dual = Some(route);
@@ -286,7 +302,8 @@ mod tests {
                 "active":true,"version":0,"affected":[id]}));
             c.answers
                 .push(json!({"id":id,"key":key,"group":id,"choice":"approve",
-                "version":0,"epoch":"e","references":[],"limit":5,"until":until}));
+                "version":0,"epoch":"e","references":[],"limit":5,"until":until,
+                "role_policy":resource_center::models::ROLE_POLICY_VERSION}));
         }
         workflow_store::MemoryLedger::default()
             .transact(|tx| {
@@ -298,6 +315,10 @@ mod tests {
                 assert!(change(tx, &mut c, &mut s, &Value::Null, &direct, "e").is_err());
                 assert!(c.permits.is_empty());
                 activate["keys"] = json!(["3", "1", "2"]);
+                c.answers[2]["role_policy"] = Value::Null;
+                assert!(change(tx, &mut c, &mut s, &Value::Null, &activate, "e").is_err());
+                assert!(c.permits.is_empty());
+                c.answers[2]["role_policy"] = json!(resource_center::models::ROLE_POLICY_VERSION);
                 change(tx, &mut c, &mut s, &Value::Null, &activate, "e").unwrap();
                 assert_eq!(c.permits[0]["groups"], json!([3, 1, 2]));
                 assert_eq!(c.permits[0]["answers"], json!([3, 1, 2]));

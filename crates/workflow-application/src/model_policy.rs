@@ -2,7 +2,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-const CODEX_MODELS: [&str; 2] = ["gpt-6.3-astra", "gpt-6.2-sol"];
+const ASTRA: &str = "gpt-6.3-astra";
+const SOL: &str = "gpt-6.2-sol";
+const CODEX_MODELS: [&str; 2] = [ASTRA, SOL];
 const CODEX_EFFORTS: [&str; 3] = ["low", "medium", "high"];
 const CODEX_TIERS: [&str; 2] = ["standard", "fast"];
 const DEEPSEEK_MODEL: &str = "deepseek-v4-pro";
@@ -131,6 +133,9 @@ pub enum Role {
     Revise,
     Check,
     Review,
+    Design,
+    Coordinate,
+    Decompose,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,26 +184,32 @@ pub fn select(policy: &Effective, facts: Conditions) -> Result<Pick, &'static st
         Some(policy.allow_fast),
         Some(policy.max_paid_calls),
     )?;
-    let codex = |reason: &str, fallback| Pick {
+    let codex = |model: &str, reason: &str, fallback| Pick {
         executor: "codex".into(),
-        model: policy.codex_model.clone(),
+        model: model.into(),
         effort: policy.effort.clone(),
         tier: policy.tier.clone(),
         reason: reason.into(),
         fallback,
     };
     let paid = policy.allow_deepseek && policy.max_paid_calls > 0 && facts.paid_left > 0;
-    let reason = match facts.role {
-        Role::Revise => return Ok(codex("修订由 Codex 负责", false)),
-        Role::Check => return Ok(codex("自检由 Codex 负责", false)),
-        Role::Review => return Ok(codex("独验由 Codex 负责", false)),
-        Role::Make => match policy.prefer {
-            Preference::Codex => return Ok(codex("已指定 Codex 制作", false)),
-            Preference::Auto if facts.complexity == Complexity::Complex => {
-                return Ok(codex("复杂任务优先由 Codex 制作", false));
+    let reason = match (facts.role, facts.complexity) {
+        (Role::Check, _) => return Ok(codex(ASTRA, "无材料自检使用 Astra", false)),
+        (Role::Review, _) => return Ok(codex(ASTRA, "独验使用 Astra", false)),
+        (Role::Design | Role::Coordinate | Role::Decompose, _)
+        | (Role::Make | Role::Revise, Complexity::Complex) => {
+            if policy.prefer == Preference::Deepseek {
+                return Err("本阶段须使用 Astra，已指定 DeepSeek 的策略需重新核对");
             }
+            return Ok(codex(ASTRA, "设计、协调或复杂任务使用 Astra", false));
+        }
+        (Role::Revise, Complexity::Simple) => {
+            return Ok(codex(SOL, "简单修订使用 Sol", false));
+        }
+        (Role::Make, Complexity::Simple) => match policy.prefer {
+            Preference::Codex => return Ok(codex(SOL, "已指定 Codex，简单制作使用 Sol", false)),
             Preference::Auto if !paid => {
-                return Ok(codex("无可用付费授权，由 Codex 制作", false));
+                return Ok(codex(SOL, "无可用付费授权，简单制作使用 Sol", false));
             }
             Preference::Deepseek if !paid => return Err("策略或授权不允许 DeepSeek 付费制作"),
             Preference::Auto => "简单任务优先由 DeepSeek 制作",
@@ -207,7 +218,7 @@ pub fn select(policy: &Effective, facts: Conditions) -> Result<Pick, &'static st
     };
     if !facts.deepseek_ready {
         if facts.allow_failover {
-            return Ok(codex("DeepSeek 不可用，按授权切换到 Codex", true));
+            return Ok(codex(SOL, "DeepSeek 不可用，按授权切换到 Sol", true));
         }
         return Err("DeepSeek 不可用，未获切换授权");
     }
@@ -227,7 +238,12 @@ pub fn catalog() -> Value {
         {
             "executor": "codex",
             "models": CODEX_MODELS,
-            "roles": [Role::Make, Role::Revise, Role::Check, Role::Review],
+            "roles": [Role::Make, Role::Revise, Role::Check, Role::Review, Role::Design, Role::Coordinate, Role::Decompose],
+            "role_models": {
+                "simple_make": SOL, "simple_revise": SOL, "complex_make": ASTRA,
+                "complex_revise": ASTRA, "check": ASTRA, "review": ASTRA,
+                "design": ASTRA, "coordinate": ASTRA, "decompose": ASTRA
+            },
             "efforts": CODEX_EFFORTS,
             "tiers": CODEX_TIERS,
             "account": "已绑定的本机 Codex CLI 登录账户",
@@ -284,7 +300,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pick.executor, "codex");
-        assert_eq!(pick.model, "gpt-6.3-astra");
+        assert_eq!(pick.model, SOL);
         assert_eq!(pick.effort, "medium");
         assert_eq!(pick.tier, "standard");
         assert!(!pick.fallback);
@@ -362,7 +378,6 @@ mod tests {
             ("codex", READY, false),
             ("codex", complex, false),
             ("deepseek", READY, true),
-            ("deepseek", complex, true),
         ] {
             let policy = resolve(&[layer(
                 json!({"prefer":prefer,"effort":"high","tier":"fast"}),
@@ -377,6 +392,14 @@ mod tests {
                 assert_eq!(pick.tier, "standard");
             } else {
                 assert_eq!(pick.executor, "codex");
+                assert_eq!(
+                    pick.model,
+                    if facts.complexity == Complexity::Complex {
+                        ASTRA
+                    } else {
+                        SOL
+                    }
+                );
                 assert_eq!(pick.effort, "high");
                 assert_eq!(pick.tier, "fast");
             }
@@ -430,7 +453,15 @@ mod tests {
     #[test]
     fn all_roles_need_clear_operations_and_available_codex() {
         let policy = resolve(&[layer(json!({"prefer":"deepseek"}))]).unwrap();
-        for role in [Role::Make, Role::Revise, Role::Check, Role::Review] {
+        for role in [
+            Role::Make,
+            Role::Revise,
+            Role::Check,
+            Role::Review,
+            Role::Design,
+            Role::Coordinate,
+            Role::Decompose,
+        ] {
             let facts = Conditions {
                 role,
                 allow_failover: true,
@@ -446,12 +477,38 @@ mod tests {
             };
             assert!(select(&policy, pending).is_err());
             assert!(select(&policy, no_reviewer).is_err());
-            if role != Role::Make {
-                for paid_left in [0, 1] {
-                    let pick = select(&policy, Conditions { paid_left, ..facts }).unwrap();
-                    assert_eq!(pick.executor, "codex");
-                    assert!(!pick.fallback);
-                }
+        }
+    }
+
+    #[test]
+    fn role_models_override_model_preferences_and_reject_complex_paid_routes() {
+        let mut policy = resolve(&[layer(json!({"codex_model":SOL}))]).unwrap();
+        for (role, complexity, expected) in [
+            (Role::Make, Complexity::Complex, ASTRA),
+            (Role::Revise, Complexity::Complex, ASTRA),
+            (Role::Revise, Complexity::Simple, SOL),
+            (Role::Check, Complexity::Simple, ASTRA),
+            (Role::Review, Complexity::Simple, ASTRA),
+            (Role::Design, Complexity::Simple, ASTRA),
+            (Role::Coordinate, Complexity::Simple, ASTRA),
+            (Role::Decompose, Complexity::Simple, ASTRA),
+        ] {
+            policy.prefer = Preference::Auto;
+            let facts = Conditions {
+                role,
+                complexity,
+                allow_failover: true,
+                ..READY
+            };
+            let pick = select(&policy, facts).unwrap();
+            assert_eq!(pick.model, expected);
+            assert_eq!(pick.executor, "codex");
+            assert!(!pick.fallback);
+            policy.prefer = Preference::Deepseek;
+            if matches!(role, Role::Check | Role::Review) {
+                assert_eq!(select(&policy, facts).unwrap().model, ASTRA);
+            } else if expected == ASTRA {
+                assert!(select(&policy, facts).is_err());
             }
         }
     }
@@ -476,7 +533,15 @@ mod tests {
         let providers = catalog();
         assert_eq!(
             providers[0]["roles"],
-            json!(["make", "revise", "check", "review"])
+            json!([
+                "make",
+                "revise",
+                "check",
+                "review",
+                "design",
+                "coordinate",
+                "decompose"
+            ])
         );
         assert_eq!(providers[1]["roles"], json!(["make"]));
         assert_eq!(providers[1]["max_paid_calls"], 1);

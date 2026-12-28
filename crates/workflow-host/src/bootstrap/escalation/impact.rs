@@ -383,6 +383,16 @@ pub(in crate::bootstrap) fn apply(
     epoch: &str,
     body: &Value,
 ) -> Result<R<Value>, Error> {
+    apply_at(tx, s, epoch, body, now())
+}
+
+fn apply_at(
+    tx: &mut dyn Tx,
+    s: &mut Office,
+    epoch: &str,
+    body: &Value,
+    at: u64,
+) -> Result<R<Value>, Error> {
     if !object_shape(body) {
         return Ok(Err("复验请求及逐项证据须使用 JSON 对象".into()));
     }
@@ -397,7 +407,6 @@ pub(in crate::bootstrap) fn apply(
         | Command::CheckParts { id, version, .. }
         | Command::Verify { id, version, .. } => (*id, *version),
     };
-    let at = now();
     let mut book = load(tx)?;
     if book.version != version {
         return Ok(Err(format!("上报簿版本已变化，当前版本 {}", book.version)));
@@ -410,6 +419,9 @@ pub(in crate::bootstrap) fn apply(
         return Ok(Err("原上报案尚未完成拆分或已处理".into()));
     };
     let case = &book.cases[index];
+    if at >= case.deadline {
+        return Ok(Err("本案办理期限已到，请先沿原案显式续期".into()));
+    }
     let Some(parent_index) = s.items.iter().position(|job| job.id == case.job) else {
         return Ok(Err("找不到上报原单".into()));
     };
@@ -643,6 +655,40 @@ pub(in crate::bootstrap) fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use workflow_application::{
+        Ledger,
+        escalation::{Kind, Report},
+    };
+    use workflow_store::MemoryLedger;
+
+    #[test]
+    fn all_impact_operations_require_renewal_at_the_deadline() {
+        let db = MemoryLedger::default();
+        let mut office = Office::default();
+        db.transact(|tx| {
+            let mut book = load(tx)?;
+            let report = Report { kind: Kind::Scope, severity: 2, complexity: "complex".into(),
+                modules: vec!["reader".into()], evidence: "有新依赖".into(), proposal: "复验读取范围".into() };
+            book.cases.push(Case { id:1, job:3, run:7, attempt:1, phase:"work".into(),
+                key:report.key(), report, level:2, deadline:10, state:"planned".into(), history:vec![], plan:None });
+            save(tx, &mut book)?;
+            let sha = digest("candidate");
+            let bodies = [
+                json!({"op":"impact","id":1,"version":1,"changed":["reader"],"reason":"复核新增范围"}),
+                json!({"op":"check_parts","id":1,"version":1,"digest":sha,"checks":[{"job":4,"sha256":sha,"evidence":"核对结果"}]}),
+                json!({"op":"verify","id":1,"version":1,"digest":sha,"checks":[],"integration":"组合复验符合预期"}),
+            ];
+            for body in bodies {
+                assert_eq!(apply_at(tx, &mut office, "test", &body, 9)?, Err("找不到上报原单".into()));
+                assert_eq!(apply_at(tx, &mut office, "test", &body, 10)?, Err("本案办理期限已到，请先沿原案显式续期".into()));
+                assert_eq!(apply_at(tx, &mut office, "test", &body, 11)?, Err("本案办理期限已到，请先沿原案显式续期".into()));
+            }
+            let after = load(tx)?;
+            assert_eq!(after.version, 1);
+            assert!(after.cases[0].history.is_empty());
+            Ok(())
+        }).unwrap();
+    }
 
     #[test]
     fn impact_follows_downstream_and_preserves_unrelated_modules() {

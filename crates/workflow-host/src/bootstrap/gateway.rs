@@ -42,6 +42,8 @@ pub(super) fn check_call(bytes: &[u8]) -> R<()> {
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Budget {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) role_policy: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) dual: Option<deepseek::Route>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) models: Option<resource_center::models::Approved>,
@@ -116,6 +118,8 @@ impl Budget {
             "核准已过期"
         } else if self.remaining == Some(0) {
             "本轮上限已用尽或授权已撤销"
+        } else if self.role_policy != Some(resource_center::models::ROLE_POLICY_VERSION) {
+            "原许可须按现行模型分工重新核准"
         } else if group.is_none() {
             "没有未完成目标"
         } else if !group.is_some_and(|g| g > 0 && self.groups.contains(&g)) {
@@ -199,6 +203,7 @@ impl Budget {
                     return Err("请按当前目标顺序从队首连续核准".into());
                 }
                 self.remaining = Some(limit);
+                self.role_policy = Some(resource_center::models::ROLE_POLICY_VERSION);
                 self.dual = None;
                 self.models = None;
                 self.epoch = epoch.into();

@@ -88,12 +88,15 @@ def verify_runs(p, state, grant):
         assert all(o['run'] == run for o in steps)
         reserved, launched, receipt = (o['facts'] for o in steps)
         assert reserved['executor'] == ('deepseek-harness' if index == 0 else 'codex')
+        expected_model = 'deepseek-v4-pro' if index == 0 else 'gpt-6.3-astra'
+        assert reserved['role_policy'] == 2 and reserved['selection']['model'] == expected_model
         assert (reserved['used'], reserved['remaining']) == (index + 1, 2 - index)
         assert launched['wrapper'] and receipt['valid']
         assert receipt['next_state'] == ('acceptance' if index == 2 else 'queued')
         path = root / str(run)
         raw = (path / 'input.json').read_bytes()
         req = json.loads(raw)
+        assert req['selection'] == reserved['selection']
         assert sha256(raw).hexdigest() == reserved['input_sha256'] == receipt['input_sha256']
         raw = (path / 'result.json').read_bytes()
         result = json.loads(raw)
@@ -114,6 +117,7 @@ def verify_runs(p, state, grant):
             digest = sha256(job['candidate'].encode()).hexdigest()
             assert (path / 'reconnected').read_text('ascii') == handoff['text_sha256'] == receipt['digest'] == digest
         else:
+            assert receipt['meter']['reported_model'] == expected_model
             assert not req.get('maker') and not (path / 'handoff.json').exists()
             assert not (path / 'reconnected').exists() and not receipt.get('provider')
             assert result['thread'] == job['reviewer']

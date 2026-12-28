@@ -2,8 +2,11 @@
 //! Configuration has no spending power. Only an exact, current approval can select a paid maker.
 use super::*;
 use workflow_application::model_policy::{
-    self as policy, Complexity, Conditions, Effective, Layer, Pick, Role,
+    self as policy, Complexity, Conditions, Effective, Layer, Pick, Preference, Role,
 };
+
+pub(in crate::bootstrap) const ROLE_POLICY_KEY: &str = "role_policy";
+pub(in crate::bootstrap) const ROLE_POLICY_VERSION: u8 = 2;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -28,6 +31,19 @@ pub(in crate::bootstrap) struct Approved {
     pub grant: Grant,
     pub effective: Effective,
     scope: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::bootstrap) role_bindings: Option<RoleBindings>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::bootstrap) struct RoleBindings {
+    work_role: Role,
+    make: Pick,
+    check: Pick,
+    review: Pick,
+    revise: Option<Pick>,
+    unavailable_maker: Option<Pick>,
 }
 fn scope(j: &Job, sprint: Option<u64>) -> Vec<String> {
     let mut keys = vec!["global:0".to_string(), "project:0".into()];
@@ -147,31 +163,84 @@ pub(in crate::bootstrap) fn continuing(s: &Office, groups: &[u64]) -> bool {
             .is_some_and(|j| j.attempt > 0 || j.run > 0 || j.task > 0 || jobs.next().is_some())
     })
 }
-pub(in crate::bootstrap) fn legacy(tx: &dyn Tx, s: &Office, j: &Job) -> R<Option<Pick>> {
-    if !applies(tx, s, &[j.group])? {
-        return Ok(None);
-    }
-    if s.native.dual.is_some() || !continuing(s, &[j.group]) {
+fn role_context(tx: &dyn Tx, j: &Job) -> R<(Role, Complexity)> {
+    let (design, complex) = crate::bootstrap::escalation::model_context(tx, j.id).map_err(err)?;
+    let role = match (j.phase.as_str(), j.attempt) {
+        ("work", _) if design => Role::Design,
+        ("work", 0) => Role::Make,
+        ("work", _) => Role::Revise,
+        ("check", _) => Role::Check,
+        ("review", _) => Role::Review,
+        _ => return Err("未知派发阶段".into()),
+    };
+    let complexity = if complex
+        || command_center::activated_complexity(tx, j.id).map_err(err)? == Some(Complexity::Complex)
+    {
+        Complexity::Complex
+    } else {
+        Complexity::Simple
+    };
+    Ok((role, complexity))
+}
+
+pub(in crate::bootstrap) fn legacy(tx: &dyn Tx, s: &Office, j: &Job) -> R<Pick> {
+    if applies(tx, s, &[j.group])? && (s.native.dual.is_some() || !continuing(s, &[j.group])) {
         return Err("任务已进入受模型策略约束的范围，请重新核准".into());
     }
     let keys = scope(j, member(sprint::membership(tx).map_err(err)?.get(&j.id)));
     let mut profile = Center::load(tx).map_err(err)?.models.resolve(&keys)?;
     // A legacy channel never grants a higher tier or a new provider.
     profile.tier = "standard".into();
-    let mut pick = policy::select(
+    let (role, complexity) = role_context(tx, j)?;
+    let paid = s
+        .native
+        .dual
+        .as_ref()
+        .is_some_and(|route| route.job == j.id && j.phase == "work");
+    if paid {
+        if role != Role::Make || complexity != Complexity::Simple {
+            return Err("原制作许可不覆盖当前设计或复杂任务".into());
+        }
+        profile.prefer = Preference::Deepseek;
+    }
+    policy::select(
         &profile,
         Conditions {
-            role: Role::Revise,
-            complexity: Complexity::Complex,
-            paid_left: 0,
-            deepseek_ready: false,
+            role,
+            complexity,
+            paid_left: u64::from(paid),
+            deepseek_ready: paid,
             codex_ready: true,
             allow_failover: false,
             uncertain: false,
         },
-    )?;
-    pick.reason = "已有任务或多条款组按 Codex 标准档授权接续".into();
-    Ok(Some(pick))
+    )
+    .map_err(str::to_owned)
+}
+
+pub(in crate::bootstrap) fn dual_roles(
+    tx: &dyn Tx,
+    s: &Office,
+    route: &deepseek::Route,
+) -> R<Value> {
+    let j = s
+        .items
+        .iter()
+        .find(|job| job.id == route.job)
+        .ok_or("没有该目标")?;
+    if !route.eligible(s) || role_context(tx, j)? != (Role::Make, Complexity::Simple) {
+        return Err("原制作许可只覆盖普通新单，不覆盖设计或复杂任务".into());
+    }
+    let mut proposed = s.clone();
+    proposed.native.dual = Some(route.clone());
+    let work = legacy(tx, &proposed, j)?;
+    // The same stored scope will be used for both explicit Astra stages.
+    let mut case = j.clone();
+    case.phase = "check".into();
+    let check = legacy(tx, &proposed, &case)?;
+    case.phase = "review".into();
+    let review = legacy(tx, &proposed, &case)?;
+    Ok(json!({"make":work,"check":check,"review":review}))
 }
 pub(in crate::bootstrap) fn freeze(
     tx: &dyn Tx,
@@ -214,12 +283,19 @@ pub(in crate::bootstrap) fn freeze(
     {
         return Err("上层策略未许可本次付费制作".into());
     }
-    let a = Approved {
+    let (role, accepted_complexity) = role_context(tx, j)?;
+    if (role == Role::Design || grant.complexity == Complexity::Complex) && grant.paid_calls != 0
+        || (accepted_complexity == Complexity::Complex && grant.complexity != Complexity::Complex)
+    {
+        return Err("设计或复杂工单须核准 Astra，不可预留 DeepSeek 次数".into());
+    }
+    let mut a = Approved {
         grant,
         effective,
         scope,
+        role_bindings: None,
     };
-    a.pick(Role::Make, true, true)?;
+    a.role_bindings = Some(a.bind_roles(role)?);
     Ok(a)
 }
 impl Approved {
@@ -242,6 +318,30 @@ impl Approved {
         )
         .map_err(str::to_owned)
     }
+
+    fn bind_roles(&self, work_role: Role) -> R<RoleBindings> {
+        let make = self.pick(work_role, true, true)?;
+        let can_fallback = make.executor == "deepseek-harness" && self.grant.allow_failover;
+        let revise_role = if work_role == Role::Design {
+            Role::Design
+        } else {
+            Role::Revise
+        };
+        Ok(RoleBindings {
+            work_role,
+            make,
+            check: self.pick(Role::Check, true, true)?,
+            review: self.pick(Role::Review, true, true)?,
+            revise: self
+                .grant
+                .allow_revision
+                .then(|| self.pick(revise_role, true, true))
+                .transpose()?,
+            unavailable_maker: can_fallback
+                .then(|| self.pick(work_role, true, false))
+                .transpose()?,
+        })
+    }
     pub(in crate::bootstrap) fn choose(
         &self,
         tx: &dyn Tx,
@@ -251,12 +351,22 @@ impl Approved {
     ) -> R<Pick> {
         let c = Center::load(tx).map_err(err)?;
         let keys = scope(j, member(sprint::membership(tx).map_err(err)?.get(&j.id)));
+        let bindings = self
+            .role_bindings
+            .as_ref()
+            .ok_or("旧模型许可须重新审批后再派发")?;
+        let (current_role, current_complexity) = role_context(tx, j)?;
         if self.grant.job != j.id
             || j.group != j.id
             || self.scope != keys
             || c.models.version != self.grant.version
             || c.models.resolve(&keys)? != self.effective
             || s.native.pending().is_some()
+            || (current_complexity == Complexity::Complex
+                && self.grant.complexity != Complexity::Complex)
+            || (j.phase == "work"
+                && (current_role == Role::Design) != (bindings.work_role == Role::Design))
+            || self.bind_roles(bindings.work_role)? != *bindings
         {
             return Err("原模型策略或工单范围已变化，须重新授权".into());
         }
@@ -272,6 +382,7 @@ impl Approved {
             Role::Revise => 3,
             Role::Check => 3 * (j.attempt - 1) + 1,
             Role::Review => 3 * (j.attempt - 1) + 2,
+            _ => return Err("模型许可不含该阶段".into()),
         };
         let total = if self.grant.allow_revision { 6 } else { 3 };
         if offset >= total || s.native.view("", false, None)["remaining"] != total - offset {
@@ -281,6 +392,12 @@ impl Approved {
             || (!cfg.codex_digest.is_empty()
                 && fs::read(&cfg.codex)
                     .is_ok_and(|b| format!("{:x}", Sha256::digest(b)) == cfg.codex_digest));
+        let role =
+            if matches!(role, Role::Make | Role::Revise) && bindings.work_role == Role::Design {
+                Role::Design
+            } else {
+                role
+            };
         let first = self.pick(role, codex, true)?;
         if first.executor != "deepseek-harness" {
             return Ok(first);

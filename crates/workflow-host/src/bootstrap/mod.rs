@@ -33,7 +33,7 @@ mod web;
 mod workflow;
 
 const PROJECT: &str = "workflow-35";
-const BUILD: &str = "5.42.0";
+const BUILD: &str = "5.43.0";
 const ORDER_FLOOR: &[u8] = b"1+order";
 // Resource layout 1 with a reader requirement. A 5.25 reader would silently
 // discard a seat withdrawal and could permit an obsolete decision to pass.
@@ -230,6 +230,12 @@ fn reader_features(tx: &dyn Tx, trust: bool, delivery: bool, stages: bool) -> Re
     if tx.get("office", "dual_v1")?.is_some() {
         features.push("dual-v1");
     }
+    if let Some(version) = tx.get("office", resource_center::models::ROLE_POLICY_KEY)? {
+        if version != [resource_center::models::ROLE_POLICY_VERSION] {
+            return Err(Error::InvalidData);
+        }
+        features.push("model-roles-v2");
+    }
     if tx.get("office", escalation::KEY)?.is_some() {
         features.push("escalation-v1");
     }
@@ -273,6 +279,15 @@ impl Office {
             return Err(Error::InvalidData);
         }
         let state: Self = serde_json::from_slice(&data).map_err(|_| Error::InvalidData)?;
+        if let Some(version) = state.native.role_policy
+            && (version != resource_center::models::ROLE_POLICY_VERSION
+                || tx
+                    .get("office", resource_center::models::ROLE_POLICY_KEY)?
+                    .as_deref()
+                    != Some(&[version]))
+        {
+            return Err(Error::InvalidData);
+        }
         if state.has_order() != (floor.as_deref() == Some(ORDER_FLOOR)) || !state.check_orders() {
             return Err(Error::InvalidData);
         }
@@ -284,6 +299,17 @@ impl Office {
         }
         if self.native.dual.is_some() && tx.get("office", "dual_v1")?.is_none() {
             tx.put("office", "dual_v1", b"1".to_vec())?;
+        }
+        if self.native.role_policy == Some(resource_center::models::ROLE_POLICY_VERSION)
+            && tx
+                .get("office", resource_center::models::ROLE_POLICY_KEY)?
+                .is_none()
+        {
+            tx.put(
+                "office",
+                resource_center::models::ROLE_POLICY_KEY,
+                vec![resource_center::models::ROLE_POLICY_VERSION],
+            )?;
         }
         sprint::refresh(tx, self, now())?;
         self.revision = self

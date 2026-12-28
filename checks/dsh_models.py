@@ -20,7 +20,8 @@ from s76_permits import refuse
 from s79_sprint import send_scope, sprint, start, step
 
 
-LAYER = dict(prefer='auto', codex_model='gpt-6.2-sol', effort='low')
+SOL, ASTRA = 'gpt-6.2-sol', 'gpt-6.3-astra'
+LAYER = dict(prefer='auto', codex_model=SOL, effort='low')
 ROUTE = dict(job=1, maker='deepseek-harness', review='codex', model='deepseek-v4-pro',
              paid_calls=1, max_tokens=2048, runtime_sha256='a' * 64, disconnect_after_save=False)
 REVISION = 'fixture revision'
@@ -50,6 +51,9 @@ def approve(p, answer):
     assert post(p, 'ballot', answers=[answer]) == dict(answers=[1], activated=False)
     saved, = center(p)['answers']
     assert saved['models'] == answer['models'] and saved['limit'] == answer['limit']
+    assert saved['role_policy'] == 2
+    bindings = saved['model_binding']['role_bindings']
+    assert bindings['check']['model'] == bindings['review']['model'] == ASTRA
     assert not center(p)['permits'] and not native(p.status())['used']
     assert not calls(p) and not any((p.path / 'runs').iterdir())
 
@@ -78,7 +82,7 @@ def verify(p, grant, attempt, *, fallback=False):
     versions = job['prior'] + [job]
     assert [v['attempt'] for v in versions] == list(range(1, attempt + 1))
     assert len({v[k] for v in versions for k in ('author', 'reviewer')}) == 2 * attempt
-    used, paid = 3 * attempt, int(not fallback)
+    used, paid = 3 * attempt, 0 if fallback else grant['models']['paid_calls']
     gate = native(state)
     assert (gate['used'], gate['deepseek_used'], gate['codex_used']) == (used, paid, used - paid)
     assert gate['remaining'] == grant['limit'] - used and gate['pending'] is None
@@ -107,6 +111,7 @@ def verify(p, grant, attempt, *, fallback=False):
         assert launched['wrapper'] and receipt['valid']
         assert receipt['next_state'] == ('acceptance' if phase == 'review' else 'queued')
         pick = reserved['selection']
+        assert reserved['role_policy'] == 2
         assert pick['executor'] == reserved['executor'] and pick['reason'].strip()
         assert pick['fallback'] is (fallback and i == 0) and pick['tier'] == 'standard'
         path = root / str(run)
@@ -125,7 +130,10 @@ def verify(p, grant, attempt, *, fallback=False):
             assert receipt['provider']['request_sha256'] == sha256(b'pilot').hexdigest()
             assert req['maker']['run'] == run and (path / 'handoff.json').is_file()
         else:
-            assert pick['executor'] == 'codex' and pick['model'] == LAYER['codex_model']
+            work_model = ASTRA if grant['models']['complexity'] == 'complex' else SOL
+            expected_model = work_model if phase == 'work' else ASTRA
+            assert pick['executor'] == 'codex' and pick['model'] == expected_model
+            assert req['selection'] == pick and receipt['meter']['reported_model'] == expected_model
             assert pick['effort'] == LAYER['effort'] and not receipt.get('provider')
             assert not req.get('maker') and not (path / 'handoff.json').exists()
             expected_calls.append((run, phase, thread))
@@ -192,6 +200,25 @@ def no_fallback(p):
     assert not native(p.status())['remaining'] and not calls(p) and not any((p.path / 'runs').iterdir())
 
 
+def complex_roles(p):
+    answer, grant = setup(p)
+    refuse(p, 'ballot', answers=[dict(answer, models=dict(answer['models'], complexity='complex'))])
+    p.call('team', request(p, 'resource_center', 'model_layer', level='job', id=1,
+                           version=1, layer=dict(LAYER, prefer='deepseek'), reason='evidence'))
+    binding = dict(answer['models'], version=2, complexity='complex', paid_calls=0, runtime_sha256='')
+    refuse(p, 'ballot', answers=[dict(answer, models=binding)])
+    assert not center(p)['answers'] and not native(p.status())['used']
+    p.call('team', request(p, 'resource_center', 'model_layer', level='job', id=1,
+                           version=2, layer=LAYER, reason='evidence'))
+    row, = [r for r in center(p)['requests'] if r['active'] and r['kind'] == 'dispatch']
+    answer['key'], grant['keys'] = row['key'], [row['key']]
+    binding['version'] = 3
+    answer['models'] = grant['models'] = binding
+    approve(p, answer)
+    post(p, 'activate', **grant)
+    verify(p, grant, 1)
+
+
 def continue_review(p):
     # 旧单制作完成后额度耗尽。新增工程层不应要求删策略或重跑制作。
     (p.work / 'release-first').touch()
@@ -217,7 +244,8 @@ def continue_review(p):
     for op in (check, review):
         pick = op['facts']['selection']
         assert op['permit'] == cc['permits'][1]['id'] and pick['executor'] == 'codex'
-        assert pick['model'] == LAYER['codex_model'] and pick['tier'] == 'standard'
+        assert pick['model'] == ASTRA and pick['tier'] == 'standard'
+    assert work['facts']['selection']['model'] == SOL
     gate = native(state)
     assert gate['codex_used'] == 3 and gate['deepseek_used'] == gate['remaining'] == 0
 
@@ -264,6 +292,6 @@ if __name__ == '__main__':
         assert MARKER.encode('ascii') in fixture.read_bytes()
         digest = sha256(exe.read_bytes()).hexdigest()
         print('host', digest, 'fixture', sha256(fixture.read_bytes()).hexdigest())
-        for scenario in (stale, revision, failover, no_fallback, continue_review, sprint_recheck):
+        for scenario in (stale, revision, failover, no_fallback, complex_roles, continue_review, sprint_recheck):
             trial(exe, fixture, digest, scenario)
             print('DSH models pilot:', scenario.__name__, 'passed')

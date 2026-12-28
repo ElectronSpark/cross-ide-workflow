@@ -120,6 +120,28 @@ pub(super) fn recovery_operations(tx: &dyn Tx) -> Result<Vec<Value>, Error> {
     Ok(load(tx)?.operations)
 }
 
+pub(super) fn activated_complexity(
+    tx: &dyn Tx,
+    job: u64,
+) -> Result<Option<workflow_application::model_policy::Complexity>, Error> {
+    let c = load(tx)?;
+    let permit = c
+        .permits
+        .iter()
+        .rev()
+        .find(|p| p["op"] == "activate" && p["models"]["job"] == job);
+    let Some(permit) = permit else {
+        return Ok(None);
+    };
+    // Preserve the approved classification as context only. A new permit still owns dispatch.
+    if permit["actor"] != 1 || permit["groups"] != json!([job]) || !audit::valid(tx, &c)? {
+        return Err(Error::InvalidData);
+    }
+    let grant: resource_center::models::Grant =
+        serde_json::from_value(permit["models"].clone()).map_err(|_| Error::InvalidData)?;
+    Ok(Some(grant.complexity))
+}
+
 // Inspect the original JSON before Value can discard duplicate fields.
 pub(super) fn order_audit_ok(tx: &dyn Tx) -> Result<bool, Error> {
     audit::valid(tx, &load(tx)?)
@@ -427,9 +449,9 @@ pub(super) fn apply(
             permits::change(tx, &mut c, s, &team::decisions(tx)?, b, epoch)
         }
         Some("ballot") => {
-            let models = b["answers"]
-                .as_array()
-                .and_then(|items| items.iter().find(|item| !item["models"].is_null()));
+            let answers = b["answers"].as_array();
+            let models =
+                answers.and_then(|items| items.iter().find(|item| !item["models"].is_null()));
             let approved = if let Some(item) = models {
                 match resource_center::models::freeze(tx, s, &item["models"], &item["limit"]) {
                     Ok(v) => Some(v),
@@ -438,11 +460,32 @@ pub(super) fn apply(
             } else {
                 None
             };
+            let route = answers.and_then(|items| items.iter().find_map(|item| item.get("route")));
+            let route_bindings = if let Some(route) = route {
+                match deepseek::parse(route)
+                    .and_then(|route| resource_center::models::dual_roles(tx, s, &route))
+                {
+                    Ok(bindings) => Some(bindings),
+                    Err(e) => return Ok(Err(e)),
+                }
+            } else {
+                None
+            };
+            let base = c.answers.len();
             let result = ballot::record(&mut c, &team::decisions(tx)?, b, epoch);
-            if result.is_ok()
-                && let Some(approved) = approved
-            {
-                c.answers.last_mut().ok_or(Error::InvalidData)?["model_binding"] = json!(approved);
+            if result.is_ok() {
+                for answer in &mut c.answers[base..] {
+                    if answer["choice"] == "approve" {
+                        answer["role_policy"] = json!(resource_center::models::ROLE_POLICY_VERSION);
+                    }
+                }
+                if let Some(approved) = approved {
+                    c.answers.last_mut().ok_or(Error::InvalidData)?["model_binding"] =
+                        json!(approved);
+                }
+                if let Some(bindings) = route_bindings {
+                    c.answers.last_mut().ok_or(Error::InvalidData)?["role_bindings"] = bindings;
+                }
             }
             result
         }
@@ -479,6 +522,68 @@ fn store(tx: &mut dyn Tx, c: &Center) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generic_continuation_keeps_the_activated_model_complexity() {
+        let db = workflow_store::MemoryLedger::default();
+        db.transact(|tx| {
+            let mut s = Office {
+                items: vec![Job {
+                    id: 1,
+                    group: 1,
+                    state: "queued".into(),
+                    phase: "work".into(),
+                    ..Job::default()
+                }],
+                ..Office::default()
+            };
+            let mut c = load(tx)?;
+            needs::refresh(&mut c, &s, "test");
+            let key = c.requests[0]["key"].clone();
+            save(tx, &mut c)?;
+            let until = now() + 600;
+            let models = json!({
+                "job":1,"version":0,"complexity":"complex","paid_calls":0,
+                "allow_failover":false,"allow_revision":false,"runtime_sha256":""
+            });
+            let answer = json!({
+                "op":"ballot","answers":[{"key":key,"choice":"approve","reason":"fixture",
+                    "limit":3,"until":until,"models":models}]
+            });
+            apply(tx, &mut s, &answer, "test")?.unwrap();
+            assert_eq!(
+                resource_center::models::legacy(tx, &s, &s.items[0])
+                    .unwrap()
+                    .model,
+                "gpt-6.2-sol"
+            );
+            let activate = json!({"op":"activate","keys":[key],"limit":3,"until":until,
+                "models":models,"evidence":"fixture"});
+            apply(tx, &mut s, &activate, "test")?.unwrap();
+            assert!(s.native.models.is_some());
+
+            let gate = s.native.view("test", false, Some(1));
+            apply(
+                tx,
+                &mut s,
+                &json!({"op":"codex_stop","version":gate["version"]}),
+                "test",
+            )?
+            .unwrap();
+            s.items[0].attempt = 1;
+            let gate = s.native.view("test", false, Some(1));
+            let generic = json!({"op":"codex_budget","version":gate["version"],"groups":[1],
+                "limit":3,"until":until,"evidence":"fixture continuation"});
+            apply(tx, &mut s, &generic, "test")?.unwrap();
+            assert!(s.native.models.is_none());
+            let pick = resource_center::models::legacy(tx, &s, &s.items[0]).unwrap();
+            assert_eq!(pick.model, "gpt-6.3-astra");
+            assert!(!pick.fallback);
+            Ok(())
+        })
+        .unwrap();
+    }
+
     #[test]
     fn ambiguous_material_requires_an_intact_conversion_link() {
         let mut state = Office::default();

@@ -149,6 +149,34 @@ pub(super) fn pending(tx: &dyn Tx, id: u64) -> Result<bool, Error> {
         .any(|case| case.job == id && case.pending()))
 }
 
+pub(super) fn model_context(tx: &dyn Tx, id: u64) -> Result<(bool, bool), Error> {
+    let book = load(tx)?;
+    let designer = book
+        .cases
+        .iter()
+        .any(|case| case.plan.as_ref().is_some_and(|p| p.designer == id));
+    let latest = book
+        .cases
+        .iter()
+        .filter(|case| case.job == id)
+        .max_by_key(|case| case.run)
+        .filter(|case| case.state == "closed");
+    let complex = latest
+        .and_then(|case| case.history.last().map(|event| (case, event)))
+        .is_some_and(|(case, event)| match event["event"].as_str() {
+            Some("decision") => {
+                event["decision"] == "resume" && case.report.complexity == "complex"
+            }
+            Some("verify") => case.plan.as_ref().is_some_and(|plan| {
+                event["digest"] == plan.digest
+                    && event["designer"] == plan.designer
+                    && event["parent_run"] == case.run
+            }),
+            _ => false,
+        });
+    Ok((designer, complex))
+}
+
 fn redact_projection(value: &mut Value) {
     match value {
         Value::String(text) if sensitive(text) => *value = Value::Null,
@@ -199,6 +227,37 @@ mod tests {
             phase: "work".into(),
             ..Job::default()
         }
+    }
+
+    #[test]
+    fn model_context_binds_verified_plan_to_the_current_operation() {
+        let db = MemoryLedger::default();
+        db.transact(|tx| {
+            let job = job();
+            record(tx, &job, report())?;
+            assert_eq!(model_context(tx, job.id)?, (false, false));
+            let mut book = load(tx)?;
+            let case = &mut book.cases[0];
+            case.state = "closed".into();
+            case.report.complexity = "simple".into();
+            case.plan = Some(plan::Plan {
+                designer: 43,
+                digest: "a".repeat(64),
+                children: vec![44],
+                design: None,
+            });
+            case.history
+                .push(json!({"event":"verify","designer":43,"digest":"a".repeat(64),"parent_run":job.run}));
+            save(tx, &mut book)?;
+            assert_eq!(model_context(tx, job.id)?, (false, true));
+            assert_eq!(model_context(tx, 43)?, (true, false));
+            assert_eq!(model_context(tx, 44)?, (false, false));
+            book.cases[0].run += 1;
+            save(tx, &mut book)?;
+            assert_eq!(model_context(tx, job.id)?, (false, false));
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

@@ -39,6 +39,31 @@ fn pilot() -> (PathBuf, u64) {
     (root, run)
 }
 
+fn s712_work(root: &std::path::Path, prompt: &str) -> String {
+    let file = if prompt.contains("正常候选只返回一个严格 JSON 对象") {
+        assert!(prompt.contains("S712-PARENT"));
+        Some("s712-design")
+    } else if prompt.contains("S712-PARENT") {
+        root.join("s712-report").is_file().then_some("s712-report")
+    } else {
+        None
+    };
+    if let Some(file) = file {
+        let encoded = fs::read_to_string(root.join(file)).unwrap();
+        return encoded
+            .strip_prefix('"')
+            .and_then(|text| text.strip_suffix('"'))
+            .unwrap()
+            .to_owned();
+    }
+    let markers: Vec<_> = ["S712-PARENT", "S712-PRODUCER", "S712-READER"]
+        .into_iter()
+        .filter(|marker| prompt.contains(marker))
+        .collect();
+    assert_eq!(markers.len(), 1);
+    format!("candidate-{}", markers[0])
+}
+
 fn main() {
     let (root, run) = pilot();
     let args: Vec<_> = env::args().skip(1).collect();
@@ -56,15 +81,27 @@ fn main() {
         .copied()
         .filter(|label| prompt.contains(*label))
         .collect();
+    let s712 = root.join("s712-enabled").is_file();
     let mut thread = format!("00000000-0000-4000-8000-{run:012x}");
     let (phase, text) = if let Some(i) = args.iter().position(|x| x == "resume") {
         assert_eq!(i + 3, args.len());
         thread.clone_from(&args[i + 1]);
         assert_eq!(thread.len(), 36);
         assert!(thread.bytes().all(|c| c == b'-' || c.is_ascii_hexdigit()));
-        assert_eq!(labels.len(), 1);
-        assert!(prompt.contains(&format!("candidate-{}", labels[0])));
-        ("review", format!("PASS\\nverified-{}", labels[0]))
+        if s712 {
+            let (_, candidate) = prompt.rsplit_once("冻结候选：\n").unwrap();
+            assert!(
+                matches!(
+                    candidate,
+                    "candidate-S712-PARENT" | "candidate-S712-PRODUCER" | "candidate-S712-READER"
+                ) || (candidate.starts_with('{') && candidate.contains("\"integration\""))
+            );
+            ("review", "PASS\\nS712 synthetic review".into())
+        } else {
+            assert_eq!(labels.len(), 1);
+            assert!(prompt.contains(&format!("candidate-{}", labels[0])));
+            ("review", format!("PASS\\nverified-{}", labels[0]))
+        }
     } else if prompt.contains("CONTAMINATED") && prompt.contains("CLEAN") {
         assert!(labels.is_empty() && !prompt.contains("candidate-"));
         let mode = fs::read_to_string(root.join("check-mode")).unwrap_or_default();
@@ -84,6 +121,9 @@ fn main() {
             }
             .into(),
         )
+    } else if s712 {
+        assert!(labels.is_empty());
+        ("work", s712_work(&root, &prompt))
     } else {
         assert_eq!(labels.len(), 1);
         let sample = root.join("design-sample");
@@ -110,7 +150,15 @@ fn main() {
         }
     }
     println!(r#"{{"type":"thread.started","thread_id":"{thread}"}}"#);
-    println!(r#"{{"type":"turn.started"}}"#);
+    if let Some(flag) = args.iter().position(|arg| arg == "--model") {
+        let model = &args[flag + 1];
+        assert!(model
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c)));
+        println!(r#"{{"type":"turn.started","model":"{model}"}}"#);
+    } else {
+        println!(r#"{{"type":"turn.started"}}"#);
+    }
     println!(r#"{{"type":"item.completed","item":{{"type":"agent_message","text":"{text}"}}}}"#);
     println!(r#"{{"type":"turn.completed"}}"#);
 }

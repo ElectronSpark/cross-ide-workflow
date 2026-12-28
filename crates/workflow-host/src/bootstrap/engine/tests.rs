@@ -114,7 +114,9 @@ fn escalation_review_returns_existing_branch_and_stops_automatic_revision() {
             assert_eq!(j.owner, REPORT_OWNER);
             assert_eq!(j.state, "returned");
             assert_eq!(j.phase, "work");
-            assert_eq!(j.review, BLOCKED_REPLY);
+            assert_eq!(j.review, REPORT_REVIEW_NOTE);
+            assert_eq!(j.reason, REPORT_REVIEW_NOTE);
+            assert_eq!(j.prior[0]["review"], REPORT_REVIEW_NOTE);
             assert!(j.binding.is_none());
             assert_eq!(receipt["binding"], json!(before.items[0].binding));
             assert_eq!(s.native.view("test", false, Some(1))["remaining"], 0);

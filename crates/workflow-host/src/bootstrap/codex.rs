@@ -161,6 +161,20 @@ pub(super) fn agent(home: &Path, run: u64, expected: &str) -> R<()> {
         &serde_json::to_vec(&receipt).map_err(err)?,
     )
 }
+fn receipt_text(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed
+        .lines()
+        .next()
+        .is_some_and(|line| matches!(line, "ESCALATE" | "BLOCKED"))
+    {
+        // Keep the original first line when trimming could change signal recognition.
+        text.into()
+    } else {
+        trimmed.into()
+    }
+}
+
 fn execute(cfg: &Config, dir: &Path, req: &Request, out: &mut ResultFile) -> R<()> {
     if !cfg.codex_digest.is_empty()
         && cfg.codex_digest != format!("{:x}", Sha256::digest(fs::read(&cfg.codex).map_err(err)?))
@@ -280,7 +294,7 @@ fn execute(cfg: &Config, dir: &Path, req: &Request, out: &mut ResultFile) -> R<(
             Some("turn.started") => {}
             Some("item.completed") if v["item"]["type"] == "agent_message" => {
                 if v["item"]["phase"] != "commentary" {
-                    out.text = v["item"]["text"].as_str().unwrap_or("").trim().to_string()
+                    out.text = receipt_text(v["item"]["text"].as_str().unwrap_or(""))
                 }
             }
             Some("item.completed" | "item.started") if v["item"]["type"] == "reasoning" => {}
@@ -306,4 +320,24 @@ fn execute(cfg: &Config, dir: &Path, req: &Request, out: &mut ResultFile) -> R<(
         return Err("输出缺失、超限或复核会话原号不符".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod receipt_text_tests {
+    use super::receipt_text;
+
+    #[test]
+    fn preserves_report_signal_position_without_changing_regular_codex_output() {
+        for raw in [
+            " ESCALATE\n{}",
+            "\nBLOCKED\n{}",
+            "ESCALATE\r\n{} ",
+            "BLOCKED ",
+        ] {
+            assert_eq!(receipt_text(raw), raw);
+        }
+        for raw in ["候选", " CLEAN \n", "\nPASS\n依据 "] {
+            assert_eq!(receipt_text(raw), raw.trim());
+        }
+    }
 }

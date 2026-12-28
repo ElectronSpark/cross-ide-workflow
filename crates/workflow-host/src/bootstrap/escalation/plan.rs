@@ -41,6 +41,8 @@ enum Command {
         id: u64,
         version: u64,
         reason: String,
+        #[serde(default, deserialize_with = "replacement")]
+        replace_digest: Option<String>,
     },
     Decompose {
         id: u64,
@@ -48,6 +50,10 @@ enum Command {
         reason: String,
         digest: String,
     },
+}
+
+fn replacement<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 
 pub(in crate::bootstrap) fn check_call(bytes: &[u8]) -> R<()> {
@@ -58,7 +64,11 @@ pub(in crate::bootstrap) fn check_call(bytes: &[u8]) -> R<()> {
     }
     let request: Request =
         serde_json::from_slice(bytes).map_err(|_| "拆分请求字段缺失、重复或无效")?;
-    if let Command::Decompose { digest, .. } = request._body
+    if let Command::Decompose { digest, .. }
+    | Command::Plan {
+        replace_digest: Some(digest),
+        ..
+    } = request._body
         && !digest_valid(&digest)
     {
         return Err("候选摘要须为 64 位小写 SHA-256".into());
@@ -125,6 +135,48 @@ fn parse_design(raw: &str, modules: &[String]) -> R<Design> {
         }
     }
     Ok(design)
+}
+
+fn check_design(s: &Office, case: &Case, designer: &Job) -> R<Design> {
+    let design = parse_design(&designer.candidate, &case.report.modules)?;
+    let existing: BTreeMap<_, _> = s
+        .items
+        .iter()
+        .map(|job| (normalized(&job.detail), job.id))
+        .collect();
+    for part in &design.parts {
+        if let Some(id) = existing.get(&normalized(&part.task)) {
+            return Err(format!(
+                "{} 已有相同工作内容，请核对工单 #{id}",
+                part.clause
+            ));
+        }
+    }
+    Ok(design)
+}
+
+pub(in crate::bootstrap) fn before_accept(
+    tx: &dyn Tx,
+    s: &Office,
+    job: &Job,
+) -> Result<R<()>, Error> {
+    for case in load(tx)?.cases {
+        if case
+            .plan
+            .as_ref()
+            .is_some_and(|plan| plan.designer == job.id)
+        {
+            if case.state != "planning" {
+                return Ok(Err("须核对原设计单与当前上报案".into()));
+            }
+            if let Err(reason) = check_design(s, &case, job) {
+                return Ok(Err(format!(
+                    "{reason}。尚未签收，请沿设计单退回修订后重新独验"
+                )));
+            }
+        }
+    }
+    Ok(Ok(()))
 }
 
 fn next_job(s: &Office, offset: u64) -> Result<u64, Error> {
@@ -219,18 +271,25 @@ pub(in crate::bootstrap) fn apply(
     let Ok(command) = serde_json::from_value(body.clone()) else {
         return Ok(Err("拆分请求字段缺失或无效".into()));
     };
-    let (id, version, reason, digest) = match &command {
+    let (id, version, reason, digest, replacing) = match &command {
         Command::Plan {
             id,
             version,
             reason,
-        } => (*id, *version, reason.as_str(), None),
+            replace_digest,
+        } => (
+            *id,
+            *version,
+            reason.as_str(),
+            replace_digest.as_deref(),
+            replace_digest.is_some(),
+        ),
         Command::Decompose {
             id,
             version,
             reason,
             digest,
-        } => (*id, *version, reason.as_str(), Some(digest.as_str())),
+        } => (*id, *version, reason.as_str(), Some(digest.as_str()), false),
     };
     if id == 0 || !text_valid(reason, 400) || digest.is_some_and(|value| !digest_valid(value)) {
         return Ok(Err("请提供脱敏核准依据及有效的候选摘要".into()));
@@ -293,6 +352,7 @@ pub(in crate::bootstrap) fn apply(
         return Ok(Err("请先解除停令、核清在途和未决并撤销剩余通道额度".into()));
     }
 
+    let mut replaced = None;
     let (mut plan, jobs, next_state, op) = if let Some(digest) = digest {
         let Some(plan) = case.plan.as_ref().filter(|plan| {
             case.state == "planning"
@@ -318,23 +378,42 @@ pub(in crate::bootstrap) fn apply(
         {
             return Ok(Err("须核对本案设计单的独验、签收及当前候选摘要".into()));
         }
-        let design = match parse_design(&designer.candidate, &case.report.modules) {
-            Ok(design) => design,
-            Err(reason) => return Ok(Err(reason)),
-        };
-        let existing: BTreeSet<_> = s.items.iter().map(|job| normalized(&job.detail)).collect();
-        if design
-            .parts
-            .iter()
-            .any(|part| existing.contains(&normalized(&part.task)))
-        {
-            return Ok(Err("已有相同工作内容，请核对原号".into()));
+        match (check_design(s, case, designer), replacing) {
+            (Ok(design), false) => {
+                let jobs = child_jobs(s, case, &design, at)?;
+                let mut plan = plan.clone();
+                plan.digest = digest.into();
+                plan.design = Some(design);
+                (plan, jobs, "planned", "decompose")
+            }
+            (Ok(_), true) => return Ok(Err("原设计仍可拆分，不可重复登记设计单".into())),
+            (Err(conflict), false) => {
+                return Ok(Err(format!(
+                    "{conflict}。请核对原件。如需重拟，用 plan 的 replace_digest 指定本次已签收摘要，须另批并重新独验"
+                )));
+            }
+            (Err(conflict), true) => {
+                // Preserve the signed order. Its replacement is an independent,
+                // unapproved design job, never an edit to an accepted candidate.
+                let mut revised = designer_job(s, case, parent, at)?;
+                revised
+                    .title
+                    .push_str(&format!(" · 重拟原设计 #{}", designer.id));
+                revised.detail.push_str(&format!(
+                    "\n重拟原因：{conflict}。请核对既有工作边界，禁止改写文字重复登记。材料不足时按原协议上报。"
+                ));
+                replaced = Some(designer.id);
+                (
+                    Plan {
+                        designer: revised.id,
+                        ..plan.clone()
+                    },
+                    vec![revised],
+                    "planning",
+                    "replan",
+                )
+            }
         }
-        let jobs = child_jobs(s, case, &design, at)?;
-        let mut plan = plan.clone();
-        plan.digest = digest.into();
-        plan.design = Some(design);
-        (plan, jobs, "planned", "decompose")
     } else {
         if case.state != "open" || case.plan.is_some() || !text_valid(&case.report.evidence, 400) {
             return Ok(Err("请核对开放上报案及可转交的脱敏证据".into()));
@@ -360,8 +439,12 @@ pub(in crate::bootstrap) fn apply(
     if next_state == "planned" {
         plan.children = ids.clone();
     }
-    case.history
-        .push(json!({"kind":op,"at":at,"reason":reason,"jobs":ids}));
+    let mut event = json!({"kind":op,"at":at,"reason":reason,"jobs":ids});
+    if let Some(old) = replaced {
+        event["replaced_designer"] = json!(old);
+        event["replaced_digest"] = json!(digest);
+    }
+    case.history.push(event);
     case.state = next_state.into();
     case.plan = Some(plan.clone());
     save(tx, &mut book)?;
@@ -375,6 +458,11 @@ pub(in crate::bootstrap) fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use workflow_application::{
+        Ledger,
+        escalation::{Kind, Report},
+    };
+    use workflow_store::MemoryLedger;
 
     fn design() -> Value {
         json!({"design":"统一批次号语义","alternative":"保留各端兼容适配","reason":"保留旧件回读",
@@ -413,11 +501,105 @@ mod tests {
     }
 
     #[test]
+    fn acceptance_rechecks_the_bound_design_without_consuming_a_review() {
+        let parent = Job {
+            id: 1,
+            group: 1,
+            phase: "work".into(),
+            state: "blocked".into(),
+            task: 9,
+            attempt: 1,
+            run: 11,
+            detail: "原单".into(),
+            ..Job::default()
+        };
+        let report = Report {
+            kind: Kind::Design,
+            severity: 2,
+            complexity: "complex".into(),
+            modules: vec!["reader".into(), "writer".into()],
+            evidence: "读写不一致".into(),
+            proposal: "明确接口".into(),
+        };
+        let mut s = Office {
+            serial: parent.run,
+            items: vec![parent],
+            ..Office::default()
+        };
+        MemoryLedger::default()
+            .transact(|tx| {
+                super::super::record(tx, &s.items[0], report)?;
+                let result = apply(
+                    tx,
+                    &mut s,
+                    "test",
+                    &json!({
+                        "op":"plan","id":1,"version":1,"reason":"核对读写两端"
+                    }),
+                )?
+                .unwrap();
+                assert_eq!(result["designer"], 2);
+                let designer = &mut s.items[1];
+                designer.state = "acceptance".into();
+                designer.reviewer = "00000000-0000-4000-8000-000000000002".into();
+                designer.candidate = design().to_string();
+                assert!(before_accept(tx, &s, &s.items[1])?.is_ok());
+                let mut wrong_scope = design();
+                wrong_scope["parts"][1]["module"] = json!("third");
+                for raw in ["非设计候选".into(), wrong_scope.to_string()] {
+                    s.items[1].candidate = raw;
+                    let prior = s.clone();
+                    assert!(
+                        before_accept(tx, &s, &s.items[1])?
+                            .unwrap_err()
+                            .contains("退回修订")
+                    );
+                    assert_eq!(s, prior);
+                }
+                s.items[1].candidate = design().to_string();
+                s.items.push(Job {
+                    id: 3,
+                    group: 3,
+                    detail: "  补生成器的缺省输出测试　".into(),
+                    ..Job::default()
+                });
+                assert!(before_accept(tx, &s, &s.items[2])?.is_ok());
+                let prior = s.clone();
+                let duplicate = before_accept(tx, &s, &s.items[1])?.unwrap_err();
+                assert!(duplicate.contains("#3"));
+                assert_eq!(s, prior);
+                s.items[1].author = "00000000-0000-4000-8000-000000000001".into();
+                let prior = s.clone();
+                let digest = format!("{:x}", Sha256::digest(s.items[1].candidate.as_bytes()));
+                // A matching digest and a duplicate cannot replace unsigned work.
+                let request = json!({
+                    "op":"plan","id":1,"version":2,"reason":"已有任务","replace_digest":digest
+                });
+                assert!(apply(tx, &mut s, "test", &request)?.is_err());
+                assert_eq!(s, prior);
+                assert_eq!(load(tx)?.version, 2);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn plan_and_decomposition_commands_check_original_json_fields() {
         assert!(
             check_call(br#"{"body":{"op":"plan","id":1,"version":2,"reason":"check"}}"#).is_ok()
         );
         let digest = "a".repeat(64);
+        for (value, valid) in [
+            (json!(digest), true),
+            (Value::Null, false),
+            (json!("bad"), false),
+        ] {
+            let request = json!({"body":{"op":"plan","id":1,"version":2,"reason":"check","replace_digest":value}});
+            assert_eq!(
+                check_call(&serde_json::to_vec(&request).unwrap()).is_ok(),
+                valid
+            );
+        }
         let request =
             json!({"body":{"op":"decompose","id":1,"version":2,"reason":"check","digest":digest}});
         assert!(check_call(&serde_json::to_vec(&request).unwrap()).is_ok());
