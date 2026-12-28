@@ -30,7 +30,7 @@ fn prepare(
     let before = journal.db.head().unwrap();
     let holder = journal.claim_new(old, claim).unwrap();
     let recorded = journal.db.head().unwrap();
-    assert_eq!(recorded.revision, before.revision + 2);
+    assert_eq!(recorded.revision, before.revision + 3);
     let snapshot = freeze(old, holder).unwrap();
     let ticket = journal.register(&snapshot).unwrap();
     assert_eq!(journal.db.head().unwrap(), recorded);
@@ -788,7 +788,7 @@ fn registered_original_keeps_job_and_branch(requested: bool, finding: Option<Fin
         .claim_new(&mut current, claim(21, 22, OTHER, &base, Part::Right))
         .unwrap();
     let after = journal.db.head().unwrap();
-    assert_eq!(after.revision, head.revision + 2);
+    assert_eq!(after.revision, head.revision + 3);
     let snapshot = freeze(&current, unrelated).unwrap();
     journal.register(&snapshot).unwrap();
     assert_eq!(journal.db.head().unwrap(), after);
@@ -847,7 +847,7 @@ fn plain_claim_survives_lost_reply() {
         )
         .unwrap();
     let watermark = journal.db.head().unwrap();
-    assert_eq!(watermark.revision, initial.revision + 2);
+    assert_eq!(watermark.revision, initial.revision + 3);
     let trees = registered(old.repo);
     // The caller loses the original reply and never asks to register the checkout.
     drop(old);
@@ -872,7 +872,7 @@ fn plain_claim_survives_lost_reply() {
     let unrelated = journal
         .claim_new(&mut current, claim(21, 22, OTHER, &base, Part::Right))
         .unwrap();
-    assert_eq!(journal.db.head().unwrap().revision, watermark.revision + 2);
+    assert_eq!(journal.db.head().unwrap().revision, watermark.revision + 3);
     assert_ne!(current.leases.rows[&unrelated.fence].dir, tree);
     assert_eq!(fs::read(tree.join("left")).unwrap(), b"preserve my edit\n");
 }
@@ -963,7 +963,7 @@ fn ordinary_checkout_obstruction_consumes_its_fence_and_keeps_running_unrelated_
     let original = || claim(11, 12, MAIN, &base, Part::Left);
     assert!(journal.claim_new(&mut lab, original()).is_err());
     let reserved = journal.db.head().unwrap();
-    assert_eq!(reserved.revision, start.revision + 1);
+    assert_eq!(reserved.revision, start.revision + 2);
     assert_eq!(lab.leases.next_fence, 1);
     assert!(journal.claim_new(&mut lab, original()).is_err());
     assert_eq!(journal.db.head().unwrap(), reserved);
@@ -978,7 +978,7 @@ fn ordinary_checkout_obstruction_consumes_its_fence_and_keeps_running_unrelated_
         lab.leases.rows[&other.fence].dir,
         lab.repo.fixture_root().join("tree-2")
     );
-    assert_eq!(journal.db.head().unwrap().revision, reserved.revision + 2);
+    assert_eq!(journal.db.head().unwrap().revision, reserved.revision + 3);
     assert!(obstruction.is_dir() && fs::read_dir(obstruction).unwrap().next().is_none());
 }
 
@@ -1010,7 +1010,7 @@ fn ordinary_pending_claim_blocks_late_registration_and_replacement() {
     pending.parts.insert(Part::Right);
     assert!(journal.claim_new(&mut lab, pending).is_err());
     let reserved = journal.db.head().unwrap();
-    assert_eq!(reserved.revision, start.revision + 1);
+    assert_eq!(reserved.revision, start.revision + 2);
     let trees = registered(lab.repo);
     let pending_generation = lab.leases.generation;
     drop(lab);

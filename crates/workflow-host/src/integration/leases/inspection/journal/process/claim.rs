@@ -64,6 +64,7 @@ pub(super) fn run_child(root: &Path) -> Check<()> {
     let mut lab = Lab::new(&mut repo)?;
     let stage = match packet.stage.as_str() {
         "intent" => Some("intent"),
+        "launch" => Some("launch"),
         "checkout" => Some("checkout"),
         "written" => None,
         _ => return Err("unknown claim crash stage".into()),
@@ -139,18 +140,23 @@ fn claim_crash(stage: &str) -> Check<()> {
 
     let journal = Journal::open(&repo, &anchor)?;
     let stable = head(&journal)?;
-    assert_eq!(
-        stable.revision,
-        waterline.revision + if stage == "written" { 2 } else { 1 }
-    );
+    let (advances, prepared) = match stage {
+        "intent" => (1, Some(true)),
+        "launch" | "checkout" => (2, Some(false)),
+        "written" => (3, None),
+        _ => return Err("unknown claim crash stage".into()),
+    };
+    assert_eq!(stable.revision, waterline.revision + advances);
     let proposal = independent(&base);
     let generation = journal
         .claim_generation(&proposal)?
         .ok_or("claim generation was lost")?;
     assert!(generation > initial.generation);
+    assert_eq!(journal.claim_prepared(generation, &proposal)?, prepared);
     let mut wrong = independent(&base);
     wrong.owner += 1;
     assert!(journal.claim_generation(&wrong).is_err());
+    assert!(journal.claim_prepared(generation, &wrong).is_err());
     let mut wrong_part = independent(&base);
     wrong_part.parts = [Part::Left].into();
     assert!(journal.claim_generation(&wrong_part).is_err());
@@ -164,6 +170,7 @@ fn claim_crash(stage: &str) -> Check<()> {
     absent.job = 7;
     absent.branch = LATER;
     assert_eq!(journal.claim_generation(&absent)?, None);
+    assert_eq!(journal.claim_prepared(generation, &absent)?, None);
     assert!(journal.registered_ticket(0, &proposal).is_err());
     assert!(journal.claim_site(&repo, 0, &proposal).is_err());
     assert_eq!(head(&journal)?, stable);
@@ -238,7 +245,7 @@ fn claim_crash(stage: &str) -> Check<()> {
         disjoint.parts = [Part::Left].into();
         let unrelated = journal.claim_new(&mut later, disjoint)?;
         assert_eq!(later.leases.held(unrelated)?.dir, root.join("tree-3"));
-        assert_eq!(head(&journal)?.revision, stable.revision + 2);
+        assert_eq!(head(&journal)?.revision, stable.revision + 3);
         assert_eq!(child_tree.try_exists().map_err(io_error)?, has_tree);
         assert!(journal.registered_ticket(generation, &proposal).is_err());
         return Ok(());
@@ -341,6 +348,11 @@ fn legacy_generation_ambiguity() -> Check<()> {
 #[test]
 fn pending_claim_survives_interruption_before_checkout() -> Check<()> {
     claim_crash("intent")
+}
+
+#[test]
+fn launched_claim_survives_interruption_before_checkout() -> Check<()> {
+    claim_crash("launch")
 }
 
 #[test]

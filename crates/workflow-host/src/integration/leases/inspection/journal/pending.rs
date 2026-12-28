@@ -2,6 +2,10 @@
 use super::super::Allocation;
 use super::*;
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Pending {
@@ -13,6 +17,8 @@ pub(super) struct Pending {
     pub(super) base: String,
     pub(super) parts: u8,
     pub(super) fence: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(super) prepared: bool,
 }
 
 impl Pending {
@@ -26,6 +32,7 @@ impl Pending {
             base: claim.base.into(),
             parts: requested_parts(claim),
             fence,
+            prepared: false,
         }
     }
 

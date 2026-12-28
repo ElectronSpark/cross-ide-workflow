@@ -527,8 +527,8 @@ fn interrupted_coordinator_reopens_one_intent_after_its_writer_stops() -> Check<
         )?;
         let custody = head(&takeover)?;
         require(
-            custody.revision == intent.revision + 2,
-            "claim did not record one intent and one registration",
+            custody.revision == intent.revision + 3,
+            "claim did not record a prepared intent, a launch transition and a registration",
         )?;
         let lease = replacement.leases.held(active)?;
         require(

@@ -496,7 +496,8 @@ impl Journal {
         let first = lab.repo.next_checkout_number()?;
         let pending = self.transact(|tx, mut state| {
             let tree = state.next_available(first)?;
-            let intent = Pending::new(tree, generation, fence, &claim);
+            let mut intent = Pending::new(tree, generation, fence, &claim);
+            intent.prepared = true;
             if !intent.valid() {
                 return Err(Error::InvalidData);
             }
@@ -512,6 +513,20 @@ impl Journal {
             lab.repo.next_checkout_number()? == first,
             "ordinary checkout number changed",
         )?;
+        let pending = self.transact(|tx, mut state| {
+            let current = state
+                .meta
+                .pending
+                .iter_mut()
+                .find(|intent| **intent == pending && intent.prepared)
+                .ok_or(Error::InvalidData)?;
+            current.prepared = false;
+            let launched = current.clone();
+            tx.put("office", META, encode(&state.meta)?)?;
+            Ok(launched)
+        })?;
+        #[cfg(all(test, any(unix, windows)))]
+        process::claim_checkpoint("launch", generation);
         let holder = match lab.claim_checked(claim, Some(pending.tree)) {
             Ok(holder) => holder,
             Err(error) => {
@@ -671,6 +686,18 @@ impl Journal {
             ClaimRecord::Pending { intent, .. } => intent.generation,
             ClaimRecord::Registered(row) => row.snapshot.allocation.generation,
         }))
+    }
+
+    /// Inspect whether an original pending claim is still before Git launch.
+    pub(in crate::integration::leases) fn claim_prepared(
+        &self,
+        generation: u64,
+        claim: &Claim<'_>,
+    ) -> super::Check<Option<bool>> {
+        Ok(match self.lookup_claim(generation, claim)? {
+            Some(ClaimRecord::Pending { intent, .. }) => Some(intent.prepared),
+            _ => None,
+        })
     }
 
     pub(in crate::integration::leases) fn registered_ticket(
@@ -1013,7 +1040,7 @@ mod tests {
             .claim_new(&mut lab, claim(1, branch, Part::Left))
             .unwrap();
         let locked = journal.db.head().unwrap();
-        assert_eq!(locked.revision, start.revision + 2);
+        assert_eq!(locked.revision, start.revision + 3);
         let snapshot = freeze(&lab, first).unwrap();
         assert_eq!(
             journal.register(&snapshot).unwrap(),
@@ -1026,7 +1053,7 @@ mod tests {
             .unwrap();
         assert_eq!(first.generation, second.generation);
         let committed = journal.db.head().unwrap();
-        assert_eq!(committed.revision, locked.revision + 2);
+        assert_eq!(committed.revision, locked.revision + 3);
         drop(lab);
         drop(journal);
 
@@ -1222,6 +1249,14 @@ mod tests {
         };
         let generation = lab.leases.generation;
         let intent = Pending::new(1, generation, 1, &claim(1, branch, Part::Left));
+        let legacy = encode(&intent).unwrap();
+        assert!(
+            serde_json::from_slice::<serde_json::Value>(&legacy)
+                .unwrap()
+                .get("prepared")
+                .is_none()
+        );
+        assert_eq!(decode::<Pending>(&legacy).unwrap(), intent);
         journal
             .transact(|tx, mut state| {
                 state.meta.generation = generation;
@@ -1268,7 +1303,17 @@ mod tests {
             lab.leases.rows[&next.fence].dir,
             lab.repo.fixture_root().join("tree-2")
         );
-        assert_eq!(journal.db.head().unwrap().revision, reserved.revision + 2);
+        assert_eq!(journal.db.head().unwrap().revision, reserved.revision + 3);
+        assert_eq!(
+            journal.claim_prepared(generation, &lookup).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            journal
+                .claim_prepared(next.generation, &claim(2, other, Part::Right))
+                .unwrap(),
+            None
+        );
         assert!(journal.registered_ticket(generation, &lookup).is_err());
         let after_claim = journal.db.head().unwrap();
         let displaced = worktrees.with_file_name("retained-worktrees");
