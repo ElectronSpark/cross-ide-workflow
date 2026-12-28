@@ -1,4 +1,4 @@
-//! Check the controller's own original collaboration envelope without replaying it.
+//! Check an authorized caller's own original envelope without replaying it.
 use super::*;
 
 #[derive(Deserialize)]
@@ -96,6 +96,97 @@ pub(super) fn query(db: &SqliteLedger, actor: u64, bytes: &[u8]) -> R<Value> {
         ))
     })
     .map_err(err)?
+}
+
+const REPAIR_RECEIPTS: &str = "team_repair_receipts_v1";
+pub(super) const REPAIR_DENIED: &str = "无法核对本岗原修订回执";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RepairReceipt {
+    reviewer: (u64, u64, u64),
+    epoch: String,
+    digest: String,
+    accepted: bool,
+}
+
+pub(super) fn bind_repair(
+    tx: &mut dyn Tx,
+    key: &str,
+    reviewer: (u64, u64, u64),
+    epoch: &str,
+    digest: &str,
+    accepted: bool,
+) -> Result<(), Error> {
+    if tx.get(REPAIR_RECEIPTS, key)?.is_some() {
+        return Err(Error::InvalidData);
+    }
+    let binding = RepairReceipt {
+        reviewer,
+        epoch: epoch.into(),
+        digest: digest.into(),
+        accepted,
+    };
+    tx.put(
+        REPAIR_RECEIPTS,
+        key,
+        serde_json::to_vec(&binding).map_err(|_| Error::InvalidData)?,
+    )
+}
+
+pub(super) fn query_repair(
+    db: &SqliteLedger,
+    actor: u64,
+    bytes: &[u8],
+    epoch: &str,
+    pilot_writable: bool,
+) -> R<Value> {
+    if !pilot_writable || !registry::is_independent_actor(actor) {
+        return Err(REPAIR_DENIED.into());
+    }
+    let original = parse(bytes).map_err(|_| REPAIR_DENIED)?;
+    if original.area != "resource_center"
+        || !matches!(
+            original.body["op"].as_str(),
+            Some("submit_repair" | "verify_repair")
+        )
+    {
+        return Err(REPAIR_DENIED.into());
+    }
+    let normalized = serde_json::to_vec(&original).map_err(|_| REPAIR_DENIED)?;
+    resource_center::check_call(&normalized).map_err(|_| REPAIR_DENIED)?;
+    let digest = original.digest().map_err(|_| REPAIR_DENIED)?;
+    let key = format!("{actor}-{}", original.request);
+    let accepted = db
+        .transact(|tx| {
+            let reviewer = registry::reviewer(tx, actor, epoch)?
+                .binding()
+                .ok_or(Error::InvalidData)?;
+            match (
+                tx.get("team_receipts", &key)?,
+                tx.get(REPAIR_RECEIPTS, &key)?,
+            ) {
+                (None, None) => Ok(None),
+                (Some(raw), Some(binding)) => {
+                    let (prior, reply): (String, Result<(), String>) =
+                        serde_json::from_slice(&raw).map_err(|_| Error::InvalidData)?;
+                    let binding: RepairReceipt =
+                        serde_json::from_slice(&binding).map_err(|_| Error::InvalidData)?;
+                    if prior != digest
+                        || binding.digest != digest
+                        || binding.reviewer != reviewer
+                        || binding.epoch != epoch
+                        || binding.accepted != reply.is_ok()
+                    {
+                        return Err(Error::InvalidData);
+                    }
+                    Ok(Some(binding.accepted))
+                }
+                _ => Err(Error::InvalidData),
+            }
+        })
+        .map_err(|_| REPAIR_DENIED)?;
+    Ok(json!({"request":original.request,"found":accepted.is_some(),"accepted":accepted}))
 }
 
 #[cfg(test)]
@@ -205,5 +296,278 @@ mod tests {
             json!({"request":cmd["request"],"found":false,"accepted":null})
         );
         assert_eq!(db.head().unwrap(), before);
+    }
+
+    const EPOCH: &str = "isolated-repair";
+    const WORKER: u64 = 4;
+    const VERIFIER: u64 = 5;
+
+    fn command(db: &SqliteLedger, num: u64, area: &str, body: Value) -> Value {
+        let expected = Office::snapshot(db).unwrap().revision;
+        json!({"area":area,"request":format!("{num:036}"),"expected":expected,"body":body})
+    }
+
+    fn submit(db: &SqliteLedger, actor: u64, pilot: bool, body: &Value) -> R<Value> {
+        handle(
+            db,
+            actor,
+            body.to_string().as_bytes(),
+            EPOCH,
+            pilot,
+            false,
+            None,
+        )
+    }
+
+    fn seats(db: &SqliteLedger, epoch: &str, credential: u64) {
+        db.transact(|tx| {
+            let mut office = Office::get(tx)?;
+            let registry = json!({
+                "4":{"identity":1,"credential":credential,"epoch":epoch,"writable":true},
+                "5":{"identity":1,"credential":1,"epoch":epoch,"writable":true}
+            });
+            tx.put(
+                "office",
+                "seat_registry",
+                serde_json::to_vec(&registry).unwrap(),
+            )?;
+            office.put(tx)
+        })
+        .unwrap();
+    }
+
+    fn repair_fixture() -> (tempfile::TempDir, SqliteLedger) {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = SqliteLedger::init(&tmp.path().join("db"), PROJECT).unwrap();
+        db.transact(|tx| Office::default().put(tx)).unwrap();
+        for (num, actor) in [(1, WORKER), (2, VERIFIER)] {
+            let role = command(
+                &db,
+                num,
+                "inbox",
+                json!({"op":"inbox_role","role":actor,"active":true,"groups":["checks"]}),
+            );
+            submit(&db, 1, true, &role).unwrap();
+        }
+        seats(&db, EPOCH, 1);
+        (tmp, db)
+    }
+
+    fn verify_body(ticket: u64) -> Value {
+        json!({"op":"verify_repair","id":1,"ticket":ticket,"passed":false,"evidence":"isolated check"})
+    }
+
+    fn disposition(original: &Value, accepted: Option<bool>) -> Value {
+        json!({"request":original["request"],"found":accepted.is_some(),"accepted":accepted})
+    }
+
+    #[test]
+    fn repair_lookup_binds_initial_dispositions_without_replaying() {
+        let (_tmp, db) = repair_fixture();
+        for (num, body) in [
+            (
+                3,
+                json!({"op":"register","name":"builder","capacity":1,"unit":"slot",
+                "mode":"logical","online":true,"evidence":"fixture"}),
+            ),
+            (
+                4,
+                json!({"op":"fault","pool":"builder","generation":1,"cause":"offline","evidence":"fixture"}),
+            ),
+        ] {
+            submit(&db, 1, true, &command(&db, num, "resource_center", body)).unwrap();
+        }
+        let delegate = command(
+            &db,
+            5,
+            "resource_center",
+            json!({"op":"delegate_repair",
+            "id":1,"worker":WORKER,"verifier":VERIFIER,"evidence":"fixture"}),
+        );
+        let grant = submit(&db, 1, true, &delegate).unwrap()["grant"]
+            .as_u64()
+            .unwrap();
+        let original = command(
+            &db,
+            6,
+            "resource_center",
+            json!({"op":"submit_repair","id":1,"grant":grant,"evidence":"isolated work"}),
+        );
+        let ticket = submit(&db, WORKER, true, &original).unwrap()["ticket"]
+            .as_u64()
+            .unwrap();
+        let wrong = command(&db, 7, "resource_center", verify_body(ticket + 1));
+        assert!(submit(&db, VERIFIER, true, &wrong).is_err());
+        let mut stale = command(&db, 9, "resource_center", verify_body(ticket));
+        stale["expected"] = json!(0);
+        assert!(submit(&db, VERIFIER, true, &stale).is_err());
+        let review = command(&db, 8, "resource_center", verify_body(ticket));
+        assert_eq!(
+            submit(&db, VERIFIER, true, &review).unwrap()["passed"],
+            false
+        );
+        let before = db.head().unwrap();
+        for (actor, old, outcome) in [
+            (WORKER, &original, Some(true)),
+            (VERIFIER, &original, None),
+            (VERIFIER, &wrong, Some(false)),
+            (VERIFIER, &stale, Some(false)),
+            (VERIFIER, &review, Some(true)),
+        ] {
+            assert_eq!(
+                handle(&db, actor, &wire(old), EPOCH, true, false, None).unwrap(),
+                disposition(old, outcome)
+            );
+        }
+        let mut altered = original.clone();
+        altered["body"]["evidence"] = json!("other content");
+        assert_eq!(
+            handle(&db, WORKER, &wire(&altered), EPOCH, true, false, None).unwrap_err(),
+            REPAIR_DENIED
+        );
+        assert_eq!(
+            submit(&db, WORKER, true, &original).unwrap(),
+            json!({"replay":true})
+        );
+        assert_eq!(db.head().unwrap(), before);
+
+        seats(&db, EPOCH, 2);
+        assert_eq!(
+            query_repair(&db, WORKER, &wire(&original), EPOCH, true).unwrap_err(),
+            REPAIR_DENIED
+        );
+        seats(&db, "new-epoch", 1);
+        assert_eq!(
+            query_repair(&db, VERIFIER, &wire(&review), "new-epoch", true).unwrap_err(),
+            REPAIR_DENIED
+        );
+    }
+
+    #[test]
+    fn repair_lookup_denies_legacy_inconsistent_and_out_of_scope_receipts() {
+        let (_tmp, db) = repair_fixture();
+        let legacy = command(&db, 3, "resource_center", verify_body(123));
+        assert!(submit(&db, VERIFIER, false, &legacy).is_err());
+        let legacy_head = db.head().unwrap();
+        assert!(submit(&db, VERIFIER, true, &legacy).is_err());
+        assert_eq!(
+            query_repair(&db, VERIFIER, &wire(&legacy), EPOCH, true).unwrap_err(),
+            REPAIR_DENIED
+        );
+        assert_eq!(
+            handle(
+                &db,
+                VERIFIER,
+                &json!({"area":"receipt","request":legacy["request"]})
+                    .to_string()
+                    .into_bytes(),
+                EPOCH,
+                true,
+                false,
+                None
+            )
+            .unwrap(),
+            json!({"actor":VERIFIER,"request":legacy["request"],"found":true,"accepted":false})
+        );
+        assert_eq!(db.head().unwrap(), legacy_head);
+
+        let recorded = command(&db, 4, "resource_center", verify_body(123));
+        assert!(submit(&db, VERIFIER, true, &recorded).is_err());
+        let boundary_head = db.head().unwrap();
+        let recorded_wire = wire(&recorded);
+        assert_eq!(
+            query_repair(&db, VERIFIER, &recorded_wire, EPOCH, true).unwrap(),
+            disposition(&recorded, Some(false))
+        );
+        for (actor, pilot, readonly) in [
+            (VERIFIER, false, false),
+            (VERIFIER, true, true),
+            (antigravity::ACTOR, true, false),
+        ] {
+            assert_eq!(
+                handle(&db, actor, &recorded_wire, EPOCH, pilot, readonly, None).unwrap_err(),
+                REPAIR_DENIED
+            );
+        }
+        assert_eq!(db.head().unwrap(), boundary_head);
+
+        let format_head = db.head().unwrap();
+        let missing = command(&db, 5, "resource_center", verify_body(123));
+        assert_eq!(
+            query_repair(&db, VERIFIER, &wire(&missing), EPOCH, true).unwrap(),
+            disposition(&missing, None)
+        );
+        for body in [
+            json!({"op":"repair","id":1,"verifier":VERIFIER,"evidence":"fixture"}),
+            json!({"op":"verify_repair","id":1,"ticket":123,"passed":false,"evidence":"fixture","extra":1}),
+            json!({"op":"verify_repair","id":1,"ticket":123,"passed":0,"evidence":"fixture"}),
+        ] {
+            let mut bad = missing.clone();
+            bad["body"] = body;
+            assert_eq!(
+                query_repair(&db, VERIFIER, &wire(&bad), EPOCH, true).unwrap_err(),
+                REPAIR_DENIED
+            );
+        }
+        let plain = std::str::from_utf8(&recorded_wire).unwrap();
+        let duplicated = plain.replacen(r#""ticket":123"#, r#""ticket":123,"ticket":123"#, 1);
+        assert_ne!(duplicated, plain);
+        assert_eq!(
+            serde_json::from_str::<Value>(&duplicated).unwrap(),
+            serde_json::from_str::<Value>(plain).unwrap()
+        );
+        assert!(filter::strict(plain.as_bytes()).is_ok());
+        assert_eq!(
+            filter::strict(duplicated.as_bytes()).unwrap_err(),
+            "查询字段重复或格式错误"
+        );
+        assert_eq!(
+            query_repair(&db, VERIFIER, duplicated.as_bytes(), EPOCH, true).unwrap_err(),
+            REPAIR_DENIED
+        );
+        assert_eq!(db.head().unwrap(), format_head);
+
+        let orphan = command(&db, 6, "resource_center", verify_body(123));
+        let orphan_key = format!("{VERIFIER}-{}", orphan["request"].as_str().unwrap());
+        db.transact(|tx| {
+            let original = parse(&wire(&orphan)).unwrap();
+            bind_repair(
+                tx,
+                &orphan_key,
+                (VERIFIER, 1, 1),
+                EPOCH,
+                &original.digest().unwrap(),
+                false,
+            )
+        })
+        .unwrap();
+        let orphan_head = db.head().unwrap();
+        assert_eq!(
+            query_repair(&db, VERIFIER, &wire(&orphan), EPOCH, true).unwrap_err(),
+            REPAIR_DENIED
+        );
+        assert!(submit(&db, VERIFIER, true, &orphan).is_err());
+        assert_eq!(db.head().unwrap(), orphan_head);
+
+        assert_eq!(
+            query_repair(&db, VERIFIER, &recorded_wire, EPOCH, true).unwrap(),
+            disposition(&recorded, Some(false))
+        );
+        assert_eq!(db.head().unwrap(), orphan_head);
+        let key = format!("{VERIFIER}-{}", recorded["request"].as_str().unwrap());
+        db.transact(|tx| {
+            let raw = tx.get(REPAIR_RECEIPTS, &key)?.unwrap();
+            let mut binding: RepairReceipt = serde_json::from_slice(&raw).unwrap();
+            assert!(!binding.accepted);
+            binding.accepted = true;
+            tx.put(REPAIR_RECEIPTS, &key, serde_json::to_vec(&binding).unwrap())
+        })
+        .unwrap();
+        let damaged_head = db.head().unwrap();
+        assert_eq!(
+            query_repair(&db, VERIFIER, &recorded_wire, EPOCH, true).unwrap_err(),
+            REPAIR_DENIED
+        );
+        assert_eq!(db.head().unwrap(), damaged_head);
     }
 }

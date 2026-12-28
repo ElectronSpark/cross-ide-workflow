@@ -11,16 +11,19 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 from uuid import uuid4
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from s4_web import Pilot
+from s4b_web import request as team_request
 from s715_roles import waterline
-from s79_roles import fault, incident, repair, role, verify
+from s79_roles import fault, incident, repair, role
 
 MARKER = b'WORKFLOW_S7_SYNTHETIC_EXECUTOR_ONLY_V1'
 OBSERVER, WORKER, REVIEWER = 30, 3, 4
+INACTIVE = 31
 
 
 @contextmanager
@@ -74,6 +77,33 @@ def action(p, op, **body):
                 body=dict(op=op, id=1, evidence='isolated role boundary', **body))
 
 
+def verification(p, ticket):
+    return team_request(p, 'resource_center', 'verify_repair', id=1, ticket=ticket,
+                        passed=True, evidence='synthetic independent check')
+
+
+def exact_receipt(p, original, actor, expected=None):
+    before = waterline(p)
+    reply = p.call('team', dict(area='receipt_query', body=original), actor=actor,
+                   want=409 if expected is None else 200)
+    if expected is None:
+        assert reply['ok'] is False and 'result' not in reply
+    else:
+        found, accepted = expected
+        assert reply == dict(ok=True, result=dict(request=original['request'], found=found, accepted=accepted))
+        assert reply['ok'] is True and reply['result']['found'] is found
+        assert reply['result']['accepted'] is accepted
+    assert waterline(p) == before
+
+
+def own_number_receipt(p, original, actor):
+    before = waterline(p)
+    request = original['request']
+    reply = p.call('team', dict(area='receipt', request=request), actor=actor)['result']
+    assert reply == dict(actor=actor, request=request, found=True, accepted=True)
+    assert waterline(p) == before
+
+
 def prepare(p, mode):
     no_dispatch(p, mode)
     fault(p)
@@ -124,17 +154,25 @@ def selfhost(p, mode):
         else:
             lookup = p.call('team', dict(area='receipt', request=request), actor=actor)['result']
             assert lookup == dict(actor=actor, request=request, found=False, accepted=None)
+            exact_receipt(p, envelope, actor)
         assert waterline(p) == pre
     assert incident(p) == snapshot and waterline(p) == pre
     assert summary(p) == old_summary
     ticket = repair(p, actor=REVIEWER)['ticket']
-    assert verify(p, ticket, 200, actor=REVIEWER)['passed']
+    original = verification(p, ticket)
+    assert p.call('team', original, actor=REVIEWER)['result']['passed']
     assert incident(p)['state'] == 'verified'
+    own_number_receipt(p, original, REVIEWER)
+    for actor in (REVIEWER, WORKER, OBSERVER):
+        exact_receipt(p, original, actor)
     no_dispatch(p, mode)
 
 
 def pilot(p, mode):
     prepare(p, mode)
+    version = tuple(int(part) for part in p.status()['version'].split('.'))
+    assert len(version) == 3
+    supports_exact_repair = version >= (5, 48, 0)
     p.seats[OBSERVER] = p.call('seat', dict(op='observe_health', actor=OBSERVER, guard=1))['seat']
     result = health(p, 200)['result']
     assert result['id'] == 1 and result['state'] == 'open'
@@ -143,10 +181,45 @@ def pilot(p, mode):
     assert withdrawn['withdrawn'] and withdrawn['grant'] == first['grant']
     second = p.call('team', action(p, 'delegate_repair', worker=WORKER, verifier=REVIEWER))['result']
     assert second['grant'] != first['grant']
-    submission = p.call('team', action(p, 'submit_repair', grant=second['grant']), actor=WORKER)['result']
-    assert verify(p, submission['ticket'], 200, actor=REVIEWER)['passed']
+    submission = action(p, 'submit_repair', grant=second['grant'])
+    if supports_exact_repair:
+        exact_receipt(p, submission, WORKER, (False, None))
+    ticket = p.call('team', submission, actor=WORKER)['result']['ticket']
+    original = verification(p, ticket)
+    if supports_exact_repair:
+        exact_receipt(p, original, REVIEWER, (False, None))
+    assert p.call('team', original, actor=REVIEWER)['result']['passed']
     assert incident(p)['state'] == 'verified'
+
+    if supports_exact_repair:
+        pilot_repair_receipts(p, submission, original)
+    else:
+        exact_receipt(p, submission, WORKER)
+        exact_receipt(p, original, REVIEWER)
     no_dispatch(p, mode)
+
+
+def pilot_repair_receipts(p, submission, original):
+    role(p, INACTIVE, active=False)
+    p.issue(INACTIVE)
+    for command, owner, other in ((submission, WORKER, REVIEWER), (original, REVIEWER, WORKER)):
+        exact_receipt(p, command, owner, (True, True))
+        exact_receipt(p, command, other, (False, None))
+        altered = dict(command, body=dict(command['body'], evidence='different original evidence'))
+        exact_receipt(p, altered, owner)
+        for denied in (OBSERVER, INACTIVE):
+            exact_receipt(p, command, denied)
+
+    notice = p.team(1, 'inbox_send', mode='each', roles=[WORKER], groups=['checks'],
+                    summary='isolated non-repair receipt', until=int(time.time()) + 300)
+    unrelated = team_request(p, 'inbox', 'inbox_take', id=notice['id'])
+    assert p.call('team', unrelated, actor=WORKER)['ok'] is True
+    own_number_receipt(p, unrelated, WORKER)
+    exact_receipt(p, unrelated, WORKER)
+
+    rejected = verification(p, original['body']['ticket'] + 1)
+    assert p.call('team', rejected, actor=REVIEWER, want=409)['ok'] is False
+    exact_receipt(p, rejected, REVIEWER, (True, False))
 
 
 def main():

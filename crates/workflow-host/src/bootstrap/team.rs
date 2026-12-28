@@ -528,7 +528,16 @@ fn handle(
     read_only: bool,
     site: Option<validation::Site<'_>>,
 ) -> R<Value> {
-    let cmd: Call = serde_json::from_slice(bytes).map_err(err)?;
+    let cmd: Call = serde_json::from_slice(bytes).map_err(|error| {
+        if actor != 1
+            && serde_json::from_slice::<Value>(bytes)
+                .is_ok_and(|value| value["area"] == "receipt_query")
+        {
+            receipt_query::REPAIR_DENIED.into()
+        } else {
+            err(error)
+        }
+    })?;
     if matches!(
         cmd.area.as_str(),
         "filter" | "relations" | "waits" | "retrieval_query"
@@ -611,6 +620,9 @@ fn handle(
             .transact(|tx| registry::health_projection(tx, actor, epoch, id))
             .map_err(err)?
             .ok_or_else(|| "健康观察凭据或范围无效".into());
+    }
+    if cmd.area == "receipt_query" && actor != 1 {
+        return receipt_query::query_repair(db, actor, bytes, epoch, pilot && !read_only);
     }
     if read_only {
         return Err("该凭据仅限收件计数".into());
@@ -816,7 +828,12 @@ fn handle(
         if actor == antigravity::ACTOR && !t.inbox.active(actor) {
             return Ok(Err("请核对本岗启用状态".into()));
         }
-        if submit_repair && registry::reviewer(tx, actor, epoch)?.binding().is_none() {
+        let submit_binding = if submit_repair {
+            registry::reviewer(tx, actor, epoch)?.binding()
+        } else {
+            None
+        };
+        if submit_repair && submit_binding.is_none() {
             return Ok(Err("请核对当前执行岗登记与凭据".into()));
         }
         if let Some(data) = tx.get("team_receipts", &key)? {
@@ -828,6 +845,13 @@ fn handle(
             // 成功重放仅确认原操作，不重发可能已撤权的正文。
             return Ok(reply.map(|_| json!({"replay":true})));
         }
+        let repair_binding =
+            if pilot && repair_op == Some("verify_repair") && registry::is_independent_actor(actor)
+            {
+                registry::reviewer(tx, actor, epoch)?.binding()
+            } else {
+                submit_binding
+            };
         let mut s = Office::get(tx)?;
         let reply = if cmd.expected != s.revision {
             Err(format!("版本冲突，当前版本 {}，请核对最新状态", s.revision))
@@ -940,8 +964,11 @@ fn handle(
         tx.put(
             "team_receipts",
             &key,
-            serde_json::to_vec(&(digest, receipt)).map_err(|_| Error::InvalidData)?,
+            serde_json::to_vec(&(&digest, receipt)).map_err(|_| Error::InvalidData)?,
         )?;
+        if let Some(binding) = repair_binding {
+            receipt_query::bind_repair(tx, &key, binding, epoch, &digest, reply.is_ok())?;
+        }
         Ok(reply)
     })
     .map_err(err)?
