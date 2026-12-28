@@ -14,12 +14,12 @@ def write(path, content):
     path.write_bytes(content if isinstance(content, bytes) else retention.encoded(content))
 
 
-def snapshot(config, revision, lineage):
+def snapshot(config, revision, lineage, paused=False):
     digest = sha256(b'workflow-s2/v1' + lineage + b'workflow-35').digest()
     base = {'revision': 0, 'lineage': list(lineage), 'digest': list(digest)}
     entries = []
     for index in range(1, revision + 1):
-        office = {'revision': index, 'paused': False, 'items': []}
+        office = {'revision': index, 'paused': paused and index == revision, 'items': []}
         changes = [['office', 'v1', list(retention.encoded(office))]]
         if index == 1:
             changes.append(['office', 'binding', list(sha256(config).digest())])
@@ -37,7 +37,7 @@ class RolloutRetentionTest(unittest.TestCase):
         self.second = self.cut('s75/cut-75e', 3, partial=True)
         self.latest = self.cut('s79/cut712', 4)
 
-    def cut(self, name, revision, partial=False, config=b'{"synthetic":true}'):
+    def cut(self, name, revision, partial=False, config=b'{"synthetic":true}', paused=False):
         cut = self.root / name
         live = cut / 'live'
         lineage = bytes(range(16))
@@ -48,7 +48,7 @@ class RolloutRetentionTest(unittest.TestCase):
         write(live / 'runs' / '7' / 'result.json', {'synthetic': True})
         write(live / 'backups' / 'receipt-synthetic', b'preserve receipt')
         write(cut / 'rollout-note.json', {'outer': True})
-        head, records = snapshot(config, revision, lineage)
+        head, records = snapshot(config, revision, lineage, paused)
         write(live / 'ledger' / 'active', {'generation': 1, 'head': head, 'pending': None})
         write(live / f'backups/snapshot-{revision}/head', head)
         write(live / f'backups/snapshot-{revision}/records', records)
@@ -71,6 +71,20 @@ class RolloutRetentionTest(unittest.TestCase):
         self.assertIsNone(active)
         plan = retention.make_plan(self.root, completed)
         return plan, retention.digest(retention.encoded(plan))
+
+    def test_paused_copy_is_verified_without_resuming(self):
+        retained = self.cut('s79/cutpaused', 5, paused=True)
+        _, pin = self.plan()
+        retention.apply_plan(self.root, pin)
+        self.assertTrue(verify(retained / 'live', 5, None, True)['paused'])
+
+    def test_claimed_pause_must_match_snapshot(self):
+        path = self.latest / 'cold.json'
+        write(path, {**decode(path.read_bytes()), 'paused': True})
+        _, pin = self.plan()
+        with self.assertRaises(retention.Refused):
+            retention.apply_plan(self.root, pin)
+        self.assertTrue((self.older / 'live/ledger/active').exists())
 
     def test_foreign_history_with_matching_lineage_refuses_whole_plan(self):
         self.cut('selfhost51/cut-500', 2, config=b'{"fork":true}')

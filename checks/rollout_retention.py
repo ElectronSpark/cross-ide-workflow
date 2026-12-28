@@ -149,7 +149,7 @@ def read_cut(root, name, ignored, verified=None):
     cold = decode_manifest(raw_cold)
     revision = cold.get('revision')
     need(type(revision) is int and 0 < revision < 2**64 and cold.get('ok') is True
-         and cold.get('offline_tip_checked') is True and cold.get('paused') is False
+         and cold.get('offline_tip_checked') is True and type(cold.get('paused')) is bool
          and cold.get('pending') is False, f'No clean cold verification: {name}')
     prior_path = cut / 'prior-backups.json'
     prior_bytes = read_file(prior_path) if checked(prior_path, stat.S_ISREG, True) else None
@@ -354,7 +354,9 @@ def restore_manifests(root, manifest, proofs):
             live = checked_path(cut, 'live', stat.S_ISDIR)
             requested = range(1, item['revision'] + 1) if index == 0 else ()
             result = verify(live, item['revision'], None, True, prefix_revisions=requested)
-            need(result['ok'] is True and result['offline_tip_checked'] is True and result['paused'] is False
+            recorded = decode_manifest(read_file(cut / 'cold.json'))
+            need(result['ok'] is True and result['offline_tip_checked'] is True
+                 and type(result['paused']) is bool and result['paused'] is recorded.get('paused')
                  and result['pending'] is False and result['snapshot_sha256'] == item['snapshot_sha256'],
                  f'Independent recovery failed: {item["cut"]}')
             if index == 0:
