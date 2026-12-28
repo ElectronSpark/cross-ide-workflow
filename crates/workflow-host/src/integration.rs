@@ -336,6 +336,10 @@ pub fn exercise() -> Result<Vec<String>, String> {
         ready.merge(&mut repo, &mut claims, next, Some(&grant)),
         "approval required",
     )?;
+    blocked(
+        release::VerifiedMerge::reconcile(&mut repo, op, next),
+        "release tip changed",
+    )?;
     ready.merge(&mut repo, &mut claims, next, Some(&Approval(op.clone())))?;
     // Drop the response. The observer must reconstruct the effect from the original ID.
     let wrong = Operation {
@@ -345,7 +349,11 @@ pub fn exercise() -> Result<Vec<String>, String> {
     blocked(repo.cas(op), "reconcile first")?;
     blocked(repo.reconcile(&wrong), "wrong operation")?;
     blocked(repo.observe(&wrong), "wrong receipt")?;
-    repo.reconcile(op)?;
+    let mut releases = release::Endpoint::new(&op.before);
+    {
+        let verified = release::VerifiedMerge::reconcile(&mut repo, op, next)?;
+        releases.exercise(&verified)?;
+    }
     blocked(repo.cas(op), "already issued")?;
     require(
         repo.oid(next.branch)? == op.after && repo.sum(&op.after)? == 10,
@@ -357,8 +365,6 @@ pub fn exercise() -> Result<Vec<String>, String> {
             && repo.run(&["show", &format!("{}:left", new_left.commit)])? == "6",
         "lost edits",
     )?;
-    let mut releases = release::Endpoint::new(&op.before);
-    releases.exercise(op)?;
     let (_, later) = repo.edit(&op.after, "later", "keep me\n")?;
     repo.run(&["update-ref", next.branch, &later, &op.after])?;
     let reverse = repo.reverse(&later, &op.after)?;
@@ -382,6 +388,8 @@ pub fn exercise() -> Result<Vec<String>, String> {
     repo.observe(op)?;
     require(
         repo.oid(next.branch)? == reverse
+            && repo.sum(&reverse)? == repo.sum(&moved)?
+            && repo.oid(&format!("{reverse}^{{tree}}"))? == undo.tree
             && repo.run(&["diff", "--name-only", &moved, &reverse])? == "later"
             && repo.run(&["show", &format!("{reverse}:later")])? == "keep me"
             && releases.counts() == (1, 1),
