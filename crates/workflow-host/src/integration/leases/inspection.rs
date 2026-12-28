@@ -6,12 +6,14 @@ use std::fs::{self, Metadata};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+pub(super) mod journal;
 #[cfg(test)]
 mod process;
 
 type Hash = [u8; 32];
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Allocation {
     root: Hash,
     job: u64,
@@ -20,12 +22,13 @@ struct Allocation {
     fence: u64,
     branch: String,
     base: String,
-    parts: BTreeSet<Part>,
+    parts: u8,
     tree: usize,
     gitfile: Hash,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Artifacts {
     tree: DirectoryIdentity,
     admin: DirectoryIdentity,
@@ -38,6 +41,8 @@ type DirectoryIdentity = (u64, u64);
 #[cfg(not(unix))]
 type DirectoryIdentity = std::time::SystemTime;
 
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Snapshot {
     allocation: Allocation,
     head: String,
@@ -50,7 +55,7 @@ pub(super) struct StopProof {
     wrote: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) enum Finding {
     Retain,
     CleanStopped,
@@ -148,7 +153,8 @@ fn allocation<'lab>(lab: &'lab Lab<'_>, holder: Holder) -> Check<(Allocation, &'
             fence: holder.fence,
             branch: lease.branch.clone(),
             base: lease.base.clone(),
-            parts: lease.parts.clone(),
+            parts: u8::from(lease.parts.contains(&Part::Left))
+                | (u8::from(lease.parts.contains(&Part::Right)) << 1),
             tree,
             gitfile: hash(&lease.identity),
         },

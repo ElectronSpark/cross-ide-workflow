@@ -53,6 +53,15 @@ struct Receipt {
 
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
+fn allocate_generation(floor: u64) -> Option<u64> {
+    GENERATION
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            current.max(floor).checked_add(1)
+        })
+        .ok()
+        .map(|previous| previous.max(floor) + 1)
+}
+
 struct Leases {
     generation: u64,
     next_fence: u64,
@@ -81,15 +90,11 @@ struct Lab<'a> {
 
 impl<'a> Lab<'a> {
     fn new(repo: &'a mut Repository) -> Check<Self> {
-        let previous = GENERATION
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                value.checked_add(1)
-            })
-            .map_err(|_| "generation exhausted")?;
+        let generation = allocate_generation(0).ok_or("generation exhausted")?;
         Ok(Self {
             repo,
             leases: Leases {
-                generation: previous + 1,
+                generation,
                 next_fence: 0,
                 stopped: false,
                 rows: BTreeMap::new(),
@@ -393,6 +398,10 @@ pub(super) fn exercise(repo: &mut Repository, branch: &str) -> Check<()> {
     blocked(lab.claim(claim(other, Part::Right)), "lease overlap")?;
     let renewed = lab.claim(claim(branch, Part::Left))?;
     let renewed_snapshot = inspection::freeze(&lab, renewed)?;
+    let (journal, anchor) = inspection::journal::Journal::create(lab.repo)?;
+    let ticket = journal.register(&renewed_snapshot)?;
+    let review_generation = journal.begin(&ticket, 1)?;
+    drop(journal);
     require(renewed.fence > second.fence, "stale fence reused")?;
     blocked(lab.write(first, 2, edit(&before, b"8\n")), "invalid holder")?;
     lab.release(renewed, 1, true)?;
@@ -406,6 +415,18 @@ pub(super) fn exercise(repo: &mut Repository, branch: &str) -> Check<()> {
     let first_stopped = inspection::stopped(&lab, first)?;
     let second_stopped = inspection::stopped(&lab, second)?;
     let renewed_stopped = inspection::stopped(&lab, renewed)?;
+    let journal = inspection::journal::Journal::open(lab.repo, &anchor)?;
+    require(
+        journal.begin(&ticket, 1)? == review_generation
+            && journal.review(lab.repo, &ticket, 1, &renewed_stopped)?
+                == inspection::journal::Outcome::Recorded(inspection::Finding::CleanStopped)
+            && journal.review(lab.repo, &ticket, 1, &renewed_stopped)?
+                == (inspection::journal::Outcome::Replay {
+                    recorded: inspection::Finding::CleanStopped,
+                }),
+        "lease journal did not retain the original inspection",
+    )?;
+    drop(journal);
     let mut next_lab = Lab::new(lab.repo)?;
     let next = next_lab.claim(claim(branch, Part::Left))?;
     require(

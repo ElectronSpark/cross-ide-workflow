@@ -1,0 +1,437 @@
+//! Crash a disposable coordinator and its separate writer before reviewing the original trees.
+#![cfg(any(unix, windows))]
+
+use super::super::super::{Claim, Edit, Part, blocked};
+use super::super::{Check, freeze, regular_bytes, stopped};
+use super::{Anchor, Finding, Journal, Lab, Outcome, Repository, Ticket, require};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File, TryLockError};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const MODE: &str = "WORKFLOW_S717B_FIXTURE_CHILD";
+const CHALLENGE: &str = "lease-journal-test-challenge";
+const READY: &str = "s717b-fixture-ready:";
+const INTENT_PERSISTED: &str = "intent-persisted";
+const WAIT: Duration = Duration::from_secs(10);
+const POLL: Duration = Duration::from_millis(10);
+
+fn io_error(error: io::Error) -> String {
+    format!("private fixture I/O: {error}")
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Begin {
+    challenge: String,
+    anchor: Anchor,
+    ticket: Ticket,
+    request: u64,
+}
+
+fn child_root() -> Check<PathBuf> {
+    let root = std::env::current_dir()
+        .map_err(io_error)?
+        .canonicalize()
+        .map_err(io_error)?;
+    let temp = std::env::temp_dir().canonicalize().map_err(io_error)?;
+    require(
+        root.parent() == Some(temp.as_path())
+            && root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.strip_prefix("workflow-s5b-")
+                        .is_some_and(|suffix| !suffix.is_empty())
+                }),
+        "child requires a direct temporary Git fixture",
+    )?;
+    Ok(root)
+}
+
+fn announce(value: impl std::fmt::Display) -> Check<()> {
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "\n{READY}{value}").map_err(io_error)?;
+    stdout.flush().map_err(io_error)
+}
+
+fn writer_handle() -> io::Result<File> {
+    let stdin = io::stdin();
+    #[cfg(unix)]
+    let handle = {
+        use std::os::fd::AsFd;
+        stdin.as_fd().try_clone_to_owned()?
+    };
+    #[cfg(windows)]
+    let handle = {
+        use std::os::windows::io::AsHandle;
+        stdin.as_handle().try_clone_to_owned()?
+    };
+    Ok(File::from(handle))
+}
+
+#[test]
+#[ignore = "started by the private crash-recovery fixture"]
+fn journal_child() -> Check<()> {
+    let root = child_root()?;
+    let limit = Duration::from_secs(45);
+    match std::env::var(MODE).as_deref() {
+        Ok("coordinator") => {
+            let mut wire = Vec::new();
+            io::stdin()
+                .take(4097)
+                .read_to_end(&mut wire)
+                .map_err(io_error)?;
+            require(wire.len() <= 4096, "fixture handover packet oversized")?;
+            let input: Begin =
+                serde_json::from_slice(&wire).map_err(|_| "invalid fixture handover packet")?;
+            require(
+                (16..=64).contains(&input.challenge.len())
+                    && regular_bytes(&root.join(CHALLENGE), 64)? == input.challenge.as_bytes(),
+                "fixture parent challenge does not match",
+            )?;
+            let journal = Journal::open_at(&root, &input.anchor)?;
+            let _ = journal.begin(&input.ticket, input.request)?;
+            // Signal the crash point without returning the operation result.
+            announce(INTENT_PERSISTED)?;
+            thread::sleep(limit);
+            drop(journal);
+        }
+        Ok("writer") => {
+            // The writer knows no worktree or ledger path. The parent hands in an empty lock file.
+            let file = writer_handle().map_err(io_error)?;
+            let metadata = file.metadata().map_err(io_error)?;
+            require(
+                metadata.is_file() && metadata.len() == 0,
+                "invalid writer handle",
+            )?;
+            file.try_lock()
+                .map_err(|_| "fixture writer could not acquire its lock")?;
+            announce("locked")?;
+            thread::sleep(limit);
+            drop(file);
+        }
+        _ => return Err("missing private fixture parent".into()),
+    }
+    Err("fixture parent did not interrupt the child".into())
+}
+
+struct FixtureChild(Child);
+
+impl FixtureChild {
+    fn spawn(root: &Path, role: &str, stdin: Stdio) -> Check<Self> {
+        let (_, module) = module_path!()
+            .split_once("::")
+            .ok_or("missing fixture module")?;
+        let helper = format!("{module}::journal_child");
+        let mut command = Command::new(std::env::current_exe().map_err(io_error)?);
+        command
+            .env_clear()
+            .env(MODE, role)
+            .current_dir(root)
+            .args([
+                "--exact",
+                &helper,
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .stdin(stdin)
+            .stdout(Stdio::piped());
+        for key in ["SystemRoot", "USERPROFILE", "TEMP", "TMP", "TMPDIR"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        // Drop the command's copy of an inherited file before checking whether its lock clears.
+        let child = command.spawn().map_err(io_error)?;
+        drop(command);
+        Ok(Self(child))
+    }
+
+    fn ready(&mut self) -> Check<String> {
+        let pipe = self
+            .0
+            .stdout
+            .take()
+            .ok_or("missing fixture readiness pipe")?;
+        let (sender, receiver) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let message = BufReader::new(pipe)
+                .lines()
+                .take(16)
+                .find_map(|line| line.ok()?.strip_prefix(READY).map(str::to_owned));
+            let _ = sender.send(message);
+        });
+        let message = receiver
+            .recv_timeout(WAIT)
+            .map_err(|_| "fixture child readiness timed out")?;
+        reader
+            .join()
+            .map_err(|_| "fixture readiness reader failed")?;
+        message.ok_or("fixture child exited before readiness".into())
+    }
+
+    fn wait_for_exit(&mut self) -> Check<std::process::ExitStatus> {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if self.0.try_wait().map_err(io_error)?.is_some() {
+                return self.0.wait().map_err(io_error);
+            }
+            require(Instant::now() < deadline, "fixture child exit timed out")?;
+            thread::sleep(POLL);
+        }
+    }
+
+    fn interrupt(mut self) -> Check<()> {
+        require(
+            self.0.try_wait().map_err(io_error)?.is_none(),
+            "fixture child already exited",
+        )?;
+        self.0.kill().map_err(io_error)?;
+        require(
+            !self.wait_for_exit()?.success(),
+            "fixture child was not interrupted",
+        )
+    }
+}
+
+impl Drop for FixtureChild {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            let _ = self.0.kill();
+            let _ = self.wait_for_exit();
+        }
+    }
+}
+
+fn parent_challenge(root: &Path) -> Check<String> {
+    let random = tempfile::Builder::new()
+        .prefix("s717b-parent-challenge-")
+        .rand_bytes(24)
+        .tempfile_in(root)
+        .map_err(io_error)?;
+    let challenge = random
+        .path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("unknown fixture challenge")?
+        .to_owned();
+    let mut file = File::create_new(root.join(CHALLENGE)).map_err(io_error)?;
+    file.write_all(challenge.as_bytes()).map_err(io_error)?;
+    file.sync_all().map_err(io_error)?;
+    Ok(challenge)
+}
+
+fn head(journal: &Journal) -> Check<workflow_store::Head> {
+    journal
+        .db
+        .head()
+        .map_err(|_| "cannot read the fixture journal watermark".into())
+}
+
+#[test]
+fn interrupted_coordinator_reopens_one_intent_after_its_writer_stops() -> Check<()> {
+    let clean_branch = "refs/heads/handoff-clean";
+    let dirty_branch = "refs/heads/handoff-dirty";
+    let mut repo = Repository::new(clean_branch)?;
+    let base = repo.oid(clean_branch)?;
+    repo.run(&["update-ref", dirty_branch, &base, ""])?;
+    let root = repo.fixture_root().to_path_buf();
+    let mut lab = Lab::new(&mut repo)?;
+    let clean = lab.claim(Claim {
+        job: 1,
+        owner: 2,
+        branch: clean_branch,
+        base: &base,
+        parts: [Part::Left].into(),
+        until: Instant::now() + Duration::from_secs(120),
+    })?;
+    let dirty = lab.claim(Claim {
+        job: 3,
+        owner: 4,
+        branch: dirty_branch,
+        base: &base,
+        parts: [Part::Right].into(),
+        until: Instant::now() + Duration::from_secs(120),
+    })?;
+    let clean_tree = lab.leases.held(clean)?.dir.clone();
+    let dirty_tree = lab.leases.held(dirty)?.dir.clone();
+    let (journal, anchor) = Journal::create(lab.repo)?;
+    let clean_ticket = journal.register(&freeze(&lab, clean)?)?;
+    let dirty_ticket = journal.register(&freeze(&lab, dirty)?)?;
+    let registered = head(&journal)?;
+    drop(journal);
+
+    let lock_path = root.join("lease-journal-test-writer.lock");
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+        .map_err(io_error)?;
+    let probe = File::options()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(io_error)?;
+    let mut writer = FixtureChild::spawn(&root, "writer", Stdio::from(lock))?;
+    require(
+        writer.ready()? == "locked",
+        "unexpected fixture writer readiness",
+    )?;
+    require(
+        matches!(probe.try_lock(), Err(TryLockError::WouldBlock)),
+        "fixture writer lock not observed",
+    )?;
+
+    let request = 701;
+    let kickoff = Begin {
+        challenge: parent_challenge(&root)?,
+        anchor: anchor.clone(),
+        ticket: dirty_ticket.clone(),
+        request,
+    };
+    let mut coordinator = FixtureChild::spawn(&root, "coordinator", Stdio::piped())?;
+    let mut input = coordinator
+        .0
+        .stdin
+        .take()
+        .ok_or("missing fixture request pipe")?;
+    serde_json::to_writer(&mut input, &kickoff)
+        .map_err(|_| "cannot pass fixture handover packet")?;
+    drop(input);
+    drop(kickoff);
+    require(
+        coordinator.ready()? == INTENT_PERSISTED,
+        "fixture did not reach the intent crash point",
+    )?;
+    blocked(
+        Journal::open(lab.repo, &anchor),
+        "cannot open the private lease journal",
+    )?;
+    coordinator.interrupt()?;
+
+    let takeover = Journal::open(lab.repo, &anchor)?;
+    let intent = head(&takeover)?;
+    let generation = takeover.begin(&dirty_ticket, request)?;
+    require(
+        intent.revision == registered.revision + 1
+            && generation > dirty.generation
+            && head(&takeover)? == intent,
+        "original intent was not recovered exactly once",
+    )?;
+    let mut missing = dirty_ticket.clone();
+    missing.tree = 99;
+    require(
+        takeover.begin(&missing, request + 1).is_err()
+            && takeover.begin(&clean_ticket, request).is_err()
+            && head(&takeover)? == intent,
+        "replay or conflicting intent changed the journal",
+    )?;
+    require(
+        matches!(probe.try_lock(), Err(TryLockError::WouldBlock)) && stopped(&lab, dirty).is_err(),
+        "coordinator exit falsely stopped the fixture writer",
+    )?;
+
+    let draft = dirty_tree.join("interrupted-draft");
+    let bytes = b"original interrupted worktree material\n";
+    File::create_new(&draft)
+        .and_then(|mut file| file.write_all(bytes))
+        .map_err(io_error)?;
+    writer.interrupt()?;
+    probe
+        .try_lock()
+        .map_err(|_| "fixture writer lock remained after exit")?;
+    lab.leases.stopped = true;
+    lab.revoke(clean)?;
+    lab.revoke(dirty)?;
+    let clean_stop = stopped(&lab, clean)?;
+    let dirty_stop = stopped(&lab, dirty)?;
+    let Lab { repo, leases } = lab;
+    drop(leases);
+    let replacement_branch = "refs/heads/handoff-replacement";
+    repo.run(&["update-ref", replacement_branch, &base, ""])?;
+    let replacement_generation = {
+        let mut replacement = Lab::new(repo)?;
+        let active = replacement.claim(Claim {
+            job: 1,
+            owner: clean.owner,
+            branch: replacement_branch,
+            base: &base,
+            parts: [Part::Left].into(),
+            until: Instant::now() + Duration::from_secs(120),
+        })?;
+        let replacement_tree = replacement.leases.held(active)?.dir.clone();
+        require(
+            active.generation == replacement.leases.generation
+                && active.generation > generation
+                && active.fence == clean.fence
+                && active.owner == clean.owner
+                && replacement_tree != clean_tree
+                && replacement_tree != dirty_tree,
+            "replacement did not isolate the same holder and fence in a newer generation",
+        )?;
+        let replacement_bytes = b"independent replacement checkout\n";
+        let before = replacement.repo.blob(&base, "left")?;
+        let edit = || Edit {
+            part: Part::Left,
+            before: before.clone(),
+            after: replacement_bytes.to_vec(),
+        };
+        blocked(replacement.write(clean, 1, edit()), "invalid holder")?;
+        replacement.repo.unchanged(&replacement_tree, &base)?;
+        let revised = replacement.write(active, 1, edit())?;
+        require(
+            replacement.repo.blob(&revised, "left")? == replacement_bytes,
+            "current generation could not write its own checkout",
+        )?;
+        active.generation
+    };
+
+    require(
+        takeover
+            .review(repo, &dirty_ticket, request, &clean_stop)
+            .is_err()
+            && head(&takeover)? == intent,
+        "unrelated stop proof wrote a receipt",
+    )?;
+    // Lose the first review reply and recover the conclusion only from the cold journal.
+    let _ = takeover.review(repo, &dirty_ticket, request, &dirty_stop)?;
+    let receipt = head(&takeover)?;
+    require(
+        receipt.revision == intent.revision + 1,
+        "expected exactly one durable review receipt",
+    )?;
+    drop(takeover);
+
+    let reopened = Journal::open(repo, &anchor)?;
+    require(
+        reopened.begin(&dirty_ticket, request)? == generation
+            && reopened.review(repo, &dirty_ticket, request, &dirty_stop)?
+                == (Outcome::Replay {
+                    recorded: Finding::Retain,
+                })
+            && head(&reopened)? == receipt,
+        "cold replay changed the recorded receipt",
+    )?;
+    require(
+        reopened.begin(&clean_ticket, request + 1)? > replacement_generation
+            && reopened.review(repo, &clean_ticket, request + 1, &clean_stop)?
+                == Outcome::Recorded(Finding::CleanStopped),
+        "the other tree did not review independently",
+    )?;
+    repo.unchanged(&clean_tree, &base)?;
+    require(
+        fs::read(&draft).map_err(io_error)? == bytes
+            && repo.oid(clean_branch)? == base
+            && repo.oid(dirty_branch)? == base
+            && repo.oid(replacement_branch)? == base,
+        "review changed a fixture branch or interrupted draft",
+    )?;
+    probe.unlock().map_err(io_error)
+}

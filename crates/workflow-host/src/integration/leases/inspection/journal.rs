@@ -1,0 +1,525 @@
+//! Durable coordination evidence for a single private Git fixture.
+use super::super::{GENERATION, Leases, allocate_generation};
+use super::{
+    Finding, Hash, Lab, Repository, Snapshot, StopProof, hash, inspect, physical, require,
+};
+use crate::batch::is_digest;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::sync::atomic::Ordering;
+use workflow_application::{Error, Ledger, Tx};
+use workflow_store::SqliteLedger;
+
+#[cfg(test)]
+mod process;
+
+const PROJECT: &str = "private-s717";
+const DIRECTORY: &str = "lease-journal";
+const META: &str = "lease-inspection";
+const ROWS: &str = "original-leases";
+const MAX_TREES: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::integration::leases) struct Anchor {
+    root: Hash,
+    lineage: [u8; 16],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::integration::leases) struct Ticket {
+    tree: usize,
+    digest: Hash,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::integration::leases) enum Outcome {
+    Recorded(Finding),
+    /// The previously committed finding. The worktree was not inspected again.
+    Replay {
+        recorded: Finding,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Meta {
+    anchor: Anchor,
+    generation: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Intent {
+    request: u64,
+    generation: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    snapshot: Snapshot,
+    ticket: Ticket,
+    intent: Option<Intent>,
+    finding: Option<Finding>,
+}
+
+struct State {
+    meta: Meta,
+    rows: Vec<Entry>,
+}
+
+pub(in crate::integration::leases) struct Journal {
+    db: SqliteLedger,
+    anchor: Anchor,
+}
+
+fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, Error> {
+    serde_json::to_vec(value).map_err(|_| Error::InvalidData)
+}
+
+fn decode<T: DeserializeOwned + Serialize>(raw: &[u8]) -> Result<T, Error> {
+    if raw.len() > 4096 {
+        return Err(Error::InvalidData);
+    }
+    let value = serde_json::from_slice(raw).map_err(|_| Error::InvalidData)?;
+    if encode(&value)? != raw {
+        return Err(Error::InvalidData);
+    }
+    Ok(value)
+}
+
+fn root_id(root: &Path) -> super::Check<Hash> {
+    require(
+        root.is_absolute()
+            && root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("workflow-s5b-")),
+        "not a private lease fixture",
+    )?;
+    physical(root, true)?;
+    let path = root.canonicalize().map_err(|_| "unknown lease fixture")?;
+    Ok(hash(path.as_os_str().as_encoded_bytes()))
+}
+
+fn make_ticket(anchor: &Anchor, snapshot: &Snapshot) -> Result<Ticket, Error> {
+    let original = &snapshot.allocation;
+    if original.root != anchor.root
+        || [
+            original.job,
+            original.owner,
+            original.generation,
+            original.fence,
+        ]
+        .contains(&0)
+        || original.tree == 0
+        || !(1..=3).contains(&original.parts)
+        || !matches!(original.base.len(), 40 | 64)
+        || !is_digest(&original.base, original.base.len())
+        || snapshot.head != original.base
+        || !original
+            .branch
+            .strip_prefix("refs/heads/")
+            .is_some_and(|name| {
+                name.len() <= 256
+                    && name.split('/').all(|part| {
+                        !part.is_empty()
+                            && part
+                                .bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    })
+            })
+    {
+        return Err(Error::InvalidData);
+    }
+    Ok(Ticket {
+        tree: original.tree,
+        digest: hash(encode(&("lease-first-allocation-v1", anchor, snapshot))?),
+    })
+}
+
+fn save(tx: &mut dyn Tx, entry: &Entry) -> Result<(), Error> {
+    tx.put(ROWS, &entry.ticket.tree.to_string(), encode(entry)?)
+}
+
+impl State {
+    fn load(tx: &dyn Tx, expected: &Anchor) -> Result<Self, Error> {
+        let meta: Meta = decode(&tx.get("office", META)?.ok_or(Error::InvalidData)?)?;
+        if tx.lineage() != expected.lineage || meta.anchor != *expected {
+            return Err(Error::InvalidData);
+        }
+        let stored = tx.scan(ROWS, None, MAX_TREES + 1)?;
+        if stored.len() > MAX_TREES {
+            return Err(Error::InvalidData);
+        }
+        let mut rows = Vec::with_capacity(stored.len());
+        let mut requests = BTreeSet::new();
+        let mut generations = BTreeSet::new();
+        let mut highest = 0;
+        for (key, raw) in stored {
+            let row: Entry = decode(&raw)?;
+            if row.ticket != make_ticket(expected, &row.snapshot)?
+                || key != row.ticket.tree.to_string()
+                || row.snapshot.allocation.generation > meta.generation
+                || row.intent.is_none() && row.finding.is_some()
+            {
+                return Err(Error::InvalidData);
+            }
+            if let Some(intent) = row.intent
+                && (intent.request == 0
+                    || intent.generation <= row.snapshot.allocation.generation
+                    || intent.generation > meta.generation
+                    || !requests.insert(intent.request)
+                    || !generations.insert(intent.generation))
+            {
+                return Err(Error::InvalidData);
+            }
+            highest = highest.max(row.snapshot.allocation.generation);
+            if let Some(intent) = row.intent {
+                highest = highest.max(intent.generation);
+            }
+            rows.push(row);
+        }
+        if highest != meta.generation {
+            return Err(Error::InvalidData);
+        }
+        Ok(Self { meta, rows })
+    }
+
+    fn row(&mut self, ticket: &Ticket) -> Result<&mut Entry, Error> {
+        self.rows
+            .iter_mut()
+            .find(|row| row.ticket == *ticket)
+            .ok_or(Error::InvalidData)
+    }
+}
+
+impl Journal {
+    pub(in crate::integration::leases) fn create(
+        repo: &Repository,
+    ) -> super::Check<(Self, Anchor)> {
+        let root = repo.fixture_root();
+        let digest = root_id(root)?;
+        let db = SqliteLedger::init(&root.join(DIRECTORY), PROJECT)
+            .map_err(|_| "cannot create the private lease journal")?;
+        let anchor = db
+            .transact(|tx| {
+                let anchor = Anchor {
+                    root: digest,
+                    lineage: tx.lineage(),
+                };
+                let meta = Meta {
+                    anchor: anchor.clone(),
+                    generation: 0,
+                };
+                tx.put("office", META, encode(&meta)?)?;
+                Ok(anchor)
+            })
+            .map_err(|_| "cannot bind the private lease journal")?;
+        Ok((
+            Self {
+                db,
+                anchor: anchor.clone(),
+            },
+            anchor,
+        ))
+    }
+
+    pub(in crate::integration::leases) fn open(
+        repo: &Repository,
+        anchor: &Anchor,
+    ) -> super::Check<Self> {
+        Self::open_at(repo.fixture_root(), anchor)
+    }
+
+    fn open_at(root: &Path, anchor: &Anchor) -> super::Check<Self> {
+        require(
+            root_id(root)? == anchor.root,
+            "lease journal fixture changed",
+        )?;
+        let dir = root.join(DIRECTORY);
+        physical(&dir, true)?;
+        let db = SqliteLedger::open(&dir, PROJECT)
+            .map_err(|_| "cannot open the private lease journal")?;
+        let journal = Self {
+            db,
+            anchor: anchor.clone(),
+        };
+        let highest = journal.transact(|_, state| Ok(state.meta.generation))?;
+        GENERATION.fetch_max(highest, Ordering::Relaxed);
+        Ok(journal)
+    }
+
+    fn transact<T>(
+        &self,
+        work: impl FnOnce(&mut dyn Tx, State) -> Result<T, Error>,
+    ) -> super::Check<T> {
+        self.db
+            .transact(|tx| {
+                let state = State::load(tx, &self.anchor)?;
+                work(tx, state)
+            })
+            .map_err(|_| "lease journal record or credentials do not match".into())
+    }
+
+    pub(in crate::integration::leases) fn register(
+        &self,
+        snapshot: &Snapshot,
+    ) -> super::Check<Ticket> {
+        self.transact(|tx, mut state| {
+            let ticket = make_ticket(&self.anchor, snapshot)?;
+            if let Some(old) = state.rows.iter().find(|row| row.ticket.tree == ticket.tree) {
+                if old.ticket != ticket || old.snapshot != *snapshot {
+                    return Err(Error::InvalidData);
+                }
+                return Ok(ticket);
+            }
+            if state.rows.len() == MAX_TREES {
+                return Err(Error::InvalidData);
+            }
+            if state.rows.iter().any(|row| {
+                row.intent
+                    .is_some_and(|intent| intent.generation == snapshot.allocation.generation)
+            }) {
+                return Err(Error::InvalidData);
+            }
+            state.meta.generation = state.meta.generation.max(snapshot.allocation.generation);
+            tx.put("office", META, encode(&state.meta)?)?;
+            save(
+                tx,
+                &Entry {
+                    snapshot: snapshot.clone(),
+                    ticket: ticket.clone(),
+                    intent: None,
+                    finding: None,
+                },
+            )?;
+            Ok(ticket)
+        })
+    }
+
+    pub(in crate::integration::leases) fn begin(
+        &self,
+        ticket: &Ticket,
+        request: u64,
+    ) -> super::Check<u64> {
+        self.transact(|tx, mut state| {
+            if request == 0
+                || state.rows.iter().any(|row| {
+                    row.ticket != *ticket
+                        && row.intent.is_some_and(|intent| intent.request == request)
+                })
+            {
+                return Err(Error::InvalidData);
+            }
+            let floor = state.meta.generation;
+            let row = state.row(ticket)?;
+            if let Some(intent) = row.intent {
+                return if intent.request == request {
+                    Ok(intent.generation)
+                } else {
+                    Err(Error::InvalidData)
+                };
+            }
+            let generation = allocate_generation(floor).ok_or(Error::SequenceExhausted)?;
+            row.intent = Some(Intent {
+                request,
+                generation,
+            });
+            save(tx, row)?;
+            state.meta.generation = generation;
+            tx.put("office", META, encode(&state.meta)?)?;
+            Ok(generation)
+        })
+    }
+
+    pub(in crate::integration::leases) fn review(
+        &self,
+        repo: &mut Repository,
+        ticket: &Ticket,
+        request: u64,
+        stopped: &StopProof,
+    ) -> super::Check<Outcome> {
+        require(
+            root_id(repo.fixture_root())? == self.anchor.root,
+            "lease journal fixture changed",
+        )?;
+        let (row, intent) = self.transact(|_, state| {
+            let row = state
+                .rows
+                .into_iter()
+                .find(|row| row.ticket == *ticket)
+                .ok_or(Error::InvalidData)?;
+            let intent = row
+                .intent
+                .filter(|intent| intent.request == request)
+                .ok_or(Error::InvalidData)?;
+            if stopped.allocation != row.snapshot.allocation {
+                return Err(Error::InvalidData);
+            }
+            Ok((row, intent))
+        })?;
+        if let Some(recorded) = row.finding {
+            return Ok(Outcome::Replay { recorded });
+        }
+        let snapshot = row.snapshot;
+
+        // No Git or external adapter is called within a ledger transaction.
+        // This registry is new and empty. It never leaves this read-only review.
+        let current = Lab {
+            repo,
+            leases: Leases {
+                generation: intent.generation,
+                next_fence: 0,
+                stopped: true,
+                rows: BTreeMap::new(),
+            },
+        };
+        let finding = inspect(&current, &snapshot, stopped);
+        self.transact(|tx, mut state| {
+            let row = state.row(ticket)?;
+            if row.intent != Some(intent) || row.snapshot != snapshot {
+                return Err(Error::InvalidData);
+            }
+            if let Some(recorded) = row.finding {
+                return Ok(Outcome::Replay { recorded });
+            }
+            row.finding = Some(finding);
+            save(tx, row)?;
+            Ok(Outcome::Recorded(finding))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::{Claim, Duration, Instant, Part};
+    use super::super::{freeze, stopped};
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn durable_intent_keeps_distinct_trees_and_has_only_one_conclusion() {
+        let branch = "refs/heads/main";
+        let other = "refs/heads/second";
+        let mut repo = Repository::new(branch).unwrap();
+        let base = repo.oid(branch).unwrap();
+        repo.run(&["update-ref", other, &base, ""]).unwrap();
+        let mut old = Lab::new(&mut repo).unwrap();
+        let claim = |job, owner, branch, part| Claim {
+            job,
+            owner,
+            branch,
+            base: &base,
+            parts: [part].into(),
+            until: Instant::now() + Duration::from_secs(120),
+        };
+        let first = old.claim(claim(1, 2, branch, Part::Left)).unwrap();
+        let second = old.claim(claim(3, 4, other, Part::Right)).unwrap();
+        let f = freeze(&old, first).unwrap();
+        let s = freeze(&old, second).unwrap();
+        let (journal, anchor) = Journal::create(old.repo).unwrap();
+        let first_ticket = journal.register(&f).unwrap();
+        let second_ticket = journal.register(&s).unwrap();
+        let registered = journal.db.head().unwrap();
+        assert_eq!(journal.register(&f).unwrap(), first_ticket);
+        let mut conflicting = f.clone();
+        conflicting.allocation.parts = s.allocation.parts;
+        assert!(journal.register(&conflicting).is_err());
+        let mut missing = first_ticket.clone();
+        missing.tree += 20;
+        assert!(journal.begin(&missing, 7).is_err());
+        assert_eq!(journal.db.head().unwrap(), registered);
+        drop(journal);
+
+        let journal = Journal::open(old.repo, &anchor).unwrap();
+        let first_generation = journal.begin(&first_ticket, 7).unwrap();
+        assert!(first_generation > first.generation);
+        let intended = journal.db.head().unwrap();
+        assert!(journal.begin(&second_ticket, 7).is_err());
+        assert!(journal.begin(&first_ticket, 8).is_err());
+        assert_eq!(journal.db.head().unwrap(), intended);
+        drop(journal);
+
+        let dirty = old.leases.rows[&first.fence].dir.join("left");
+        let clean = old.leases.rows[&second.fence].dir.join("right");
+        fs::write(&dirty, b"7\n").unwrap();
+        old.leases.stopped = true;
+        old.revoke(first).unwrap();
+        old.revoke(second).unwrap();
+        let first_stop = stopped(&old, first).unwrap();
+        let second_stop = stopped(&old, second).unwrap();
+        let mut bad_anchor = anchor.clone();
+        bad_anchor.lineage[0] ^= 1;
+        assert!(Journal::open(old.repo, &bad_anchor).is_err());
+        let journal = Journal::open(old.repo, &anchor).unwrap();
+        assert_eq!(journal.begin(&first_ticket, 7).unwrap(), first_generation);
+        assert!(
+            journal
+                .review(old.repo, &first_ticket, 7, &second_stop)
+                .is_err()
+        );
+        assert!(
+            journal
+                .review(old.repo, &second_ticket, 9, &second_stop)
+                .is_err()
+        );
+        assert_eq!(journal.db.head().unwrap(), intended);
+        let late_branch = "refs/heads/late";
+        old.repo
+            .run(&["update-ref", late_branch, &base, ""])
+            .unwrap();
+        let late_snapshot = {
+            let mut late = Lab::new(old.repo).unwrap();
+            let holder = late.claim(claim(5, 6, late_branch, Part::Left)).unwrap();
+            freeze(&late, holder).unwrap()
+        };
+        let second_generation = journal.begin(&second_ticket, 9).unwrap();
+        assert!(late_snapshot.allocation.generation > first_generation);
+        assert!(second_generation > late_snapshot.allocation.generation);
+        journal.register(&late_snapshot).unwrap();
+
+        assert_eq!(
+            journal
+                .review(old.repo, &first_ticket, 7, &first_stop)
+                .unwrap(),
+            Outcome::Recorded(Finding::Retain)
+        );
+        let before_second = journal.db.head().unwrap();
+        // The response is lost after the result is committed.
+        let _ = journal
+            .review(old.repo, &second_ticket, 9, &second_stop)
+            .unwrap();
+        let done = journal.db.head().unwrap();
+        assert_eq!(done.revision, before_second.revision + 1);
+        drop(journal);
+
+        fs::write(&clean, b"8\n").unwrap();
+        let journal = Journal::open(old.repo, &anchor).unwrap();
+        assert_eq!(
+            journal
+                .review(old.repo, &second_ticket, 9, &second_stop)
+                .unwrap(),
+            Outcome::Replay {
+                recorded: Finding::CleanStopped,
+            }
+        );
+        assert_eq!(
+            journal
+                .review(old.repo, &first_ticket, 7, &first_stop)
+                .unwrap(),
+            Outcome::Replay {
+                recorded: Finding::Retain,
+            }
+        );
+        assert_eq!(journal.db.head().unwrap(), done);
+        assert_eq!(fs::read(dirty).unwrap(), b"7\n");
+        assert_eq!(fs::read(clean).unwrap(), b"8\n");
+        let mut new = Lab::new(old.repo).unwrap();
+        assert_eq!(inspect(&new, &s, &second_stop), Finding::Retain);
+        assert!(new.leases.held(first).is_err());
+    }
+}
