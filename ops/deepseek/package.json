@@ -1,0 +1,12 @@
+{
+  "name": "dsh-km-orchestrator",
+  "version": "0.1.0",
+  "description": "KMOrchestrator scoped observation and offline handshake for DeepSeek Harness",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": ["index.mjs", "delivery.mjs", "seat.mjs", "cordis.patch.yml"],
+  "engines": { "dsh": "0.4.0-rc.1" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}
