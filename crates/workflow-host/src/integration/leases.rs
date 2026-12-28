@@ -454,6 +454,12 @@ pub(super) fn exercise(repo: &mut Repository, branch: &str) -> Check<()> {
             .is_err(),
         "registered lease could be settled as unstarted",
     )?;
+    require(
+        journal
+            .claim_generation_after(renewed.generation, &replacement())
+            .is_err(),
+        "registered lease was accepted as a settled lookup anchor",
+    )?;
     let next = journal.replace_once(&mut next_lab, &ticket, 1, &renewed_stopped, replacement())?;
     let inspection::journal::ReplacementStatus::Recorded(next_ticket) =
         journal.replacement_status(&ticket, 1)?

@@ -89,6 +89,13 @@ enum ClaimRecord {
     Registered(Box<Entry>),
 }
 
+#[derive(Clone, Copy)]
+enum ClaimSearch {
+    Exact(u64),
+    All,
+    After(u64),
+}
+
 struct State {
     meta: Meta,
     rows: Vec<Entry>,
@@ -660,18 +667,18 @@ impl Journal {
         generation: u64,
         claim: &Claim<'_>,
     ) -> super::Check<Option<ClaimRecord>> {
-        self.find_claim(Some(generation), claim)
+        self.find_claim(ClaimSearch::Exact(generation), claim)
     }
 
     /// Match exactly one historical allocation. The write deadline is irrelevant.
     fn find_claim(
         &self,
-        generation: Option<u64>,
+        search: ClaimSearch,
         claim: &Claim<'_>,
     ) -> super::Check<Option<ClaimRecord>> {
         let parts = requested_parts(claim);
         require(
-            generation != Some(0)
+            !matches!(search, ClaimSearch::Exact(0) | ClaimSearch::After(0))
                 && claim.job != 0
                 && claim.owner != 0
                 && parts != 0
@@ -681,9 +688,14 @@ impl Journal {
             "invalid registered lease lookup",
         )?;
         self.transact(|_, state| {
+            let related = |job, branch: &str| job == claim.job || branch == claim.branch;
             let matches = |epoch, job, branch: &str| {
-                generation.is_none_or(|value| epoch == value)
-                    && (job == claim.job || branch == claim.branch)
+                related(job, branch)
+                    && match search {
+                        ClaimSearch::Exact(value) => epoch == value,
+                        ClaimSearch::All => true,
+                        ClaimSearch::After(value) => epoch > value,
+                    }
             };
             let exact = |job, owner, branch: &str, base: &str, mask| {
                 job == claim.job
@@ -692,6 +704,26 @@ impl Journal {
                     && base == claim.base
                     && mask == parts
             };
+            if let ClaimSearch::After(start) = search {
+                let mut anchors = state
+                    .meta
+                    .settled
+                    .iter()
+                    .filter(|row| row.generation == start && related(row.job, &row.branch));
+                let anchor = anchors.next().ok_or(Error::InvalidData)?;
+                if anchors.next().is_some()
+                    || !exact(
+                        anchor.job,
+                        anchor.owner,
+                        &anchor.branch,
+                        &anchor.base,
+                        anchor.parts,
+                    )
+                {
+                    return Err(Error::InvalidData);
+                }
+            }
+            let exact_generation = matches!(search, ClaimSearch::Exact(_));
             let no_registered_trees = state.rows.is_empty() && state.replacements.is_empty();
             let single_intent = state.meta.pending.len() == 1;
             let all_prepared = state.meta.pending.iter().all(|intent| intent.prepared);
@@ -716,7 +748,7 @@ impl Journal {
                 || registered.next().is_some()
                 || settled.next().is_some()
                 || (intent.is_some() && row.is_some())
-                || (closed.is_some() && (generation.is_none() || intent.is_some() || row.is_some()))
+                || (closed.is_some() && (!exact_generation || intent.is_some() || row.is_some()))
             {
                 return Err(Error::InvalidData);
             }
@@ -753,7 +785,7 @@ impl Journal {
             if let Some(row) = row {
                 let a = &row.snapshot.allocation;
                 if !exact(a.job, a.owner, &a.branch, &a.base, a.parts)
-                    || (generation.is_none()
+                    || (!exact_generation
                         && state
                             .replacements
                             .get(&row.ticket.tree)
@@ -772,11 +804,28 @@ impl Journal {
         &self,
         claim: &Claim<'_>,
     ) -> super::Check<Option<u64>> {
-        Ok(self.find_claim(None, claim)?.map(|record| match record {
-            ClaimRecord::Pending { intent, .. } => intent.generation,
-            ClaimRecord::Registered(row) => row.snapshot.allocation.generation,
-            ClaimRecord::Settled(row) => row.generation,
-        }))
+        Ok(self
+            .find_claim(ClaimSearch::All, claim)?
+            .map(|record| match record {
+                ClaimRecord::Pending { intent, .. } => intent.generation,
+                ClaimRecord::Registered(row) => row.snapshot.allocation.generation,
+                ClaimRecord::Settled(row) => row.generation,
+            }))
+    }
+
+    /// Locate a unique later claim using the caller's exact settled original as the anchor.
+    pub(in crate::integration::leases) fn claim_generation_after(
+        &self,
+        settled_generation: u64,
+        claim: &Claim<'_>,
+    ) -> super::Check<Option<u64>> {
+        Ok(self
+            .find_claim(ClaimSearch::After(settled_generation), claim)?
+            .map(|record| match record {
+                ClaimRecord::Pending { intent, .. } => intent.generation,
+                ClaimRecord::Registered(row) => row.snapshot.allocation.generation,
+                ClaimRecord::Settled(row) => row.generation,
+            }))
     }
 
     /// Record that an original prepared claim never started from this cold-open journal.
@@ -1829,5 +1878,68 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn successor_lookup_requires_exact_settlement_and_never_selects_the_highest_match() {
+        let branch = "refs/heads/main";
+        let mut repo = Repository::new(branch).unwrap();
+        let base = repo.oid(branch).unwrap();
+        let claim = || Claim {
+            job: 1,
+            owner: 2,
+            branch,
+            base: &base,
+            parts: [Part::Left].into(),
+            until: Instant::now() + Duration::from_secs(120),
+        };
+        let (journal, anchor) = Journal::create(&repo).unwrap();
+        let first = Lab::new(&mut repo).unwrap().leases.generation;
+        seed_settlement(&journal, first, &claim(), true);
+        assert!(journal.claim_generation_after(first, &claim()).is_err());
+        drop(journal);
+
+        let journal = Journal::open(&repo, &anchor).unwrap();
+        assert!(journal.settle_unstarted(&repo, first, &claim()).unwrap());
+        let settled = journal.db.head().unwrap();
+        assert_eq!(
+            journal.claim_generation_after(first, &claim()).unwrap(),
+            None
+        );
+        assert!(journal.claim_generation_after(0, &claim()).is_err());
+        let mut wrong = claim();
+        wrong.owner += 1;
+        assert!(journal.claim_generation_after(first, &wrong).is_err());
+        assert_eq!(journal.db.head().unwrap(), settled);
+
+        let second = Lab::new(&mut repo).unwrap().leases.generation;
+        seed_settlement(&journal, second, &claim(), true);
+        let pending = journal.db.head().unwrap();
+        assert_eq!(
+            journal.claim_generation_after(first, &claim()).unwrap(),
+            Some(second)
+        );
+        assert!(journal.claim_generation(&claim()).is_err());
+        assert!(journal.claim_generation_after(second, &claim()).is_err());
+        assert_eq!(journal.db.head().unwrap(), pending);
+        drop(journal);
+
+        let journal = Journal::open(&repo, &anchor).unwrap();
+        assert!(journal.settle_unstarted(&repo, second, &claim()).unwrap());
+        assert_eq!(
+            journal.claim_generation_after(second, &claim()).unwrap(),
+            None
+        );
+        assert!(journal.claim_generation_after(first, &claim()).is_err());
+        let third = Lab::new(&mut repo).unwrap().leases.generation;
+        seed_settlement(&journal, third, &claim(), true);
+        let pending = journal.db.head().unwrap();
+        assert!(journal.claim_generation_after(first, &claim()).is_err());
+        assert_eq!(
+            journal.claim_generation_after(second, &claim()).unwrap(),
+            Some(third)
+        );
+        assert_eq!(journal.claim_prepared(third, &claim()).unwrap(), Some(true));
+        assert_eq!(journal.db.head().unwrap(), pending);
     }
 }

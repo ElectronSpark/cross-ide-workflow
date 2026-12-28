@@ -98,6 +98,29 @@ fn interrupted_claim_recovers_a_review_ticket_without_write_authority() -> Check
     claim_crash("written")
 }
 
+fn interrupt_claim(
+    repo: &Repository,
+    root: &Path,
+    anchor: &Anchor,
+    challenge: &str,
+    stage: &str,
+) -> Check<()> {
+    let packet = Packet {
+        challenge: challenge.to_owned(),
+        anchor: anchor.clone(),
+        stage: stage.into(),
+    };
+    let mut child = FixtureChild::spawn(root, "claim", Stdio::piped())?;
+    let mut input = child.0.stdin.take().ok_or("missing fixture claim pipe")?;
+    serde_json::to_writer(&mut input, &packet).map_err(|_| "cannot send fixture claim packet")?;
+    drop(input);
+    assert_eq!(child.ready()?, stage);
+    assert!(Journal::open(repo, anchor).is_err());
+    child.interrupt()?;
+
+    Ok(())
+}
+
 fn claim_crash(stage: &str) -> Check<()> {
     claim_crash_case(stage, false)
 }
@@ -134,18 +157,8 @@ fn claim_crash_case(stage: &str, settle: bool) -> Check<()> {
     drop(lab);
     drop(journal);
 
-    let packet = Packet {
-        challenge: parent_challenge(&root)?,
-        anchor: anchor.clone(),
-        stage: stage.into(),
-    };
-    let mut child = FixtureChild::spawn(&root, "claim", Stdio::piped())?;
-    let mut input = child.0.stdin.take().ok_or("missing fixture claim pipe")?;
-    serde_json::to_writer(&mut input, &packet).map_err(|_| "cannot send fixture claim packet")?;
-    drop(input);
-    assert_eq!(child.ready()?, stage);
-    assert!(Journal::open(&repo, &anchor).is_err());
-    child.interrupt()?;
+    let challenge = parent_challenge(&root)?;
+    interrupt_claim(&repo, &root, &anchor, &challenge, stage)?;
 
     let journal = Journal::open(&repo, &anchor)?;
     let stable = head(&journal)?;
@@ -243,15 +256,64 @@ fn claim_crash_case(stage: &str, settle: bool) -> Check<()> {
         let journal = Journal::open(&repo, &anchor)?;
         assert!(!journal.settle_unstarted(&repo, generation, &proposal)?);
         assert_eq!(head(&journal)?, settled);
+        assert_eq!(journal.claim_generation_after(generation, &proposal)?, None);
+        assert!(journal.claim_generation_after(generation, &wrong).is_err());
+        assert!(
+            journal
+                .claim_generation_after(initial.generation, &proposal)
+                .is_err()
+        );
+        assert_eq!(head(&journal)?, settled);
+        drop(journal);
+
+        interrupt_claim(&repo, &root, &anchor, &challenge, "intent")?;
+        let journal = Journal::open(&repo, &anchor)?;
+        let interrupted = head(&journal)?;
+        assert_eq!(interrupted.revision, settled.revision + 1);
+        assert!(journal.claim_generation(&proposal).is_err());
+        let successor = journal
+            .claim_generation_after(generation, &proposal)?
+            .ok_or("successor intent generation was lost")?;
+        assert!(successor > generation);
+        assert_eq!(journal.claim_prepared(successor, &proposal)?, Some(true));
+        assert_eq!(
+            journal.claim_site(&repo, successor, &proposal)?,
+            Some(ReplacementSite::Absent)
+        );
+        assert!(
+            journal
+                .claim_generation_after(successor, &proposal)
+                .is_err()
+        );
+        assert_eq!(head(&journal)?, interrupted);
+        assert!(journal.settle_unstarted(&repo, successor, &proposal)?);
+        let settled_again = head(&journal)?;
+        assert_eq!(settled_again.revision, interrupted.revision + 1);
+        assert!(!journal.settle_unstarted(&repo, successor, &proposal)?);
+        assert_eq!(journal.claim_generation_after(successor, &proposal)?, None);
+        assert_eq!(head(&journal)?, settled_again);
+        assert_eq!(repo.run(LIST)?, registration);
+        assert_eq!(repo.next_checkout_number()?, cursor);
+
         let mut next_lab = Lab::new(&mut repo)?;
         let next = journal.claim_new(&mut next_lab, independent(&base))?;
-        assert!(next.generation > generation);
+        assert!(next.generation > successor);
         assert_eq!(next_lab.leases.held(next)?.dir, child_tree);
         let next_ticket = journal
             .registered_ticket(next.generation, &proposal)?
             .ok_or("new claim ticket was not registered")?;
         let claimed = head(&journal)?;
-        assert_eq!(claimed.revision, settled.revision + 3);
+        assert_eq!(claimed.revision, settled_again.revision + 3);
+        assert!(!journal.settle_unstarted(next_lab.repo, successor, &proposal)?);
+        assert_eq!(
+            journal.claim_generation_after(successor, &proposal)?,
+            Some(next.generation)
+        );
+        assert!(
+            journal
+                .claim_generation_after(generation, &proposal)
+                .is_err()
+        );
         assert!(!journal.settle_unstarted(next_lab.repo, generation, &proposal)?);
         assert!(
             journal
