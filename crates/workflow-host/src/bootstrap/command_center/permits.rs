@@ -77,6 +77,11 @@ fn eligible(c: &Center, b: &Value, unfinished: &[u64], at: u64) -> R<(Vec<u64>, 
             .find(|r| r["key"] == *key && r["active"] == true && r["kind"] == "dispatch")
             .ok_or("请重新核对派发申请")?;
         let answer = latest(c, key).ok_or("请先明确答复")?;
+        if answer["route"] != b["route"]
+            || (!b["route"].is_null() && (keys.len() != 1 || b["limit"] != 3))
+        {
+            return Err("执行端与原授权不一致".into());
+        }
         let group = row["group"].as_u64().ok_or("目标无效")?;
         if unfinished.get(groups.len()) != Some(&group)
             || answer["group"] != group
@@ -115,6 +120,9 @@ pub(super) fn change(
     let gate = s.native.view(epoch, s.paused, unfinished.first().copied());
     let version = &gate["version"];
     let op = b["op"].as_str().ok_or("缺少核准操作")?;
+    if op == "narrow" && s.native.dual.is_some() {
+        return Err("双端单次许可只能停止，不能转成通用额度".into());
+    }
     let mut ids = Vec::new();
     let evidence = if op == "codex_stop" {
         "主控撤销原通道".to_owned()
@@ -182,6 +190,13 @@ pub(super) fn change(
     // Check the exact proposed scope before publishing either the budget or its permit.
     let mut proposed = s.native.clone();
     let result = proposed.apply_in_order(&cmd, epoch, at, &unfinished, s.has_order())?;
+    if !b["route"].is_null() {
+        let route = deepseek::parse(&b["route"])?;
+        if op != "activate" || proposed.scope_groups() != [route.job] || !route.eligible(s) {
+            return Err("双端许可与待办或制作输入不符".into());
+        }
+        proposed.dual = Some(route);
+    }
     if matches!(op, "activate" | "codex_budget") {
         resource_center::check_scope(tx, s, &proposed)?;
     }
@@ -190,7 +205,7 @@ pub(super) fn change(
     let id = c.permits.len() + 1;
     c.permits.push(json!({"id":id,"op":op,"groups":current["groups"],"answers":ids,
         "actor":if op=="invalidate"{0}else{1},"epoch":epoch,"time":at,"version":result["version"],"limit":current["remaining"],
-        "until":current["until"],"evidence":evidence,"pending":gate["pending"],"used":gate["used"],"overlap":current["overlap"],"retry":current["retry_left"]}));
+        "until":current["until"],"evidence":evidence,"pending":gate["pending"],"used":gate["used"],"overlap":current["overlap"],"retry":current["retry_left"],"route":b["route"]}));
     Ok(result)
 }
 

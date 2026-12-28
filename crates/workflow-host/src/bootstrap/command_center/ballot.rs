@@ -34,6 +34,22 @@ pub(super) fn record(c: &mut Center, d: &Value, b: &Value, epoch: &str) -> R<Val
         let choice = item["choice"].as_str().ok_or("未选择答复")?;
         let kind = r["kind"].as_str().unwrap_or_default();
         let reason = field(item, "reason", 500)?;
+        if let Some(route) = item.get("route") {
+            let plan = deepseek::parse(route)?;
+            if items.len() != 1
+                || choice != "approve"
+                || r["phase"] != "work"
+                || r["attempt"] != 0
+                || r["run"] != 0
+                || r["job"] != plan.job
+                || r["group"] != plan.job
+                || r["affected"] != json!([plan.job])
+                || item["limit"] != 3
+                || item["until"].as_u64().is_none_or(|t| t > at + 3600)
+            {
+                return Err("双端授权仅限一张新单，一次制作和两次 Codex 复核".into());
+            }
+        }
         if choice != "explain" && !ballot_ok(kind, choice, &reason) {
             return Err("无法替原平台、复核岗或未决操作批准".into());
         }
@@ -56,7 +72,7 @@ pub(super) fn record(c: &mut Center, d: &Value, b: &Value, epoch: &str) -> R<Val
         let id = c.answers.len() + changes.len() + 1;
         changes.push(json!({"id":id,"key":key,"request":r["id"],"group":r["group"],"actor":1,
         "epoch":epoch,"choice":choice,"reason":reason,"time":at,"version":r["version"],"references":r["references"],
-        "limit":item["limit"],"until":item["until"]}));
+        "limit":item["limit"],"until":item["until"],"route":item["route"]}));
     }
     let ids: Vec<_> = changes.iter().map(|a| a["id"].clone()).collect();
     c.answers.extend(changes);

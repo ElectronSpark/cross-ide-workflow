@@ -26,6 +26,69 @@ fn pending(db: &SqliteLedger, run: u64) {
 }
 
 #[test]
+fn late_paid_outbox_reuses_original_and_failed_preflight_clears_final_slot() {
+    let (temp, cfg, db) = setup();
+    let home = temp.path().join("pilot");
+    command(
+        &home,
+        &cfg,
+        &db,
+        &serde_json::to_vec(&json!({
+            "op":"new","request":"c".repeat(36),"title":"pilot","detail":"S7-A1"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    db.transact(|tx| {
+        let mut s = Office::get(tx)?;
+        let gate = s.native.view("test", false, Some(1));
+        s.native
+            .apply(
+                &json!({"op":"codex_budget","version":gate["version"],"limit":3,
+            "until":now()+600,"evidence":"pilot"}),
+                "test",
+                now(),
+                &[1],
+            )
+            .unwrap();
+        s.native.dual = Some(
+            deepseek::parse(&json!({"job":1,"maker":"deepseek-harness",
+           "review":"codex","model":deepseek::MODEL,"paid_calls":1,"max_tokens":2048,
+           "runtime_sha256":"a".repeat(64),"disconnect_after_save":true}))
+            .unwrap(),
+        );
+        s.put(tx)
+    })
+    .unwrap();
+    let req = db
+        .transact(|tx| dispatch_checked(tx, 0, Some("test")))
+        .unwrap();
+    let dir = simulated_worker(&home, &db, &req);
+    expire_operation(&db);
+    pump(&home, &cfg, &db).unwrap();
+    pending(&db, req.run);
+    deepseek::run(&cfg, &dir, &req, req.maker.as_ref().unwrap()).unwrap();
+    assert!(!dir.join("result.json").exists());
+    pump(&home, &cfg, &db).unwrap();
+    let s = Office::snapshot(&db).unwrap();
+    assert_eq!(s.items[0].phase, "check");
+    assert_eq!(s.items[0].candidate, "candidate-S7-A1");
+    assert_eq!(s.native.deepseek_used, 1);
+    assert_eq!(
+        audit_run(&db, req.run).last().unwrap()["facts"]["reconnected"],
+        true
+    );
+    let check = db
+        .transact(|tx| dispatch_checked(tx, 0, Some("test")))
+        .unwrap();
+    finish(&db, 0, &check, "CONTAMINATED", &session(check.run));
+    let s = Office::snapshot(&db).unwrap();
+    assert_eq!(s.items[0].state, "blocked");
+    assert!(!s.native.ready_for("test", 1));
+    assert_eq!(s.items[0].candidate, "candidate-S7-A1");
+}
+
+#[test]
 fn cross_epoch_cannot_substitute_a_same_number_result_or_marker_after_cold_open() {
     let (temp, c, db) = setup();
     let home = temp.path().join("pilot");

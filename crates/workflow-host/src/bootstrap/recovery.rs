@@ -344,10 +344,10 @@ fn report(inv: &Inventory, vault: &Path, action: Action<'_>) -> R<Value> {
             .iter()
             .filter(|j| j.run == *run && rec.fault.is_empty())
         {
-            if job.phase == "review" && !job.review.is_empty() {
+            if proof["phase"] == "review" && !job.review.is_empty() {
                 ensure(job.review == rec.text && job.reviewer.eq_ignore_ascii_case(&rec.thread))?;
             }
-            if job.phase == "work" && !job.candidate.is_empty() {
+            if proof["phase"] == "work" && !job.candidate.is_empty() {
                 ensure(job.candidate == rec.text && job.author.eq_ignore_ascii_case(&rec.thread))?;
             }
         }

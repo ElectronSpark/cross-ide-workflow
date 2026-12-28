@@ -41,6 +41,10 @@ pub(super) fn check_call(bytes: &[u8]) -> R<()> {
 
 #[derive(Default, Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Budget {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) dual: Option<deepseek::Route>,
+    #[serde(default)]
+    pub(super) deepseek_used: u64,
     version: u64,
     epoch: String,
     remaining: Option<u64>,
@@ -73,6 +77,9 @@ impl Budget {
     }
     pub(super) fn same_epoch(&self, epoch: &str) -> bool {
         self.epoch == epoch
+    }
+    pub(super) fn expires(&self) -> u64 {
+        self.until
     }
     pub(super) fn pending(&self) -> Option<u64> {
         self.pending
@@ -190,6 +197,7 @@ impl Budget {
                     return Err("请按当前目标顺序从队首连续核准".into());
                 }
                 self.remaining = Some(limit);
+                self.dual = None;
                 self.epoch = epoch.into();
                 self.until = until;
                 self.evidence = evidence.to_owned();
@@ -267,6 +275,7 @@ impl Budget {
     pub fn view(&self, epoch: &str, paused: bool, group: Option<u64>) -> Value {
         let reason = self.reason(epoch, group);
         json!({"same_epoch":self.same_epoch(epoch),"enabled":reason.is_empty()&&!paused,"reason":if paused{"已暂停新派发"}else{reason},
+          "route":self.dual,"deepseek_used":self.deepseek_used,"codex_used":self.used.saturating_sub(self.deepseek_used),
           "pending":self.pending,"until":self.until,"remaining":self.remaining,"used":self.used,
           "groups":self.scope_groups(),"overlap":self.overlap,"retry_left":self.retry_left,
           "failures":self.failures,"version":self.version,"cooldown":self.cooldown})

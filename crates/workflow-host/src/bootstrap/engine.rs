@@ -143,6 +143,7 @@ fn make_request(j: &Job) -> E<Request> {
         _=>return Err(Error::InvalidData)
     };
     Ok(Request {
+        maker: j.maker.clone().filter(|_| j.phase == "work"),
         run: j.run,
         prompt,
         resume,
@@ -188,11 +189,24 @@ fn dispatch_checked(tx: &mut dyn Tx, idx: usize, gate: Option<&str>) -> E<Reques
         .into();
     }
     j.run = next(&mut s).0;
+    if let Some(ticket) = deepseek::ticket(&s, &j)? {
+        j.owner = "DeepSeek Harness · 制作".into();
+        j.maker = Some(ticket);
+    } else if j.phase == "work" {
+        j.maker = None;
+    }
     let request = make_request(&j)?;
     if let Some(epoch) = gate {
         super::resource_center::reserve(tx, &s.items[idx], &j, epoch)?;
         let fence = seat::reserve(tx, &s, &j)?;
         s.native.reserve_for(j.run, epoch, j.group)?;
+        if request.maker.is_some() {
+            s.native.deepseek_used = s
+                .native
+                .deepseek_used
+                .checked_add(1)
+                .ok_or(Error::SequenceExhausted)?;
+        }
         let budget = s.native.view(epoch, s.paused, Some(j.group));
         operation(
             tx,
@@ -200,6 +214,7 @@ fn dispatch_checked(tx: &mut dyn Tx, idx: usize, gate: Option<&str>) -> E<Reques
             "reserved",
             json!({
                 "input_sha256":recovery::digest(&serde_json::to_vec(&request).map_err(|_| Error::InvalidData)?),
+                "executor":if request.maker.is_some(){"deepseek-harness"}else{"codex"},
                 "fence":fence,"epoch":epoch,"version":budget["version"],
                 "session_sha256":identities::fingerprint(&request.resume),"binding":j.binding,
                 "used":budget["used"],"remaining":budget["remaining"]
@@ -219,7 +234,7 @@ fn reject(j: &mut Job, reason: String, auto: bool) {
     j.reason = reason;
     j.phase = "work".into();
     j.binding = None;
-    j.state = if auto && j.checks == 1 {
+    j.state = if auto && j.checks == 1 && j.maker.is_none() {
         "queued"
     } else {
         "returned"
@@ -282,7 +297,6 @@ fn receive_classified(
     let session = identities::fingerprint(&f.thread);
     let valid = f.fault.is_empty() && session.is_some() && !f.text.trim().is_empty();
     seat::release(tx, &s, j.run, valid)?;
-    s.native.settle(j.run, valid)?;
     super::resource_center::release(
         tx,
         &j,
@@ -295,6 +309,9 @@ fn receive_classified(
     )?;
     let task = TaskId(j.task);
     let fresh = identities::record(tx, &s, &j, f, session.as_deref())?;
+    // A consumed preflight cannot leave a review-only slot eligible for a second check.
+    let clean = s.native.dual.is_none() || j.phase != "check" || fresh;
+    s.native.settle(j.run, valid && clean)?;
     let app = contexts::for_job(tx, &s, j.id)?;
     j.error.clear();
     let event = if !f.fault.is_empty() {
@@ -443,6 +460,7 @@ fn receive_classified(
                 "actor":u8::from(command.is_some()),"epoch":proof["epoch"],"fence":proof["fence"],
                 "input_sha256":proof["input_sha256"],"started_sha256":proof["started_sha256"],
                 "result_sha256":proof["result_sha256"],
+                "provider":proof["provider"],"reconnected":proof["reconnected"],
                 "reason_sha256":command.map(|d|recovery::digest(d.reason.as_bytes())),
                 "source":source, "request":request, "transport_ok":valid,
                 "session_sha256":session,"binding":j.binding,
@@ -533,6 +551,19 @@ pub(super) fn pump_epoch(home: &Path, cfg: &Config, db: &SqliteLedger, epoch: &s
 }
 
 fn result_present(home: &Path, j: &Job) -> R<bool> {
+    if j.phase == "work"
+        && let Some(t) = &j.maker
+        && (t.drill() || now().saturating_sub(j.updated) >= 10)
+        && home
+            .join("runs")
+            .join(j.run.to_string())
+            .join("handoff.json")
+            .try_exists()
+            .map_err(err)?
+    {
+        // This is only a wake-up hint. Reconcile checks the original reservation first.
+        return Ok(true);
+    }
     match fs::symlink_metadata(result_path(home, j)) {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),

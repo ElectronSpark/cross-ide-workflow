@@ -59,7 +59,8 @@ fn absent(path: &Path) -> bool {
 // The receipt includes the thread and transport status, not just the candidate text.
 fn inspect(home: &Path, tx: &dyn Tx, s: &Office, j: &Job) -> E<Observation> {
     let fence = seat::owned_fence(tx, s, j.run)?;
-    let expected = serde_json::to_vec(&make_request(j)?).map_err(|_| Error::InvalidData)?;
+    let req = make_request(j)?;
+    let expected = serde_json::to_vec(&req).map_err(|_| Error::InvalidData)?;
     let operations = command_center::recovery_operations(tx)?;
     let rows: Vec<_> = operations.iter().filter(|o| o["run"] == j.run).collect();
     let event = |name: &str| {
@@ -103,8 +104,8 @@ fn inspect(home: &Path, tx: &dyn Tx, s: &Office, j: &Job) -> E<Observation> {
     };
     let bytes = read(&input, (expected.len() as u64).max(1_048_576));
     let started = read(&dir.join("started"), 32);
-    let result = read(&path, 262144);
-    let present = result.is_some() || !absent(&path);
+    let mut result = read(&path, 262144);
+    let mut present = result.is_some() || !absent(&path);
     let input_matches = bytes.as_deref() == Some(expected.as_slice());
     let pid = started
         .as_deref()
@@ -144,6 +145,16 @@ fn inspect(home: &Path, tx: &dyn Tx, s: &Office, j: &Job) -> E<Observation> {
         owns && bound && input_matches && started.as_deref() == Some(canonical.as_bytes())
     });
     facts["marker"] = json!(marker.is_some());
+    if !present
+        && marker.is_some()
+        && req.maker.is_some()
+        && deepseek::reconnect(&dir, j, &req).map_err(|_| Error::InvalidData)?
+    {
+        result = read(&path, 262144);
+        present = result.is_some() || !absent(&path);
+        facts["present"] = json!(present);
+        facts["result_sha256"] = json!(result.as_deref().map(digest));
+    }
     let file = result
         .as_deref()
         .and_then(|raw| serde_json::from_slice::<ResultFile>(raw).ok())
@@ -157,6 +168,20 @@ fn inspect(home: &Path, tx: &dyn Tx, s: &Office, j: &Job) -> E<Observation> {
                 canonical.as_bytes(),
                 started.as_deref() == Some(b"sealed"),
             ) && complete(f)
+        })
+        .filter(|f| {
+            if req.maker.is_none() || !f.fault.is_empty() {
+                return true;
+            }
+            let Some(usage) = deepseek::usage(&dir, &req, f) else {
+                return false;
+            };
+            facts["provider"] = usage;
+            facts["reconnected"] = json!(
+                read(&dir.join("reconnected"), 64)
+                    .is_some_and(|v| v == digest(f.text.as_bytes()).as_bytes())
+            );
+            true
         });
     let can_seal = owns
         && launch.is_none()

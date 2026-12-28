@@ -357,6 +357,7 @@ pub(super) fn view(db: &SqliteLedger, s: &Office, epoch: &str, cfg: &Config) -> 
         v["gateway"]=json!({"epoch":epoch,"codex":s.native.view(epoch,s.paused,head),
             "routes":team.routes.view_at(now(),epoch,s.paused),
             "surfaces":[
+                {"name":"DeepSeek Harness","status":if cfg.mode=="selfhost"{"单工单显式核准"}else{"隔离模拟"},"detail":"deepseek-v4-pro 单次制作 · Codex 自检及独验 · 无自动重发"},
                 {"name":"Codex CLI","status":if cfg.mode=="selfhost"{"固定入口"}else{"试验环境"},"detail":format!("受限新进程 · 独验按原号接续 · 绑定摘要 {}",cfg.codex_digest.chars().take(12).collect::<String>())},
                 {"name":"MCP stdio","status":"仅按岗摘要","detail":"2025-06-18 · workflow_summary · 不派发"},
                 {"name":"Claude Code","status":"未启用","detail":"本轮无外发，未验证真实入口"},

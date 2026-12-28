@@ -7,6 +7,8 @@ use std::{
 };
 #[derive(Serialize, Deserialize, Debug)]
 pub(super) struct Request {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker: Option<deepseek::Ticket>,
     pub run: u64,
     pub prompt: String,
     pub resume: String,
@@ -119,13 +121,25 @@ pub(super) fn agent(home: &Path, run: u64, expected: &str) -> R<()> {
     }
     let mut marker = fs::File::create_new(dir.join("started")).map_err(err)?;
     writeln!(marker, "{}", std::process::id()).map_err(err)?;
+    marker.sync_all().map_err(err)?;
     let mut receipt = ResultFile {
         run,
         thread: String::new(),
         text: String::new(),
         fault: String::new(),
     };
-    if let Err(e) = execute(&cfg, &dir, &req, &mut receipt) {
+    if let Some(t) = &req.maker {
+        match deepseek::run(&cfg, &dir, &req, t) {
+            // Drop the worker transport after the durable response. The host must
+            // reconstruct the missing result from the original outbox on its own.
+            Ok(_) if t.drill() => std::process::exit(74),
+            Ok(result) => receipt = result,
+            // Missing receipt enters the normal uncertain state, retaining the
+            // original reservation. Never turn an unknown charge into a free retry.
+            Err(e) if e == deepseek::UNCONFIRMED => return Err(e),
+            Err(e) => receipt.fault = e,
+        }
+    } else if let Err(e) = execute(&cfg, &dir, &req, &mut receipt) {
         receipt.fault = e;
         receipt.text.clear();
     }

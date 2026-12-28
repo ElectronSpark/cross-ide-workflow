@@ -155,6 +155,7 @@ pub(super) fn check_call(bytes: &[u8]) -> R<()> {
             reason: String,
         },
         Activate {
+            route: Option<deepseek::Route>,
             keys: Vec<String>,
             limit: u64,
             until: u64,
@@ -180,6 +181,7 @@ pub(super) fn check_call(bytes: &[u8]) -> R<()> {
     #[serde(deny_unknown_fields)]
     #[allow(dead_code)]
     struct Entry {
+        route: Option<deepseek::Route>,
         key: String,
         choice: String,
         reason: String,

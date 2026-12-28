@@ -2,7 +2,38 @@
 
 本轮按工单 #89 在 Windows 上接入 [DeepSeek Harness 0.4.0-rc.1](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.4.0-rc.1)。官方发行包的许可证为 MIT。这个版本是候选版。[插件入口](../../ops/deepseek/index.mjs)使用原生 Cordis 工具服务，[专用启动器](../../ops/deepseek/api.ps1)直接调用本机宿主与 Harness API。无需打开网页或启动桌面窗口。
 
-## 日常操作
+## 正式调度（5.41.0 起）
+
+宿主提供第二个制作端，通过已安装的 Harness 调用登录账户的 DeepSeek V4 Pro。默认仍由 Codex 执行。混合任务通过本机 API 单独授权，原 #89 只读席和回显探测均不能发起任务。限定一张从未尝试、无拆分、无挂起的队首新单。制作端只能返回文本，不能执行工具、访问代码或签收。
+
+1. 主控从 `GET /api/status` 核对当前工程、版本、队首、资源、Sprint、在途、余额和 `team.command_center.requests` 中唯一有效的派发申请。读取本机已安装版本的可执行文件与 `resources/app.asar`，分别计算 SHA-256，按此顺序拼接两个 **二进制** 摘要，再取 SHA-256 的小写十六进制字符串作为运行时指纹。
+2. 向 `POST /api/team` 提交 `area=command_center`，带当前 `expected=team.version`、本次唯一 `request` 和下面的 `body`。对 `ballot`，在唯一的 `answers[]` 中填入申请 `key`、`choice=approve`、`reason`、`limit=3`、不超过一小时的 Unix 秒 `until` 和下列 `route`。示例编号与指纹仅为占位值。
+
+~~~json
+{
+  "job": 1,
+  "maker": "deepseek-harness",
+  "review": "codex",
+  "model": "deepseek-v4-pro",
+  "max_tokens": 2048,
+  "paid_calls": 1,
+  "runtime_sha256": "<64 lowercase hex characters>",
+  "disconnect_after_save": false
+}
+~~~
+
+3. 回读申请及答复。第二条命令用新版本和新请求号提交 `op=activate`，带单元素 `keys`、`evidence`、同一 `route`、`limit=3` 和不晚于答复的 `until`。仅当账本已经证实原请求未提交时才考虑重新操作。收不到响应先按原号查询。旧通道的 `used` 累计预扣所有执行操作，`deepseek_used` 与 `codex_used` 各自计数，均无法替代供应商账单。
+4. 一次制作预扣后由独立子进程写入排他启动标记，核对指纹，以空目录运行内嵌桥接器。SDK 禁用自动重试。结果和用量先持久化到原操作目录，随后才交件。设置 `disconnect_after_save=true` 可演练制作进程在这两步之间退出。宿主按原操作、席位、启动标记、输入和候选摘要恢复，核对不到回件时保留未决，禁止自动补发。只支持完整回件恢复，传输中丢失的供应商结果需要核账。
+5. Codex 在新会话中先做无材料自检，通过后才用同一复核会话核验冻结候选。污染会终止余下授权。退回需另行处置，未授权再次付费制作。通过后仍需本地验证和显式签收。审计在 `team.command_center.audit.operations`，按制作操作的 `facts.provider.request_sha256` 对账。宿主生成的制作上下文编号仅用于本地隔离，供应商请求号只保存摘要。
+
+升级前备份并校验。首次激活会将账本最低读取能力提升到 `dual-v1`。如需恢复，保留最新账本、原始操作目录与付费凭证，使用兼容版本核对在途。禁止用旧库覆盖后重放原付费单。
+
+~~~powershell
+node --test checks/dsh_maker.test.mjs
+python -I -B -X utf8 checks/dsh_dual.py $pilotExe
+~~~
+
+## 只读插件日常操作
 
 在已绑定的工程根目录用 PowerShell 7.3 或更新版本执行。Windows 需按用户安装对应版本的官方桌面客户端。首次接入本机实例才需要安装与连接。正常使用只查状态。
 
@@ -40,7 +71,7 @@ pwsh -NoProfile -File ./ops/deepseek/api.ps1 -Action receipt -Operation $operati
 
 本次接入未配置业务自动派单、模型写仓、签收或发布权限。现有 Codex 通道和 Sprint 不变。付费探测不计入 #89 或其他工单的验收。凭据与本机回执依赖当前用户目录的完整性，不防范同一用户主动改写或删除整套记录。
 
-## 验收记录
+## 5.40.1 只读插件验收记录
 
 1. 在两个独立配置中用官方 CLI 离线装入本地包。实际使用原生工具注册表枚举、调用、卸载，确认卸载后没有遗留工具。
 2. 在 5.40.1 隔离实例中验证摘要、停令、越权拒绝、轮换旧票、撤销与断线。待批测试工单未执行。
