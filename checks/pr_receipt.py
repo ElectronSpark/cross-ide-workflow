@@ -1,0 +1,294 @@
+"""Confirm one synthetic PR delivery on a caller-connected, isolated Pilot.
+
+Use a dedicated empty directory under the system temp directory and a stable,
+non-secret instance identifier. The caller owns the connection and endpoint.
+"""
+from contextlib import contextmanager
+from hashlib import sha256
+from http.client import HTTPException
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import tempfile
+
+
+class ReceiptConflict(ValueError):
+    """The checkpoint and the supplied operation or receipt disagree."""
+
+
+class ReceiptBusy(ValueError):
+    """Another process holds this checkpoint's lock."""
+
+
+CHECKPOINT = 'pr-receipts.json'
+LOCK = 'pr-receipts.lock'
+MAX_SIZE = 1024 * 1024
+MAX_U64 = 2**64 - 1
+STATES = ('pending', 'confirmed', 'rejected')
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def shape(value, fields):
+    return type(value) is dict and value.keys() == fields
+
+
+def positive(value):
+    return type(value) is int and 1 <= value <= MAX_U64
+
+
+def text_is(value, expected):
+    return type(value) is str and value == expected
+
+
+def digest(value, length):
+    return (type(value) is str and len(value) == length
+            and re.fullmatch('[0-9a-f]+', value) is not None and value != '0' * length)
+
+
+def request_id(value):
+    return type(value) is str and re.fullmatch(
+        '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', value,
+        flags=re.IGNORECASE) is not None
+
+
+def wire(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':')).encode('ascii')
+
+
+def envelope(original):
+    require(shape(original, {'area', 'request', 'expected', 'body'})
+            and text_is(original['area'], 'integration') and request_id(original['request'])
+            and positive(original['expected']), 'invalid original integration envelope')
+    body = original['body']
+    require(shape(body, {'op', 'binding', 'event'}) and text_is(body['op'], 'observe_pr')
+            and digest(body['binding'], 64), 'invalid original observation')
+    event = body['event']
+    require(shape(event, {'delivery', 'repo_id', 'target_ref', 'remote_pr',
+                          'base', 'head', 'merge', 'merge_parents'})
+            and all(positive(event[key]) for key in ('delivery', 'repo_id', 'remote_pr'))
+            and text_is(event['target_ref'], 'refs/heads/main'), 'invalid original PR delivery')
+    base, head, merge = event['base'], event['head'], event['merge']
+    require(any(digest(base, length) and digest(head, length) for length in (40, 64))
+            and base != head and type(event['merge_parents']) is list, 'invalid PR commit or parents')
+    require((merge is None and event['merge_parents'] == [])
+            or (digest(merge, len(base)) and merge not in (base, head)
+                and all(type(parent) is str for parent in event['merge_parents'])
+                and event['merge_parents'] == [base, head]), 'invalid synthetic merge evidence')
+    return wire(original)
+
+
+def physical(path, kind, *, optional=False):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if optional:
+            return False
+        raise
+    require(kind(info.st_mode) and not (
+        getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ) and (kind is not stat.S_ISREG or info.st_nlink == 1), 'unexpected checkpoint file type')
+    return True
+
+
+def workspace(directory):
+    root = Path(directory)
+    configured = next((os.environ[key] for key in ('TMPDIR', 'TEMP', 'TMP') if os.environ.get(key)), None)
+    if configured is None:
+        configured = Path(os.environ.get('LOCALAPPDATA', '')) / 'Temp' if os.name == 'nt' else '/tmp'
+    temp = Path(configured)
+    require(temp.is_absolute() and not temp.drive.startswith('\\\\')
+            and root.is_absolute() and not root.drive.startswith('\\\\') and '..' not in root.parts,
+            'use a dedicated absolute temp directory')
+    parts = tuple(part.casefold() for part in root.parts)
+    require(('workflow35', 'live') not in zip(parts, parts[1:]), 'use an isolated Pilot directory')
+    temp = temp.resolve(strict=True)
+    require(root != temp and root.is_relative_to(temp), 'use a dedicated absolute temp directory')
+    for path in (*reversed(root.parents), root):
+        physical(path, stat.S_ISDIR)
+    return root
+
+
+@contextmanager
+def exclusive(path):
+    physical(path, stat.S_ISREG, optional=True)
+    with path.open('a+b') as lock:
+        lock.seek(0)
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise ReceiptBusy('another process owns the PR checkpoint') from None
+        yield lock
+
+
+def read_json(path):
+    def unique(pairs):
+        data = dict(pairs)
+        require(len(data) == len(pairs), 'duplicate checkpoint field')
+        return data
+
+    physical(path, stat.S_ISREG)
+    with path.open('rb') as stream:
+        data = stream.read(MAX_SIZE + 1)
+    require(len(data) <= MAX_SIZE, 'PR checkpoint exceeds the size limit')
+    return json.loads(data, object_pairs_hook=unique)
+
+
+def atomic_json(path, value):
+    data = wire(value)
+    require(len(data) <= MAX_SIZE, 'PR checkpoint exceeds the size limit')
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix='.pr-receipts-')
+    scratch = Path(name)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(scratch, path)
+        if os.name != 'nt':
+            directory = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    finally:
+        scratch.unlink(missing_ok=True)
+
+
+def load(path, lock, instance_sha256):
+    lock.seek(0)
+    marker = lock.read(2)
+    exists = physical(path, stat.S_ISREG, optional=True)
+    if marker == b'' and not exists:
+        require(all(item.name == LOCK for item in path.parent.iterdir()), 'use an empty PR checkpoint directory')
+        lock.write(b'1')
+        lock.flush()
+        os.fsync(lock.fileno())
+        return dict(version=1, instance_sha256=instance_sha256, receipts={})
+    require(marker == b'1' and exists, 'the original PR checkpoint is missing or incomplete')
+    data = read_json(path)
+    require(shape(data, {'version', 'instance_sha256', 'receipts'}) and type(data['version']) is int
+            and data['version'] == 1 and digest(data['instance_sha256'], 64)
+            and type(data['receipts']) is dict and data['receipts'], 'invalid PR checkpoint')
+    if data['instance_sha256'] != instance_sha256:
+        raise ReceiptConflict('checkpoint belongs to another Pilot instance')
+    requests = set()
+    for key, row in data['receipts'].items():
+        parts = key.split('/')
+        require(len(parts) == 2 and all(re.fullmatch('[1-9][0-9]{0,19}', part) is not None
+                                        and positive(int(part)) for part in parts)
+                and shape(row, {'request', 'envelope_sha256', 'state'})
+                and request_id(row['request']) and row['request'].lower() not in requests
+                and digest(row['envelope_sha256'], 64) and row['state'] in STATES,
+                'invalid stored PR receipt')
+        requests.add(row['request'].lower())
+    return data
+
+
+def invoke(callback, payload):
+    try:
+        response = callback(payload)
+    except (OSError, HTTPException, json.JSONDecodeError, UnicodeDecodeError):
+        return None, None
+    if type(response) is tuple and len(response) == 2 and type(response[0]) is int:
+        return response
+    return None, None
+
+
+def queried(status, response, request):
+    if status == 200 and shape(response, {'ok', 'result'}) and response['ok'] is True:
+        result = response['result']
+        if (shape(result, {'request', 'found', 'accepted'}) and text_is(result['request'], request)
+                and result['found'] is True and type(result['accepted']) is bool):
+            return 'confirmed' if result['accepted'] else 'rejected'
+    return 'pending'
+
+
+def sent(status, response, body):
+    if (status in (400, 403, 409) and shape(response, {'ok', 'error'})
+            and response['ok'] is False and type(response['error']) is str and response['error']):
+        return 'rejected'
+    if status != 200 or not shape(response, {'ok', 'result'}) or response['ok'] is not True:
+        return 'pending'
+    result = response['result']
+    fields = {'synthetic', 'id', 'binding', 'repo_id', 'target_ref', 'local_pr', 'remote_pr',
+              'jobs', 'opened', 'merged', 'unique', 'state', 'deliveries'}
+    if type(result) is dict and result.get('unchanged') is True:
+        fields.add('unchanged')
+    if not shape(result, fields):
+        return 'pending'
+    event = body['event']
+    if (result['synthetic'] is not True or not text_is(result['binding'], body['binding'])
+            or not digest(result['id'], 64) or not text_is(result['target_ref'], event['target_ref'])
+            or not all(positive(result[key]) and result[key] == event[key] for key in ('repo_id', 'remote_pr'))
+            or not positive(result['local_pr']) or type(result['jobs']) is not list
+            or not 1 <= len(result['jobs']) <= 16 or not all(positive(job) for job in result['jobs'])
+            or len(set(result['jobs'])) != len(result['jobs'])
+            or type(result['opened']) is not bool or not positive(result['deliveries'])
+            or result['deliveries'] > 128):
+        return 'pending'
+    opened, merged = result['opened'], result['merged']
+    if merged is not None and (not digest(merged, len(event['base'])) or merged in (event['base'], event['head'])):
+        return 'pending'
+    state = ('merged' if merged is not None else 'opened') if opened else 'awaiting_open'
+    if (not text_is(result['state'], state) or not positive(result['unique'])
+            or result['unique'] > result['deliveries']
+            or result['unique'] != int(opened) + int(merged is not None)
+            or (not opened if event['merge'] is None else merged != event['merge'])):
+        return 'pending'
+    return 'confirmed'
+
+
+def confirm(directory, instance, original, *, query, send):
+    """Return pending, confirmed or rejected without retrying an observation.
+
+    Each callback accepts a JSON object and returns an (HTTP status, JSON object)
+    tuple. The caller must keep both callbacks bound to the same Pilot and use
+    the same non-secret instance identifier after restart. Unreadable replies
+    remain pending. A conflicting terminal receipt never replaces saved evidence.
+    """
+    require(type(instance) is str and re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', instance)
+            is not None and callable(query) and callable(send), 'invalid Pilot identifier or callbacks')
+    encoded = envelope(original)
+    original = json.loads(encoded)
+    instance_sha256 = sha256(instance.encode('ascii')).hexdigest()
+    fingerprint = sha256(encoded).hexdigest()
+    root = workspace(directory)
+    path = root / CHECKPOINT
+    request = original['request']
+    event = original['body']['event']
+    delivery = f"{event['repo_id']}/{event['delivery']}"
+
+    with exclusive(root / LOCK) as lock:
+        data = load(path, lock, instance_sha256)
+        rows = data['receipts']
+        row = rows.get(delivery)
+        if row is None:
+            if any(prior['request'].lower() == request.lower() for prior in rows.values()):
+                raise ReceiptConflict('request belongs to another PR delivery')
+            row = dict(request=request, envelope_sha256=fingerprint, state='pending')
+            rows[delivery] = row
+            atomic_json(path, data)
+            status, response = invoke(send, json.loads(encoded))
+            result = sent(status, response, original['body'])
+        else:
+            if row['request'] != request or row['envelope_sha256'] != fingerprint:
+                raise ReceiptConflict('delivery differs from the original checkpoint')
+            status, response = invoke(query, dict(area='receipt_query', body=original))
+            result = queried(status, response, request)
+        if result != 'pending' and result != row['state']:
+            if row['state'] != 'pending':
+                raise ReceiptConflict('original receipt changed terminal outcome')
+            row['state'] = result
+            atomic_json(path, data)
+        return result
