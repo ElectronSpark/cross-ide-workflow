@@ -46,8 +46,9 @@ REPAIR_SUITE_DEPENDENCIES = ('repair_receipt.py', 's4_web.py', 'rollout_drill.py
 REPLAY_SCRIPTS = ('s720_packet.py', 's720_replay.py', 's720_resume.py')
 REPLAY_DEPENDENCIES = (*REPAIR_DEPENDENCIES, 'repair_replay.py', 'repair_replay_receipt.py', 's719_handoff.py')
 REPORT_SCRIPTS = ('s722_replay.py', 's722_dispute.py', 'test_replay_relay.py',
-                  'test_reserved_replay.py', 's722_relay.py')
+                  'test_reserved_replay.py', 'test_replay_start.py', 's722_relay.py')
 REPORT_DEPENDENCIES = ('s712_escalation.py', 's76.py', 'test_revision_inspection.py', 'repair_replay_relay.py',
+                       'repair_replay_start.py',
                        's715_boundary.py', 's719_plan.py', 's714_handoff.py', 's715_roles.py',
                        's77.py', 'smoke.py', 'test_repair_binding.py', 's4_web.py', 's4b_web.py',
                        's79_roles.py', 's7_native.py', 'rollout_drill.py', 'verify_snapshot.py',
@@ -483,9 +484,12 @@ def replay_phases(checks, programs, version):
                   test_count=10),
             Phase('replay-reserved-tests', (*python, checks / REPORT_SCRIPTS[3]), (),
                   test_count=11),
-            Phase('s722-relay', (*python, checks / REPORT_SCRIPTS[4], *common), inputs,
+            Phase('replay-start-tests', (*python, checks / REPORT_SCRIPTS[4]), (),
+                  test_count=6),
+            Phase('s722-relay', (*python, checks / REPORT_SCRIPTS[5], *common), inputs,
                   markers=('PASS S7.22d replay relay: different confirmed, matched pending, restart without resend',
-                           'PASS S7.22i guarded replay: unresolved required, version drift retains reservation without worker'),
+                           'PASS S7.22i guarded replay: unresolved required, version drift retains reservation without worker',
+                           'PASS S7.22j replay start: original receipt confirmed after restart, unsent request remains pending'),
                   exact_markers=True, timeout=600),
         )
     return selected

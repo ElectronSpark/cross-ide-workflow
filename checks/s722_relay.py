@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from batch_git import read_json, report_sha256, wire
 import repair_replay_receipt as receipts
 from repair_replay_relay import relay, run_reserved
+from repair_replay_start import arm_replay
 from s713_backend import binary, isolated as local_path, same_json_value
 from s715_boundary import isolated
 from s719_handoff import reports
@@ -37,6 +38,70 @@ def reject_run(callback):
     except ValueError:
         return
     raise AssertionError('guarded replay unexpectedly ran')
+
+
+def exercise_start(p, repo, failed, revised, fields, prior, location, *, cold=None):
+    parent = location.with_name(location.name + '-start')
+    directory = parent / 'receipt'
+    parent.mkdir()
+    directory.mkdir()
+    pilot_root = Path(p.status()['root']).resolve(strict=True)
+    unresolved = projection(fields, UNRESOLVED)
+    packet_frame = dict(area='integration_query', body=dict(op='verification_packet', **fields))
+    original = []
+    lookups = []
+    interrupt_lookup = cold is not None
+
+    def query(frame):
+        if frame == packet_frame:
+            return p.call('team', frame)['result']
+        assert len(original) == 1
+        assert frame == dict(area='receipt_query', body=original[0])
+        lookups.append(deepcopy(frame))
+        if interrupt_lookup:
+            raise RemoteDisconnected('fixture interrupts original receipt lookup')
+        result = p.call('team', frame)['result']
+        found = cold is not None
+        assert same_json_value(result, dict(
+            request=original[0]['request'], found=found, accepted=True if found else None))
+        return result
+
+    def send(frame):
+        assert not original
+        number = UUID(frame['request'])
+        assert number.version == 4 and str(number) == frame['request']
+        assert same_json_value(frame, dict(
+            request=frame['request'], area='integration', expected=p.status()['team']['version'],
+            body=dict(op='report_replay', **fields, observation=UNRESOLVED)))
+        original.append(deepcopy(frame))
+        if cold is not None:
+            assert same_json_value(p.call('team', frame), dict(ok=True, result=unresolved))
+        raise RemoteDisconnected('fixture loses transport response')
+
+    def arm(transmit):
+        return arm_replay(repo, failed, revised, issue=fields['issue'], query=query, status=p.status,
+                          pilot_root=pilot_root, directory=directory, send=transmit)
+
+    assert arm(send) == 'pending'
+    assert len(original) == 1 and lookups == [dict(area='receipt_query', body=original[0])]
+    if cold is not None:
+        cards(p, fields, prior, unresolved)
+        version, digest = cold
+        restart(p, stop(p), version, digest)
+        prior = cold_audit(p, prior)
+        before = cards(p, fields, prior, unresolved)
+    else:
+        assert frozen(p) == prior
+        before = prior
+
+    interrupt_lookup = False
+    lookups.clear()
+    forbidden_send = Mock(side_effect=AssertionError('replay start must reuse the original request'))
+    assert arm(forbidden_send) == ('confirmed' if cold is not None else 'pending')
+    forbidden_send.assert_not_called()
+    assert len(original) == 1 and lookups == [dict(area='receipt_query', body=original[0])]
+    assert frozen(p) == before
+    return prior, unresolved
 
 
 def exercise(p, material, engine, engine_digest, host_digest, version, location, *, divergent, fixture):
@@ -88,7 +153,8 @@ def exercise(p, material, engine, engine_digest, host_digest, version, location,
     assert frozen(p) == prior and snapshot(repo, source) == initial_git
     queries.clear()
 
-    _, unresolved = persist(p, fields, UNRESOLVED, prior)
+    prior, unresolved = exercise_start(
+        p, repo, failed, alternate, fields, prior, location, cold=(version, host_digest))
     initial = cards(p, fields, prior, unresolved)
     label = 'different' if divergent else 'matched'
     history = dict(**fields, observed_sha256=observed, state=label, source='history')
@@ -224,6 +290,17 @@ def exercise(p, material, engine, engine_digest, host_digest, version, location,
     assert snapshot(repo, source) == initial_git and wire([failed, revised, alternate]) == input_proofs
 
 
+def unsent_start(p, material, location):
+    source, repo, good, failed, revised = material
+    _, fields = register_reports(p, good, failed, revised)
+    link(p, failed, revised)
+    prior = frozen(p)
+    before_git = snapshot(repo, source)
+    exercise_start(p, repo, failed, revised, fields, prior, location)
+    assert frozen(p) == prior
+    assert snapshot(repo, source) == before_git
+
+
 def drift_after_reservation(p, material, engine, engine_digest, location):
     source, repo, good, failed, revised = material
     _, fields = register_reports(p, good, failed, revised)
@@ -312,6 +389,10 @@ def main():
                     exercise(p, material, engine, digests[1], digests[0], args.expected_version, location,
                              divergent=divergent, fixture=fixture)
                     stop(p)
+            with isolated(host, fixture, 'pilot', digests[0]) as (p, _):
+                assert p.status()['version'] == args.expected_version
+                unsent_start(p, material, work / 'unsent')
+                stop(p)
             drift = work / 'drift'
             drift.mkdir()
             with isolated(host, fixture, 'pilot', digests[0]) as (p, _):
@@ -330,6 +411,7 @@ def main():
         return 1
     print('PASS S7.22d replay relay: different confirmed, matched pending, restart without resend')
     print('PASS S7.22i guarded replay: unresolved required, version drift retains reservation without worker')
+    print('PASS S7.22j replay start: original receipt confirmed after restart, unsent request remains pending')
     return 0
 
 

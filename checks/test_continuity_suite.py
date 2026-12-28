@@ -29,7 +29,8 @@ REPAIR = ('batch-resume-pilot', 'batch-resume-tests', 'repair-receipt-tests',
           's718-receipt', 's718-parallel', 's719-plan', 'repair-binding',
           'revision-inspection', 'repair-handoff-tests', 's719-handoff')
 REPLAY = ('s720-packet', 's720-replay', 's720-resume')
-REPORT = ('s722-replay', 's722-dispute', 'replay-relay-tests', 'replay-reserved-tests', 's722-relay')
+REPORT = ('s722-replay', 's722-dispute', 'replay-relay-tests', 'replay-reserved-tests',
+          'replay-start-tests', 's722-relay')
 MARKER = b'WORKFLOW_S7_SYNTHETIC_EXECUTOR_ONLY_V1'
 PRIVATE = 'private-child-output-must-not-leak'
 OLD_VERSION = '5.45.0'
@@ -113,6 +114,7 @@ class ContinuitySuite(unittest.TestCase):
             's722-relay': [
                 'PASS S7.22d replay relay: different confirmed, matched pending, restart without resend',
                 'PASS S7.22i guarded replay: unresolved required, version drift retains reservation without worker',
+                'PASS S7.22j replay start: original receipt confirmed after restart, unsent request remains pending',
             ],
             's720-resume': [
                 'PASS Pilot replay receipt: lost final read, cold history and no rerun',
@@ -155,7 +157,7 @@ class ContinuitySuite(unittest.TestCase):
         test_counts = {'batch-resume-tests': 11, 'pr-receipt-tests': 20, 'pr-process-tests': 2,
                        'repair-receipt-tests': 6, 'repair-handoff-tests': 9, 'pr-audit-tests': 5,
                        'pr-sweep-tests': 9, 'pr-pages-tests': 9, 'replay-relay-tests': 10,
-                       'replay-reserved-tests': 11}
+                       'replay-reserved-tests': 11, 'replay-start-tests': 6}
         if phase.name in test_counts:
             count = test_counts[phase.name]
             return '', f"{'.' * count}\n{'-' * 70}\nRan {count} tests in 0.230s\n\nOK\n"
@@ -1086,7 +1088,7 @@ class ContinuitySuite(unittest.TestCase):
                                      '--previous-replay', self.previous_replay)
         self.assertEqual(result, 0)
         self.assertEqual(tuple(phase.name for phase in self.commands), REPLAY + REPORT)
-        self.assertEqual(len(self.commands), 8)
+        self.assertEqual(len(self.commands), 9)
         stages = {phase.name: phase for phase in self.commands}
         report, dispute, relay = (stages[name] for name in ('s722-replay', 's722-dispute', 's722-relay'))
         reserved = stages['replay-reserved-tests']
@@ -1095,6 +1097,9 @@ class ContinuitySuite(unittest.TestCase):
         unit = stages['replay-relay-tests']
         self.assertEqual(unit.command[-1], self.checks / 'test_replay_relay.py')
         self.assertEqual(unit.test_count, 10)
+        start = stages['replay-start-tests']
+        self.assertEqual(start.command[-1], self.checks / 'test_replay_start.py')
+        self.assertEqual(start.test_count, 6)
         self.assertIn(self.previous_report, self.versions)
         self.assertIn(self.previous_replay, self.versions)
         self.assertEqual(relay.command[-4:], (self.host, self.fixture, '--expected-version', self.replay_version))
@@ -1235,19 +1240,23 @@ class ContinuitySuite(unittest.TestCase):
                 self.assertEqual([row['phase'] for row in phases if not row['passed']], [failed])
 
 
-    def test_relay_requires_both_unit_groups_and_exact_pilot_markers(self):
+    def test_relay_requires_all_unit_groups_and_exact_pilot_markers(self):
         self.replay_version = '5.51.0'
         cases = (
             ('nine-tests', 'replay-relay-tests'),
             ('ten-tests', 'replay-reserved-tests'),
+            ('five-tests', 'replay-start-tests'),
             ('wrong-marker', 's722-relay'),
             ('missing-guard-marker', 's722-relay'),
+            ('missing-start-marker', 's722-relay'),
         )
         for defect, failed in cases:
             with self.subTest(defect=defect, failed=failed):
                 self.commands.clear()
 
                 def alter(phase, stdout, stderr):
+                    if defect == 'five-tests' and phase.name == failed:
+                        return stdout, stderr.replace('......', '.....').replace('Ran 6 tests', 'Ran 5 tests')
                     if defect == 'nine-tests' and phase.name == failed:
                         return stdout, stderr.replace('..........', '.........').replace('Ran 10 tests', 'Ran 9 tests')
                     if defect == 'ten-tests' and phase.name == failed:
@@ -1255,7 +1264,10 @@ class ContinuitySuite(unittest.TestCase):
                     if defect == 'wrong-marker' and phase.name == REPORT[-1]:
                         return stdout.replace('matched pending', 'matched confirmed'), stderr
                     if defect == 'missing-guard-marker' and phase.name == REPORT[-1]:
-                        return stdout.splitlines(keepends=True)[0], stderr
+                        lines = stdout.splitlines(keepends=True)
+                        return ''.join(lines[:1] + lines[2:]), stderr
+                    if defect == 'missing-start-marker' and phase.name == REPORT[-1]:
+                        return ''.join(stdout.splitlines(keepends=True)[:2]), stderr
                     return stdout, stderr
 
                 self.alter = alter
@@ -1274,8 +1286,8 @@ class ContinuitySuite(unittest.TestCase):
                      *runner.REPORT_SCRIPTS, *runner.REPORT_DEPENDENCIES):
             (self.checks / name).touch()
         with patch.object(runner, '__file__', str(entry)):
-            for name in ('test_replay_relay.py', 'test_reserved_replay.py',
-                         's722_relay.py', 'repair_replay_relay.py', 's76.py'):
+            for name in ('test_replay_relay.py', 'test_reserved_replay.py', 'test_replay_start.py',
+                         's722_relay.py', 'repair_replay_relay.py', 'repair_replay_start.py', 's76.py'):
                 with self.subTest(name=name):
                     path = self.checks / name
                     self.assertEqual(runner.checks_directory(replay=True, replay_reports=True), self.checks)
