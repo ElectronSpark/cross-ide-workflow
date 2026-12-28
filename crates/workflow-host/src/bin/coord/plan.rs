@@ -339,6 +339,9 @@ impl<'a> Office<'a> {
         if !self.ordered(&groups) {
             return None;
         }
+        if self.items.values().any(|j| j["state"] == "returned") {
+            return (groups != self.groups).then_some(groups);
+        }
         let mut insert_at = 1;
         for &group in self
             .groups

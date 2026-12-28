@@ -35,7 +35,7 @@ mod web;
 mod workflow;
 
 const PROJECT: &str = "workflow-35";
-const BUILD: &str = "5.52.0";
+const BUILD: &str = "5.52.1";
 const REPLAY_DISPUTE_REASON: &str = "重测摘要不一致，暂停新领取";
 const REPLAY_DISPUTE_ACTION: &str = "保留原回报和两份报告，先核对差异，禁止重复派发";
 const ORDER_FLOOR: &[u8] = b"1+order";

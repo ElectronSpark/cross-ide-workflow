@@ -120,6 +120,25 @@ fn clear(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// A return archived in the backlog is still unresolved. Once removed from
+// the execution scope it must not abort observation of another active job.
+fn parked(s: &Value, p: &Value, j: &Value) -> bool {
+    j["state"] == "returned"
+        && p["jobs"]
+            .as_array()
+            .is_some_and(|jobs| jobs.iter().all(|r| r["id"] != j["id"]))
+        && s["team"]["sprint"]["mapping"]
+            .as_array()
+            .is_some_and(|rows| {
+                rows.iter().any(|m| {
+                    m["job"] == j["id"]
+                        && m["line"] == "backlog"
+                        && m["sprint"].is_null()
+                        && m["renew"] == true
+                })
+            })
+}
+
 fn unused(s: &Value) -> bool {
     let g = &s["team"]["gateway"]["codex"];
     g["enabled"] == false
@@ -321,7 +340,7 @@ fn run() -> Result<(), String> {
                         matches!(
                             j["state"].as_str(),
                             Some("blocked" | "returned" | "uncertain")
-                        )
+                        ) && !parked(&s, &p, j)
                     })
                 })
             {

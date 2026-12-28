@@ -220,6 +220,50 @@ impl Book {
     }
 }
 
+// Reordering after a hand-back is limited to a single, explicitly stopped
+// and archived target. No retry permission follows from this observation.
+pub(super) fn handed_back(tx: &dyn Tx, j: &Job) -> Result<bool, Error> {
+    let book = Book::load(tx)?;
+    let Some(row) = book.rows.iter().rev().find(|r| r.jobs.contains_key(&j.id)) else {
+        return Ok(false);
+    };
+    Ok(j.id == j.group
+        && j.phase == "work"
+        && j.state == "returned"
+        && j.review.starts_with("RETURN\n")
+        && j.prior
+            .last()
+            .is_some_and(|p| p["attempt"] == j.attempt && p["review"] == j.review)
+        && row.state == State::Closed
+        && row.reasons == ["manual"]
+        && row.initial.len() == 1
+        && row.initial == row.jobs
+        && row.backlog.contains(&j.id)
+        && row.archived.as_ref().is_some_and(|s| s.is_empty())
+        && book
+            .mapping
+            .get(&j.id)
+            .is_some_and(|m| m.line == Line::Backlog && m.sprint.is_none() && m.renew.is_some())
+        && row.operations.iter().all(|c| c.settled_at.is_some())
+        && row.operations.last().is_some_and(|c| {
+            c.run == j.run
+                && c.attempt == j.attempt
+                && c.phase == "review"
+                && c.accepted_at.is_none()
+        })
+        && book.reconciled(tx)?
+        && !escalation::pending(tx, j.id)?
+        && command_center::recovery_operations(tx)?.iter().any(|op| {
+            op["event"] == "receipt"
+                && op["job"] == j.id
+                && op["phase"] == "review"
+                && op["run"] == j.run
+                && op["attempt"] == j.attempt
+                && op["facts"]["valid"] == true
+                && op["facts"]["next_state"] == "returned"
+        }))
+}
+
 type Membership = BTreeMap<u64, (&'static str, Option<u64>)>;
 
 pub(super) fn membership(tx: &dyn Tx) -> Result<Membership, Error> {

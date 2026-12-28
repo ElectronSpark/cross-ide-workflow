@@ -80,7 +80,7 @@ impl Office {
             reason: "fixture".to_string(),
         });
     }
-    fn order_barrier(&self, epoch: &str) -> &'static str {
+    fn order_barrier(&self, tx: &dyn Tx, epoch: &str) -> &'static str {
         if self.paused || !self.issue.is_empty() {
             return "停令或运行故障尚未解除";
         }
@@ -90,6 +90,13 @@ impl Office {
         if self.items.iter().any(|j| {
             j.state != "done"
                 && (j.state != "queued" || j.plan.cancelled || j.attempt != 0 || j.run != 0)
+                && !(j.state == "returned"
+                    && !j.plan.cancelled
+                    && !j.plan.held
+                    && self.native.recorded_scope().is_none()
+                    && self.items.iter().filter(|k| k.group == j.group).count() == 1
+                    && validation::idle(tx).unwrap_or(false)
+                    && sprint::handed_back(tx, j).unwrap_or(false))
         }) {
             return "有已启动、待签收、未决或已取消的工单，不能改变本次顺序";
         }
@@ -97,9 +104,9 @@ impl Office {
     }
 }
 
-pub(super) fn view(s: &Office, epoch: &str) -> Value {
+pub(super) fn view(tx: &dyn Tx, s: &Office, epoch: &str) -> Value {
     json!({"version":s.order_version(),"active":s.has_order(),"groups":s.unfinished_groups(),
-        "reason":s.orders.last().map_or("",|x|x.reason.as_str()),"blocked":s.order_barrier(epoch),
+        "reason":s.orders.last().map_or("",|x|x.reason.as_str()),"blocked":s.order_barrier(tx,epoch),
         "history":s.orders.iter().rev().take(5).collect::<Vec<_>>()})
 }
 
@@ -134,7 +141,7 @@ pub(super) fn apply(
         return Ok(Err("排程格式错误".into()));
     };
     let reason = change.reason.trim();
-    let blocked = s.order_barrier(epoch);
+    let blocked = s.order_barrier(tx, epoch);
     if !blocked.is_empty() {
         return Ok(Err(blocked.into()));
     }
@@ -150,6 +157,28 @@ pub(super) fn apply(
         return Ok(Err(
             "请逐一列出全部未完成目标，含挂起项。不能重复、遗漏、原序重交或使用子单号。".into(),
         ));
+    }
+    if s.items.iter().any(|j| j.state == "returned") {
+        // No editing of a retired group, its peers, or their relative order.
+        // Only promote a pristine group, subject to the normal dependency checks.
+        let target = change.groups[0];
+        if !change.groups[1..]
+            .iter()
+            .eq(before.iter().filter(|&&id| id != target))
+            || s.items.iter().filter(|j| j.group == target).any(|j| {
+                j.state != "queued"
+                    || j.phase != "work"
+                    || j.task != 0
+                    || j.attempt != 0
+                    || j.run != 0
+                    || j.plan.held
+                    || j.plan.cancelled
+            })
+        {
+            return Ok(Err(
+                "交还后仅可前移一个未启动且未挂起的独立目标，其他目标须保持原相对顺序".into(),
+            ));
+        }
     }
     if !command_center::order_audit_ok(tx)? {
         return Ok(Err("审批历史异常，请保留原件".into()));
