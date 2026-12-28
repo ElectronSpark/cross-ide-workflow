@@ -21,6 +21,7 @@ const CHALLENGE: &str = "lease-journal-test-challenge";
 const RESUME_CHALLENGE: &str = "lease-journal-test-resume-challenge";
 const RELEASE_LAUNCH: &str = "lease-journal-test-release-launch";
 const READY: &str = "s717b-fixture-ready:";
+const PROGRESS: &str = "s717b-fixture-progress:";
 const INTENT_PERSISTED: &str = "intent-persisted";
 const WAIT: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(10);
@@ -69,24 +70,29 @@ fn crash_point(point: &str) -> Check<&'static str> {
 }
 
 pub(super) fn replacement_checkpoint(point: &str) {
-    if REPLACEMENT_POINT.with(|selected| selected.get() == Some(point)) {
-        if announce(point).is_ok() {
-            if WAIT_FOR_LAUNCH_RELEASE.with(|selected| selected.get()) {
-                let deadline = Instant::now() + Duration::from_secs(45);
-                while Instant::now() < deadline {
-                    if regular_bytes(Path::new(RELEASE_LAUNCH), 16).as_deref()
-                        == Ok(b"release".as_slice())
-                    {
-                        return;
-                    }
-                    thread::sleep(POLL);
-                }
-                std::process::exit(1);
-            }
-            thread::sleep(Duration::from_secs(45));
-        }
-        std::process::exit(1);
+    let Some(target) = REPLACEMENT_POINT.with(|selected| selected.get()) else {
+        return;
+    };
+    if target != point {
+        let _ = progress(point);
+        return;
     }
+    if announce(point).is_ok() {
+        if WAIT_FOR_LAUNCH_RELEASE.with(|selected| selected.get()) {
+            let deadline = Instant::now() + Duration::from_secs(45);
+            while Instant::now() < deadline {
+                if regular_bytes(Path::new(RELEASE_LAUNCH), 16).as_deref()
+                    == Ok(b"release".as_slice())
+                {
+                    return;
+                }
+                thread::sleep(POLL);
+            }
+            std::process::exit(1);
+        }
+        thread::sleep(Duration::from_secs(45));
+    }
+    std::process::exit(1);
 }
 
 pub(super) fn claim_checkpoint(stage: &str, generation: u64) {
@@ -130,7 +136,9 @@ fn replace_child(root: &Path, mode: ReplacementMode) -> Check<()> {
         "replacement child requires the first checkout",
     )?;
     let mut repo = Repository::borrow_child_checkout()?;
+    progress("checkout-open")?;
     let journal = Journal::open(&repo, &anchor)?;
+    progress("journal-open")?;
     let mut lab = Lab::new(&mut repo)?;
     let original = &packet.stopped.allocation;
     let parts = [(1, Part::Left), (2, Part::Right)]
@@ -188,6 +196,75 @@ fn child_root() -> Check<PathBuf> {
         "child requires a direct temporary Git fixture",
     )?;
     Ok(root)
+}
+
+// Only disposable child fixtures may report completed stages. A progress
+// message is never a crash signal, even at the requested checkpoint.
+fn progress(stage: &str) -> Check<()> {
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "\n{PROGRESS}{stage}").map_err(io_error)?;
+    stdout.flush().map_err(io_error)
+}
+
+fn await_signal(receiver: mpsc::Receiver<(bool, String)>) -> Check<String> {
+    let start = Instant::now();
+    let deadline = start + WAIT * 3;
+    let stages = [
+        "startup",
+        "checkout-open",
+        "journal-open",
+        "intent",
+        "launch",
+        "tree",
+        "leased",
+    ];
+    let mut last = 0;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let (ready, value) = receiver.recv_timeout(remaining.min(WAIT)).map_err(|err| {
+            format!(
+                "fixture child after {} ({:?}): {err}",
+                stages[last],
+                start.elapsed()
+            )
+        })?;
+        if ready {
+            if start.elapsed() >= WAIT {
+                eprintln!(
+                    "fixture reached {value} after {:?} with progress through {}",
+                    start.elapsed(),
+                    stages[last]
+                );
+            }
+            return Ok(value);
+        }
+        last = stages
+            .iter()
+            .position(|&s| s == value)
+            .filter(|&i| i > last)
+            .ok_or("unexpected or repeated fixture progress")?;
+    }
+}
+
+#[test]
+fn progress_is_not_readiness_or_a_keepalive() {
+    for trace in [
+        vec!["intent"],
+        vec!["tree", "tree"],
+        vec!["launch", "intent"],
+        vec!["unknown"],
+    ] {
+        let (sender, receiver) = mpsc::channel();
+        for stage in trace {
+            sender.send((false, stage.to_owned())).unwrap();
+        }
+        drop(sender);
+        assert!(await_signal(receiver).is_err());
+    }
+    let (sender, receiver) = mpsc::channel();
+    sender.send((false, "launch".to_owned())).unwrap();
+    sender.send((true, "recorded".to_owned())).unwrap();
+    assert_eq!(await_signal(receiver).unwrap(), "recorded");
 }
 
 fn announce(value: impl std::fmt::Display) -> Check<()> {
@@ -349,19 +426,23 @@ impl FixtureChild {
             .ok_or("missing fixture readiness pipe")?;
         let (sender, receiver) = mpsc::channel();
         let reader = thread::spawn(move || {
-            let message = BufReader::new(pipe)
-                .lines()
-                .take(16)
-                .find_map(|line| line.ok()?.strip_prefix(READY).map(str::to_owned));
-            let _ = sender.send(message);
+            for line in BufReader::new(pipe).lines().take(24).map_while(Result::ok) {
+                if let Some(value) = line.strip_prefix(READY) {
+                    let _ = sender.send((true, value.to_owned()));
+                    break;
+                }
+                if let Some(stage) = line.strip_prefix(PROGRESS)
+                    && sender.send((false, stage.to_owned())).is_err()
+                {
+                    break;
+                }
+            }
         });
-        let message = receiver
-            .recv_timeout(WAIT)
-            .map_err(|_| "fixture child readiness timed out")?;
+        let message = await_signal(receiver)?;
         reader
             .join()
             .map_err(|_| "fixture readiness reader failed")?;
-        message.ok_or("fixture child exited before readiness".into())
+        Ok(message)
     }
 
     fn wait_for_exit(&mut self) -> Check<std::process::ExitStatus> {

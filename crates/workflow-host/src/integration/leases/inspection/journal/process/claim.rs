@@ -25,12 +25,17 @@ thread_local! {
 }
 
 pub(super) fn checkpoint(stage: &str, _generation: u64) {
-    if STAGE.with(|selected| selected.get() == Some(stage)) {
-        if announce(stage).is_ok() {
-            thread::sleep(Duration::from_secs(45));
-        }
-        std::process::exit(1);
+    let Some(target) = STAGE.with(|selected| selected.get()) else {
+        return;
+    };
+    if target != stage {
+        let _ = progress(if stage == "checkout" { "tree" } else { stage });
+        return;
     }
+    if announce(stage).is_ok() {
+        thread::sleep(Duration::from_secs(45));
+    }
+    std::process::exit(1);
 }
 
 fn independent(base: &str) -> Claim<'_> {
@@ -89,19 +94,25 @@ pub(super) fn run_child(root: &Path) -> Check<()> {
         return Err("fixture missed the empty-source claim checkpoint".into());
     }
     let mut repo = Repository::borrow_child_checkout()?;
+    progress("checkout-open")?;
     let journal = Journal::open(&repo, &packet.anchor)?;
+    progress("journal-open")?;
     let base = repo.oid(INDEPENDENT)?;
     let mut lab = Lab::new(&mut repo)?;
     let stage = match packet.stage.as_str() {
         "intent" => Some("intent"),
         "launch" => Some("launch"),
         "checkout" => Some("checkout"),
-        "written" => None,
+        "written" => Some("written"),
         _ => return Err("unknown claim crash stage".into()),
     };
     STAGE.with(|selected| selected.set(stage));
     let holder = journal.claim_new(&mut lab, independent(&base))?;
-    require(stage.is_none(), "claim missed its selected crash point")?;
+    require(
+        stage == Some("written"),
+        "claim missed its selected crash point",
+    )?;
+    progress("leased")?;
     let before = lab.repo.blob(&base, "right")?;
     let commit = lab.write(
         holder,
