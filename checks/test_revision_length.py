@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from batch_git import git, provision, revise
+from batch_git import check_worktree_creation, git, provision, revise
 
 
 @unittest.skipUnless(os.name == 'nt', 'Git for Windows path boundary')
@@ -49,6 +49,44 @@ class RevisionLengthTests(unittest.TestCase):
             short = self.root / 'short'
             self.assertEqual(revise(self.repo, {}, 1, short), '')
             self.assertEqual(git(short, 'rev-parse', 'HEAD'), self.tip)
+
+    def test_admin_boundary_uses_utf16_and_accounts_for_name_collision(self):
+        deep = self.root / ('r' * 35)
+        self.repo.rename(deep)
+        self.repo = deep
+        first_parent = self.root / 'aa'
+        next_parent = self.root / 'bb'
+        first_parent.mkdir()
+        next_parent.mkdir()
+        admin_root = self.repo / '.git' / 'worktrees'
+        leaf_size = 249 - len(str(admin_root)) - 1
+        leaf = '中' + 'w' * (leaf_size - 1)
+        first = first_parent / leaf
+        duplicate = next_parent / leaf
+        self.assertLessEqual(len(str(first).encode('utf-8')), 215)
+        self.assertGreater(len(str(admin_root / leaf).encode('utf-8')), 249)
+        check_worktree_creation(self.repo, first)
+        git(self.repo, 'worktree', 'add', '-b', 'first', str(first), self.tip)
+        self.assertTrue((admin_root / leaf).is_dir())
+        original = self.snapshot()
+        with patch('batch_git.revision_original',
+                   return_value=('id', 'digest', self.tip, self.tip, self.tip)):
+            with self.assertRaisesRegex(ValueError, '249 UTF-16 units'):
+                revise(self.repo, {}, 1, duplicate)
+        self.assertEqual(self.snapshot(), original)
+        self.assertFalse(duplicate.exists())
+        git(self.repo, 'worktree', 'remove', str(first))
+        check_worktree_creation(self.repo, duplicate)
+
+    def test_admin_guard_accepts_215_utf8_byte_checkout_with_short_leaf(self):
+        target = self.path_at(215)
+        parent = Path(str(target)[:-5])
+        parent.mkdir()
+        destination = parent / 'leaf'
+        self.assertEqual(len(str(destination).encode('utf-8')), 215)
+        check_worktree_creation(self.repo, destination)
+        git(self.repo, 'worktree', 'add', '-b', 'boundary', str(destination), self.tip)
+        self.assertEqual(git(destination, 'rev-parse', 'HEAD'), self.tip)
 
     def test_provision_checks_second_worktree_before_writing_anything(self):
         destination = self.path_at(213)

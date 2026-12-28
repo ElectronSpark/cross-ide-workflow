@@ -140,6 +140,32 @@ def check_worktree_path(destination):
                 'Git for Windows worktree destination exceeds 215 UTF-8 bytes; use a shorter path')
 
 
+def check_worktree_admin(common_git_dir, destination):
+    if os.name != 'nt':
+        return
+    # Git uses the checkout basename, then appends a decimal collision suffix.
+    # This is a read-only forecast for a local repository with no concurrent
+    # worktree registration or removal.
+    directory = common_git_dir / 'worktrees'
+    name = destination.name
+    admin = directory / name
+    suffix = 0
+    while os.path.lexists(admin):
+        suffix += 1
+        admin = directory / f'{name}{suffix}'
+    # On the tested Git for Windows, the admin directory consumes the native
+    # UTF-16 path budget, independent of the checkout's UTF-8 limit.
+    require(len(str(admin).encode('utf-16-le')) // 2 <= 249,
+            'Git for Windows worktree management path exceeds 249 UTF-16 units; use a shorter path')
+
+
+def check_worktree_creation(repo, destination, *, deadline=None):
+    check_worktree_path(destination)
+    if os.name == 'nt':
+        common = git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir', deadline=deadline)
+        check_worktree_admin(Path(common), destination)
+
+
 def provision(source, destination, base, jobs):
     """One new offline copy, with distinct branches that agents can use concurrently."""
     require(source.is_dir() and source.resolve()==source and not destination.exists(), 'fresh lab required')
@@ -148,10 +174,12 @@ def provision(source, destination, base, jobs):
     require(0<len(jobs)<=16 and len(set(jobs))==len(jobs) and
             all(type(j) is int and j>0 for j in jobs), 'distinct jobs')
     oid(base)
-    for job in jobs:
-        check_worktree_path(destination / str(job))
-    destination.mkdir()
     repo = destination/'repo'
+    for job in jobs:
+        target = destination / str(job)
+        check_worktree_path(target)
+        check_worktree_admin(repo / '.git', target)
+    destination.mkdir()
     git(destination,'clone','--template=','--no-checkout','--no-local','--',str(source),str(repo))
     git(repo,'remote','remove','origin')
     require(git(repo,'rev-parse','--verify',base+'^{commit}')==base, 'wrong base')
@@ -174,7 +202,7 @@ def probe(repo, base, changes, ids, checker, suite, timeout, deadline=None):
     require(sha(checker.read_bytes())==suite, 'changed suite')
     with tempfile.TemporaryDirectory(prefix='integration-test-') as tmp:
         work = Path(tmp).resolve()/'snapshot'
-        check_worktree_path(work)
+        check_worktree_creation(repo, work, deadline=deadline)
         try:
             git(repo,'worktree','add','--detach',str(work),current,deadline=deadline)
             # Only a locally reviewed, pinned checker can choose the test commands.
@@ -466,7 +494,7 @@ def revise(repo, report, pr, destination, *, receipt_id=None):
                     for entry in worktrees.split(b'\0') if entry.startswith(b'worktree ')),
             'revision destination overlaps a worktree')
 
-    check_worktree_path(destination)
+    check_worktree_creation(repo, destination)
     # The original commit is not rebased or force-pushed. Restore the delta with a three-way apply.
     patch=git(repo,'diff','--no-ext-diff','--no-textconv','--binary',base,head,binary=True)
     git(repo,'worktree','add','-b',revision_branch(pr, tip, head),str(destination),tip)
