@@ -23,7 +23,8 @@ CONTINUITY = LEGACY + ('s714-handoff', 's714-settle', 's715-roles', 's715-delega
                        's715-boundary', 's715-discover', 's77')
 RECOVERY = CONTINUITY + ('s714-receipt-actions', 's715-scope', 's716-inbox',
                          'pr-receipt-tests', 'pr-process-tests', 's716-receipt',
-                         'pr-audit-tests', 's716-audit', 'pr-sweep-tests')
+                         'pr-audit-tests', 's716-audit', 'pr-sweep-tests',
+                         'pr-pages-tests', 's716-pages')
 REPAIR = ('batch-resume-pilot', 'batch-resume-tests', 'repair-receipt-tests',
           's718-receipt', 's718-parallel', 's719-plan', 'repair-binding',
           'revision-inspection', 'repair-handoff-tests', 's719-handoff')
@@ -133,7 +134,11 @@ class ContinuitySuite(unittest.TestCase):
         if phase.name == 's716-audit':
             return ('初始化完成 pilot · http://127.0.0.1:55716\n'
                     'S7.16f 通过 · 历史回执逐条只读核对，无重发\n', '')
-        strict_counts = {'repair-handoff-tests': 7, 'pr-audit-tests': 3, 'pr-sweep-tests': 7}
+        if phase.name == 's716-pages':
+            return ('初始化完成 pilot · http://127.0.0.1:55716\n'
+                    'S7.16i 通过 · 33 条历史按双号分页，冷启后查到末条冲突，无重发\n', '')
+        strict_counts = {'repair-handoff-tests': 7, 'pr-audit-tests': 3, 'pr-sweep-tests': 7,
+                         'pr-pages-tests': 5}
         if phase.name in strict_counts:
             count = strict_counts[phase.name]
             return '', f"{'.' * count}\n{'-' * 70}\nRan {count} tests in 0.230s\n\nOK\n"
@@ -226,7 +231,7 @@ class ContinuitySuite(unittest.TestCase):
                 good_stdout, good_stderr = self.alter(self.current, good_stdout, good_stderr)
             if self.current.name in (*REPLAY, *REPORT):
                 return int(self.current.name == self.exit_fail), good_stdout, good_stderr
-            if self.current.name in (*REPAIR[-3:], *RECOVERY[-3:]):
+            if self.current.name in (*REPAIR[-3:], *RECOVERY[-5:]):
                 return 0, good_stdout, good_stderr
             return 0, good_stdout + PRIVATE + '\n', good_stderr + PRIVATE + '\n'
 
@@ -418,7 +423,7 @@ class ContinuitySuite(unittest.TestCase):
                 failed = [row['phase'] for row in report['phases'] if not row['passed']]
                 self.assertEqual(failed, ['s714-handoff'])
 
-    def test_recovery_runs_twenty_two_and_leaves_both_optional_comparisons_skipped(self):
+    def test_recovery_runs_twenty_four_and_leaves_both_optional_comparisons_skipped(self):
         result, output, errors = self.cli('--suite', 'recovery')
         self.assertEqual(result, 0)
         self.assertEqual(tuple(phase.name for phase in self.commands), RECOVERY)
@@ -459,8 +464,8 @@ class ContinuitySuite(unittest.TestCase):
         result, output, errors = self.cli('--suite', 'recovery')
         self.assertEqual(result, 1)
         failed = [row['phase'] for row in json.loads(output)['phases'] if not row['passed']]
-        self.assertEqual(failed, list(RECOVERY[-3:]))
-        self.assert_progress(errors, failed=RECOVERY[-3:], phases=RECOVERY)
+        self.assertEqual(failed, list(RECOVERY[-5:-2]))
+        self.assert_progress(errors, failed=RECOVERY[-5:-2], phases=RECOVERY)
         audit = next(phase for phase in self.commands if phase.name == 's716-audit')
         self.assertEqual(audit.command[-3:], (self.host, '--expected-version', NEW_VERSION))
         self.assertEqual(audit.inputs, ('host', 'batch'))
@@ -584,7 +589,7 @@ class ContinuitySuite(unittest.TestCase):
                     result, output, _ = self.cli('--suite', 'recovery')
                     self.assertEqual(result, 1)
                     report = json.loads(output)
-                    self.assertEqual(len(report['phases']), 22)
+                    self.assertEqual(len(report['phases']), len(RECOVERY))
                     failed = [row for row in report['phases'] if not row['passed']]
                     self.assertEqual([row['phase'] for row in failed], ['s716-receipt'])
                     self.assertTrue(failed[0]['exit_ok'])
@@ -600,7 +605,7 @@ class ContinuitySuite(unittest.TestCase):
         result, output, _ = self.cli('--suite', 'recovery')
         self.assertEqual(result, 1)
         report = json.loads(output)
-        self.assertEqual(len(report['phases']), 22)
+        self.assertEqual(len(report['phases']), len(RECOVERY))
         failed = [row for row in report['phases'] if not row['passed']]
         self.assertEqual([row['phase'] for row in failed], ['pr-receipt-tests'])
         self.assertTrue(failed[0]['exit_ok'])
@@ -1002,6 +1007,73 @@ class ContinuitySuite(unittest.TestCase):
         self.assertEqual(result, 1)
         self.assertNotEqual(json.loads(output)['report_cross_version'], 'passed')
         self.assertEqual(tuple(phase.name for phase in self.commands), REPLAY[:2])
+
+
+    def test_pages_are_last_and_use_actual_host_version_with_existing_baselines(self):
+        result, output, _ = self.cli('--suite', 'recovery', '--previous', self.previous,
+                                     '--previous-pr', self.previous_pr)
+        self.assertEqual(result, 0)
+        self.assertEqual(tuple(phase.name for phase in self.commands), RECOVERY)
+        unit, live = self.commands[-2:]
+        self.assertEqual(Path(unit.command[-1]).name, 'test_pr_pages.py')
+        self.assertEqual(Path(live.command[-4]).name, 's716_pages.py')
+        self.assertEqual(live.command[-3:], (self.host, '--expected-version', NEW_VERSION))
+        self.assertNotIn(self.previous, live.command)
+        self.assertNotIn(self.previous_pr, live.command)
+        summary = json.loads(output)
+        self.assertEqual(summary['cross_version'], 'passed')
+        self.assertEqual(summary['pr_cross_version'], 'passed')
+        for flags, expected in [((), LEGACY), (('--suite', 'continuity'), CONTINUITY),
+                                (('--suite', 'repair'), REPAIR), (('--suite', 'replay'), REPLAY)]:
+            with self.subTest(flags=flags):
+                self.commands.clear()
+                result, _, _ = self.cli(*flags)
+                self.assertEqual(result, 0)
+                self.assertEqual(tuple(phase.name for phase in self.commands), expected)
+
+    def test_missing_pages_scripts_fail_recovery_preflight_only(self):
+        entry = self.checks / 's713_backend.py'
+        entry.touch()
+        for name in (*runner.CONTINUITY_SCRIPTS, *runner.RECOVERY_SCRIPTS, *runner.AUDIT_DEPENDENCIES):
+            (self.checks / name).touch()
+        for name in ('test_pr_pages.py', 's716_pages.py', 'pr_audit.py'):
+            with self.subTest(name=name), patch.object(runner, '__file__', str(entry)):
+                path = self.checks / name
+                self.assertEqual(runner.checks_directory(continuity=True, recovery=True), self.checks)
+                path.unlink()
+                try:
+                    with self.assertRaisesRegex(ValueError, 'Required sibling recovery check scripts'):
+                        runner.checks_directory(continuity=True, recovery=True)
+                    self.assertEqual(runner.checks_directory(continuity=True), self.checks)
+                finally:
+                    path.touch()
+
+    def test_pages_reject_forged_success_missing_tests_and_wrong_line_order(self):
+        for defect, failed in [('wrong-count', 'pr-pages-tests'), ('skipped', 'pr-pages-tests'),
+                               ('missing-init', 's716-pages'), ('wrong-order', 's716-pages'),
+                               ('extra-success', 's716-pages')]:
+            with self.subTest(defect=defect):
+                self.commands.clear()
+
+                def alter(phase, stdout, stderr):
+                    if phase.name != failed:
+                        return stdout, stderr
+                    if defect == 'wrong-count':
+                        return stdout, stderr.replace('Ran 5 tests', 'Ran 4 tests')
+                    if defect == 'skipped':
+                        return stdout, stderr.replace('OK', 'OK (skipped=1)')
+                    startup, marker = stdout.splitlines(keepends=True)
+                    if defect == 'missing-init':
+                        return marker, stderr
+                    if defect == 'wrong-order':
+                        return marker + startup, stderr
+                    return stdout + marker, stderr
+
+                self.alter = alter
+                result, output, _ = self.cli('--suite', 'recovery')
+                self.assertEqual(result, 1)
+                self.assertEqual([row['phase'] for row in json.loads(output)['phases'] if not row['passed']],
+                                 [failed])
 
 
 if __name__ == '__main__':

@@ -20,7 +20,8 @@ CONTINUITY_SCRIPTS = ('s714_handoff.py', 's714_settle.py', 's715_roles.py', 's71
                       's715_boundary.py', 's715_discover.py', 's77.py')
 RECOVERY_SCRIPTS = ('s714_receipt_actions.py', 's715_scope.py', 's716_inbox.py',
                     'test_pr_receipt.py', 'test_pr_process.py', 's716_receipt.py',
-                    'test_pr_audit.py', 's716_audit.py', 'test_pr_sweep.py')
+                    'test_pr_audit.py', 's716_audit.py', 'test_pr_sweep.py',
+                    'test_pr_pages.py', 's716_pages.py')
 AUDIT_DEPENDENCIES = ('pr_audit.py', 'pr_receipt.py', 'test_revision_inspection.py',
                       'test_repair_binding.py', 'batch_git.py', 'batch_revision_scan.py', 's4_web.py',
                       'rollout_drill.py', 's4_mcp.py', 's4b_web.py', 's77_admit.py', 's77_fair.py',
@@ -365,6 +366,11 @@ def recovery_phases(checks, programs, version):
               pilot_start=True, timeout=600),
         Phase('pr-sweep-tests', (*python, checks / RECOVERY_SCRIPTS[8]), (),
               test_count=7, strict_test_output=True),
+        Phase('pr-pages-tests', (*python, checks / RECOVERY_SCRIPTS[9]), (),
+              test_count=5, strict_test_output=True),
+        Phase('s716-pages', (*python, checks / RECOVERY_SCRIPTS[10], host, '--expected-version', version),
+              ('host', 'batch'), terminal_marker='S7.16i 通过 · 33 条历史按双号分页，冷启后查到末条冲突，无重发',
+              pilot_start=True, timeout=600),
     )
 
 
