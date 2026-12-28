@@ -22,4 +22,14 @@ module.exports=async({page,ui})=>{
   await ui('#workDetail').getByRole('button',{name:'查看隔离验证'}).click();
   assert.equal(await ui('#valJob').inputValue(),'1');
   await r.getByText('验证通过',{exact:true}).waitFor();
+  await ui('[data-page=finder]').click();
+  await ui('#proofFilters summary').click();
+  await ui('#proofKind').selectOption('validation');
+  for(const q of ['passed','验证通过']){
+    await ui('#proofQuery').fill(q);
+    await ui('#proofFind').click();
+    await ui('#proofResults').getByRole('button',{name:'验证 #1 · 工单 #1 · 验证通过',exact:true}).waitFor();
+  }
+  await ui('#proofResults button').click();
+  await r.getByText('验证通过',{exact:true}).waitFor();
 };

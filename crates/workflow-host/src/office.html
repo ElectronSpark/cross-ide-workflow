@@ -92,7 +92,7 @@ main{padding:26px 0 18px}
 .search{position:relative}
 .search svg{position:absolute;top:50%;transform:translateY(-50%);left:12px;color:var(--muted)}
 .search input{padding-left:39px}
-.segmented{display:flex;gap:3px;border-radius:9px;background:#eff3f5;padding:4px}
+.segmented{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:3px;border-radius:9px;background:#eff3f5;padding:4px}
 .segmented button{flex:1;border:none;border-radius:6px;background:transparent;font-size:13px;color:var(--secondary);padding:6px 0;min-height:32px;gap:5px}
 .segmented button[aria-pressed="true"]{box-shadow:0 1px 4px #213f4521;color:var(--accent);background:var(--paper)}
 .list{max-height:clamp(290px,54vh,750px);overflow:auto;overscroll-behavior:contain;border-radius:0 0 13px 13px}
@@ -497,8 +497,10 @@ body:has(dialog[open]){overflow:hidden}
           </div>
           <div class="segmented" role="group" aria-label="筛选工单">
             <button data-filter="all" aria-pressed="true">全部</button>
-            <button data-filter="mine" aria-pressed="false">待处理工单</button>
-            <button data-filter="live" aria-pressed="false">进行中</button>
+            <button data-filter="approval" aria-pressed="false">待批工单</button>
+            <button data-filter="queued" aria-pressed="false">排队中</button>
+            <button data-filter="mine" aria-pressed="false">验收与异常</button>
+            <button data-filter="live" aria-pressed="false">执行与复核</button>
             <button data-filter="done" aria-pressed="false">已接受</button>
           </div>
           <select id="rankFilter" aria-label="按优先级维度筛选">
@@ -1484,7 +1486,7 @@ function renderWorkDetail(item) {
     ? "等待前一项 #"+siblings[position-1].id+" 通过验收。" : help;
   const copy = group("copy",el("h3",hint?.stage || title),el("p",hint?.text || nextHelp));
   for(const r of merges){
-    const refs=r.batch.changes.filter(c=>c.jobs.includes(item.id)).map(c=>"PR "+c.pr+" · "+batchState(r,c.pr));
+    const refs=r.batch.changes.filter(c=>c.jobs.includes(item.id)).map(c=>"本地 PR "+c.pr+" · "+batchState(r,c.pr));
     copy.append(el("p",(refs.join("、")||"集成故障")+" · 候选 "+r.tip.slice(0,12)+(r.issue?" · 故障 #"+r.issue:"")));
     copy.append(viewButton("查看批次 "+r.id.slice(0,12),()=>jumpBatch(r.id)));
   }
@@ -1735,23 +1737,28 @@ function renderQueue() {
   if(state) workSummary(state.team?.command_center);
   if (!state) return;
   const items = state.items;
-  text("workTitle",items.length ? items.filter(mine).length+" 张待处理工单" : "工单中心");
+  text("workTitle","工单中心");
   const count = key => items.filter(item => item.state === key).length;
-  const queued = items.filter(item => item.state === "queued" && live(item)).length;
+  const queued = item => item.state === "queued" && live(item);
+  const {approve}=actionCounts(state.team?.command_center);
+  const pendingJobs=new Set(approve.flatMap(r=>[r.job,...(r.affected||[])]));
   const checking = items.filter(item => item.state === "reviewing" && item.phase === "check").length;
-  text("counts",items.length ? "共 "+items.length+" 项 · 排队 "+queued+" · 执行 "+count("running")+
+  text("counts",items.length ? "共 "+items.length+" 项 · 排队 "+items.filter(queued).length+" · 执行 "+count("running")+
     " · 自检 "+checking+" · 独验 "+(count("reviewing")-checking)+" · 主动挂起 "+items.filter(j=>j.plan?.held).length+" · 已接受 "+count("done") : "当前项目还没有工单");
   show("welcome",!items.length);
   show("queue",items.length);
   if (!items.length) return;
   const query = $("workSearch").value.trim().toLowerCase(), number=ticketNumber(query);
-  const accept = {all:()=>true,mine,live,done:finished}[filter];
+  const accept = {all:()=>true,approval:item=>pendingJobs.has(item.id),queued,mine,
+    live:item=>live(item)&&!queued(item),done:finished}[filter];
   const rank = item => mine(item) ? 0 : finished(item) ? 3 : item.state === "queued" ? 2 : 1;
   const rows = items.filter(item => accept(item) && (number!==null || priorityFilter(item.id)) && (number!==null ? item.id===number : !query || statusOf(item)[0].includes(query) ||
     matches({...item,owner:workOwner(item)},query)));
   const planned = byPlan(j=>j.group);
   rows.sort((a,b) => rank(a)-rank(b) || (!finished(a) ? planned(a,b) : 0));
-  text("workMatches","显示 "+rows.length+" / "+items.length+" 项 · "+(number!==null&&$("rankFilter").value?"按原号定位，暂不应用优先级条件":"待处理优先"));
+  const note=filter==="approval"?"待批申请 "+approve.length+" 份，一份可涉及多单":
+    filter==="mine"?"待验收、已退回、已阻塞或待核对":"验收与异常优先";
+  text("workMatches","显示 "+rows.length+" / "+items.length+" 项 · "+(number!==null&&$("rankFilter").value?"按原号定位，暂不应用优先级条件":note));
   const item = rows.find(row => row.id === selected) || (!query || rows.length===1 ? rows[0] : null);
   selected = item?.id;
   replaceList("work",rows.map(row => {
@@ -6867,9 +6874,13 @@ function valApproval(a){
     {op:"revoke",approval:a.approval},[valReason()],"撤销")));
   return box;
 }
+const validationPassed=r=>r.trusted&&r.status==="passed"&&r.reclaimed&&r.unchanged;
+function validationLabel(r){
+  if(validationPassed(r))return "验证通过";
+  return r.status==="running"?"验证中":r.status==="failed"?"未通过":"待核实";
+}
 function valRun(r){
-  const ok=r.trusted&&r.status==="passed"&&r.reclaimed&&r.unchanged;
-  const status=ok?"验证通过":r.status==="running"?"验证中":r.status==="failed"?"未通过":"待核实";
+  const status=validationLabel(r),ok=validationPassed(r);
   const box=record(group("between",el("strong","验证 #"+r.id+" · 原单 #"+r.job),badge(status,ok?"good":"warn")),
     el("p","第 "+r.attempt+" 次 · 独验操作 "+r.run+" · 批准 #"+r.approval),
     el("small",format(r.started)+" → "+(r.ended?format(r.ended):"等待结算")),
@@ -7371,8 +7382,8 @@ $("proofFind").onclick=async()=>{
   }else{
    const cat=await valRead({op:"catalog"});
    if(cat.revision!==rev)throw Error("原件已变化，请重新查询。");
-   for(const r of cat.runs)if(evidenceMatches(q,r.job,"验证 #"+r.id+" "+r.commit+" "+r.status))
-     rows.push(viewButton("验证 #"+r.id+" · 工单 #"+r.job+" · "+r.status,()=>{$("valJob").value=String(r.job);page("validation")}));
+   for(const r of cat.runs)if(evidenceMatches(q,r.job,"验证 #"+r.id+" "+r.commit+" "+r.status+" "+validationLabel(r)))
+     rows.push(viewButton("验证 #"+r.id+" · 工单 #"+r.job+" · "+validationLabel(r),()=>{$("valJob").value=String(r.job);page("validation")}));
   }
   if(seq!==searchSerial||rev!==state.team?.version||$("finder").hidden)return;
   out.replaceChildren(el("small","匹配 "+rows.length+" 项 · 当前版本 "+rev),...rows);
@@ -7397,7 +7408,7 @@ function renderBatches(rows) {
     const evidence=el("details");
     evidence.append(el("summary","查看分支、合并对象和验证依据"),el("p","基线 "+r.batch.base),el("p","候选 "+r.tip),el("p","固定套件 "+r.suite),el("p",r.reason));
     for(const c of r.batch.changes){
-      evidence.append(el("p","PR "+c.pr+" · "+c.head+" · "+batchState(r,c.pr)),group("row",...c.jobs.map(link)));
+      evidence.append(el("p","本地 PR "+c.pr+" · "+c.head+" · "+batchState(r,c.pr)),group("row",...c.jobs.map(link)));
     }
     for(const f of r.failures)evidence.append(el("p",(f.outcome==="conflict"?"合并冲突":"测试失败")+" · PR "+f.prs.join(" + ")+" · 证据 "+f.proof));
     box.append(evidence);list.append(box);

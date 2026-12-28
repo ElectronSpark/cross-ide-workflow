@@ -170,6 +170,13 @@ async function journey(browser, origin, call, work) {
 
   // One logical slot for each production attempt, independent of the dispatch permit.
   await fit(1280);
+  assert.equal(await ui('#workTitle').innerText(), '工单中心');
+  for (const [filter, count] of [['approval',2],['queued',2],['live',0],['mine',0],['all',2]]) {
+    await click('[data-filter="'+filter+'"]');
+    assert.equal(await ui('#workList button').count(), count);
+    if (filter === 'approval') assert.match(await ui('#workMatches').innerText(), /待批申请 1 份/);
+  }
+  await quiet();
   await click('#resourceTab');
   await click('#resourceRegister');
   await ui('#team-name').fill('bench');

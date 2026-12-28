@@ -31,6 +31,8 @@ const scenarios={
     await ui('#recoverHelp summary').click();
     assert.match(await ui('#recoverHelp').innerText(),/核验回执/);
     await ui('[data-page=work]').click();
+    await ui('#workSearch').fill('#1');
+    assert.match(await ui('#workDetail').textContent(),/本地 PR 1 · /);
     await ui('[data-op=new]:visible').first().click();
     await ui('#registrationOnly').waitFor();
     assert.equal(await ui('#grant').count(),0);
