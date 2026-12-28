@@ -173,6 +173,79 @@ impl Repository {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn borrow_empty_child_source() -> Check<Self> {
+        fn check_entries(path: &Path) -> Check<()> {
+            for entry in fs::read_dir(path).map_err(io)? {
+                let entry = entry.map_err(io)?;
+                let meta = fs::symlink_metadata(entry.path()).map_err(io)?;
+                require(
+                    !linked(&meta) && (meta.is_dir() || meta.is_file()),
+                    "unexpected empty child source entry",
+                )?;
+                if meta.is_dir() {
+                    check_entries(&entry.path())?;
+                }
+            }
+            Ok(())
+        }
+
+        let root = std::env::current_dir().map_err(io)?;
+        let physical = root.canonicalize().map_err(io)?;
+        let temp = std::env::temp_dir().canonicalize().map_err(io)?;
+        let meta = fs::symlink_metadata(&root).map_err(io)?;
+        require(
+            physical.parent() == Some(temp.as_path())
+                && root.file_name() == physical.file_name()
+                && physical
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_prefix("workflow-s5b-"))
+                    .is_some_and(|suffix| !suffix.is_empty())
+                && meta.is_dir()
+                && !linked(&meta),
+            "empty child source requires a direct temporary Git fixture",
+        )?;
+        private_temp(&physical)?;
+        unlinked_file(&physical.join("no-config"))?;
+        for path in ["source", "source/.git"] {
+            let meta = fs::symlink_metadata(physical.join(path)).map_err(io)?;
+            require(
+                meta.is_dir() && !linked(&meta),
+                "unexpected empty child source layout",
+            )?;
+        }
+        for entry in fs::read_dir(&physical).map_err(io)? {
+            let name = entry.map_err(io)?.file_name();
+            require(
+                !name
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .starts_with("tree-"),
+                "empty child fixture contains a checkout",
+            )?;
+        }
+        match fs::symlink_metadata(physical.join("source/.git/worktrees")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io(error)),
+            Ok(_) => return Err("empty child fixture contains worktree administration".into()),
+        }
+        check_entries(&physical.join("source"))?;
+
+        // The parent owns the source and all journal evidence. Keep the original
+        // path for Git, which cannot read no-config via the Windows verbatim prefix.
+        let placeholder = tempfile::Builder::new()
+            .prefix("workflow-s5b-child-empty-")
+            .tempdir_in(&root)
+            .map_err(io)?;
+        Ok(Self {
+            root: placeholder,
+            borrowed_root: Some(root),
+            next: 0,
+            pending: None,
+        })
+    }
+
     fn invoke(&self, cwd: &Path, args: &[&str], input: Option<&str>) -> Check<Output> {
         let mut cmd = Command::new("git");
         // Only use direct children of our private directory. Never inherit a user's Git settings.

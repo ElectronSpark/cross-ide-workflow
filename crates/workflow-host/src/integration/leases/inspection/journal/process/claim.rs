@@ -44,6 +44,20 @@ fn independent(base: &str) -> Claim<'_> {
     }
 }
 
+fn cold_proposal(base: &str, part: Part) -> Claim<'_> {
+    match part {
+        Part::Left => Claim {
+            job: 1,
+            owner: 2,
+            branch: MAIN,
+            base,
+            parts: [Part::Left].into(),
+            until: Instant::now() + Duration::from_secs(120),
+        },
+        Part::Right => independent(base),
+    }
+}
+
 pub(super) fn run_child(root: &Path) -> Check<()> {
     let mut wire = Vec::new();
     io::stdin()
@@ -58,6 +72,20 @@ pub(super) fn run_child(root: &Path) -> Check<()> {
             && regular_bytes(&root.join(CHALLENGE), 64)? == packet.challenge.as_bytes(),
         "fixture parent challenge does not match",
     )?;
+    let cold_part = match packet.stage.as_str() {
+        "empty-left" => Some(Part::Left),
+        "empty-right" => Some(Part::Right),
+        _ => None,
+    };
+    if let Some(part) = cold_part {
+        let mut repo = Repository::borrow_empty_child_source()?;
+        let journal = Journal::open(&repo, &packet.anchor)?;
+        let base = repo.oid(MAIN)?;
+        let mut lab = Lab::new(&mut repo)?;
+        STAGE.with(|selected| selected.set(Some("intent")));
+        journal.claim_new(&mut lab, cold_proposal(&base, part))?;
+        return Err("fixture missed the empty-source intent checkpoint".into());
+    }
     let mut repo = Repository::borrow_child_checkout()?;
     let journal = Journal::open(&repo, &packet.anchor)?;
     let base = repo.oid(INDEPENDENT)?;
@@ -114,7 +142,11 @@ fn interrupt_claim(
     let mut input = child.0.stdin.take().ok_or("missing fixture claim pipe")?;
     serde_json::to_writer(&mut input, &packet).map_err(|_| "cannot send fixture claim packet")?;
     drop(input);
-    assert_eq!(child.ready()?, stage);
+    let expected = match stage {
+        "empty-left" | "empty-right" => "intent",
+        _ => stage,
+    };
+    assert_eq!(child.ready()?, expected);
     assert!(Journal::open(repo, anchor).is_err());
     child.interrupt()?;
 
@@ -123,6 +155,126 @@ fn interrupt_claim(
 
 fn claim_crash(stage: &str) -> Check<()> {
     claim_crash_case(stage, false)
+}
+
+#[test]
+fn two_cold_children_stop_before_git_and_each_original_can_settle() -> Check<()> {
+    for order in [[Part::Left, Part::Right], [Part::Right, Part::Left]] {
+        let mut repo = Repository::new(MAIN)?;
+        let base = repo.oid(MAIN)?;
+        repo.run(&["update-ref", INDEPENDENT, &base, ""])?;
+        let root = repo.fixture_root().to_path_buf();
+        let challenge = parent_challenge(&root)?;
+        let initial_refs = repo.run(REFS)?;
+        let initial_registration = repo.run(LIST)?;
+        let source_index = fs::read(root.join("source/.git/index")).map_err(io_error)?;
+        let (journal, anchor) = Journal::create(&repo)?;
+        let initial = head(&journal)?;
+        drop(journal);
+
+        let check_empty = |repo: &Repository| -> Check<()> {
+            assert!(!root.join("tree-1").try_exists().map_err(io_error)?);
+            assert!(!root.join("tree-2").try_exists().map_err(io_error)?);
+            assert!(
+                !root
+                    .join("source/.git/worktrees")
+                    .try_exists()
+                    .map_err(io_error)?
+            );
+            assert_eq!(repo.next_checkout_number()?, 1);
+            assert_eq!(repo.run(LIST)?, initial_registration);
+            assert_eq!(repo.run(REFS)?, initial_refs);
+            assert_eq!(
+                fs::read(root.join("source/.git/index")).map_err(io_error)?,
+                source_index
+            );
+            Ok(())
+        };
+        for stage in ["empty-left", "empty-right"] {
+            interrupt_claim(&repo, &root, &anchor, &challenge, stage)?;
+            check_empty(&repo)?;
+        }
+
+        let journal = Journal::open(&repo, &anchor)?;
+        let prepared = head(&journal)?;
+        assert_eq!(prepared.revision, initial.revision + 2);
+        let [first, second] = order.map(|part| cold_proposal(&base, part));
+        let first_generation = journal
+            .claim_generation(&first)?
+            .ok_or("first prepared claim missing")?;
+        let second_generation = journal
+            .claim_generation(&second)?
+            .ok_or("second prepared claim missing")?;
+        assert_ne!(first_generation, second_generation);
+        for (generation, proposal) in [(first_generation, &first), (second_generation, &second)] {
+            assert_eq!(journal.claim_prepared(generation, proposal)?, Some(true));
+            assert_eq!(
+                journal.claim_site(&repo, generation, proposal)?,
+                Some(ReplacementSite::Absent)
+            );
+            assert!(journal.registered_ticket(generation, proposal).is_err());
+        }
+        assert_eq!(head(&journal)?, prepared);
+        assert!(journal.settle_unstarted(&repo, first_generation, &first)?);
+        assert_eq!(head(&journal)?.revision, prepared.revision + 1);
+        assert_eq!(
+            journal.claim_prepared(second_generation, &second)?,
+            Some(true)
+        );
+        assert_eq!(
+            journal.claim_site(&repo, second_generation, &second)?,
+            Some(ReplacementSite::Absent)
+        );
+        check_empty(&repo)?;
+        assert!(journal.settle_unstarted(&repo, second_generation, &second)?);
+        let settled = head(&journal)?;
+        assert_eq!(settled.revision, prepared.revision + 2);
+        check_empty(&repo)?;
+        drop(journal);
+
+        let journal = Journal::open(&repo, &anchor)?;
+        assert!(!journal.settle_unstarted(&repo, first_generation, &first)?);
+        assert!(!journal.settle_unstarted(&repo, second_generation, &second)?);
+        assert_eq!(head(&journal)?, settled);
+        let mut lab = Lab::new(&mut repo)?;
+        for (index, (part, old)) in order
+            .into_iter()
+            .zip([first_generation, second_generation])
+            .enumerate()
+        {
+            let proposal = cold_proposal(&base, part);
+            assert_eq!(journal.claim_generation_after(old, &proposal)?, None);
+            let handle = journal.claim_new(&mut lab, cold_proposal(&base, part))?;
+            assert!(handle.generation > old);
+            let tree = index + 1;
+            assert_eq!(
+                lab.leases.held(handle)?.dir,
+                root.join(format!("tree-{tree}"))
+            );
+            assert_eq!(
+                journal
+                    .registered_ticket(handle.generation, &proposal)?
+                    .ok_or("new ticket missing")?
+                    .tree,
+                tree
+            );
+            assert_eq!(
+                journal.claim_generation_after(old, &proposal)?,
+                Some(handle.generation)
+            );
+            assert!(!journal.settle_unstarted(lab.repo, old, &proposal)?);
+            assert!(journal.claim_generation(&proposal).is_err());
+            assert_eq!(head(&journal)?.revision, settled.revision + 3 * tree as u64);
+            lab.repo
+                .unchanged(&root.join(format!("tree-{tree}")), &base)?;
+        }
+        assert_eq!(lab.repo.run(REFS)?, initial_refs);
+        assert_eq!(
+            fs::read(root.join("source/.git/index")).map_err(io_error)?,
+            source_index
+        );
+    }
+    Ok(())
 }
 
 #[test]
