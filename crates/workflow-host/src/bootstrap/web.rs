@@ -552,7 +552,8 @@ fn wakes_scheduler(route: &Route) -> bool {
                         | "defects"
                         | "workflow"
                 )
-            ) || (v["area"] == "command_center" && v["body"]["op"] == "read")
+            ) || (v["area"] == "command_center"
+                && (v["body"]["op"] == "read" || super::command_center::local_input(&v["body"])))
                 || (v["area"] == "integration"
                     && matches!(v["body"]["op"].as_str(), Some("bind_pr" | "observe_pr")))
         }),
@@ -734,6 +735,11 @@ mod tests {
             )
         };
         assert!(!wakes_scheduler(&call("read")));
+        assert!(!wakes_scheduler(&call("ask")));
+        assert!(!wakes_scheduler(&call("note")));
+        assert!(wakes_scheduler(&call("analysis")));
+        assert!(wakes_scheduler(&call("task")));
+        assert!(wakes_scheduler(&call("withdraw")));
         for area in ["filter", "view_query", "saved_views", "relations", "waits"] {
             let data = json!({"area":area}).to_string().into_bytes();
             assert!(!wakes_scheduler(&Route::Team(None, data)));

@@ -142,11 +142,15 @@ pub(super) fn activated_complexity(
     Ok(Some(grant.complexity))
 }
 
-// Inspect the original JSON before Value can discard duplicate fields.
+pub(super) fn local_input(body: &Value) -> bool {
+    matches!(body["op"].as_str(), Some("ask" | "note"))
+}
+
 pub(super) fn order_audit_ok(tx: &dyn Tx) -> Result<bool, Error> {
     audit::valid(tx, &load(tx)?)
 }
 
+// Inspect the original JSON before Value can discard duplicate fields.
 pub(super) fn check_call(bytes: &[u8]) -> R<()> {
     #[derive(Deserialize)]
     struct Envelope {
@@ -161,12 +165,23 @@ pub(super) fn check_call(bytes: &[u8]) -> R<()> {
             job: u64,
             text: String,
         },
-        Analysis {
+        Note {
             job: u64,
             text: String,
         },
+        Analysis {
+            job: u64,
+            text: String,
+            turn_version: Option<u64>,
+        },
         Task {
             job: u64,
+            title: String,
+            text: String,
+        },
+        TransferNote {
+            job: u64,
+            source_note: u64,
             title: String,
             text: String,
         },
@@ -258,7 +273,7 @@ pub(super) fn project(
     )?;
     Ok(
         json!({"turns":center.turns,"requests":requests,"bundles":bundles,"answers":center.answers,"permits":center.permits,"notices":notices,"unread":unread,"audit":audit,"next":next,
-            "resource_actions":resources["actions"]}),
+            "turn_version":center.turns.len(),"resource_actions":resources["actions"]}),
     )
 }
 
@@ -362,7 +377,30 @@ fn converse(c: &mut Center, s: &mut Office, b: &Value, next: &Value) -> R<Value>
         .ok_or("找不到本工程原单")?;
     let text = field(b, "text", 1000)?;
     let kind = b["op"].as_str().ok_or("未指定操作")?;
+    // A transfer is a normal task for registration and duplicate checks. Its
+    // immutable back-link is appended alongside the task, never onto the note.
+    let source_note = if kind == "transfer_note" {
+        let id = b["source_note"].as_u64().ok_or("请指定原想法编号")?;
+        let note = c.turns.iter().find(|t| t["id"] == id);
+        if !note.is_some_and(|t| {
+            t["kind"] == "note"
+                && t["job"] == job
+                && t["text"].as_str().is_some_and(|original| {
+                    original.replace("\r\n", "\n") == text.replace("\r\n", "\n")
+                })
+        }) {
+            return Err("请核对原想法编号、工单和原文".into());
+        }
+        Some(id)
+    } else {
+        None
+    };
+    let kind = if source_note.is_some() { "task" } else { kind };
     let (reply, linked) = match kind {
+        "note" => (
+            "想法已保存在本机原单对话中，未建单，不附入独立分析。".into(),
+            None,
+        ),
         "ask" => {
             let hint = next[job.to_string()]["text"]
                 .as_str()
@@ -399,6 +437,25 @@ fn converse(c: &mut Center, s: &mut Office, b: &Value, next: &Value) -> R<Value>
             if let Some(id) = prior_order(c, s, job, kind, &text, &detail)? {
                 return Err(format!("已有同一事项，查看关联原单 #{id}"));
             }
+            if kind == "analysis" {
+                // The draft previews two questions. Only later questions on this
+                // job can change that preview. Old clients carry only the office
+                // revision, so reject ambiguous same-revision context.
+                let version = b["turn_version"].as_u64();
+                let latest = c
+                    .turns
+                    .iter()
+                    .rev()
+                    .find(|t| t["kind"] == "ask" && t["job"] == job);
+                if version.is_some_and(|v| v > c.turns.len() as u64)
+                    || latest.is_some_and(|t| match version {
+                        Some(v) => t["id"].as_u64().is_none_or(|id| id > v),
+                        None => t["office_version"] == s.revision,
+                    })
+                {
+                    return Err("提问版本冲突，请刷新并核对分析上下文".into());
+                }
+            }
             let linked = engine::design_order(s, title, &detail)?;
             (
                 format!("已登记 #{linked}，需要单独核准派发。"),
@@ -408,7 +465,11 @@ fn converse(c: &mut Center, s: &mut Office, b: &Value, next: &Value) -> R<Value>
         _ => return Err("未知指挥操作".into()),
     };
     let id = c.turns.len() + 1;
-    c.turns.push(json!({"id":id,"job":job,"kind":kind,"text":text,"answer":reply,"linked":linked,"time":now()}));
+    let mut turn = json!({"id":id,"job":job,"kind":kind,"text":text,"answer":reply,"linked":linked,"time":now(),"office_version":s.revision});
+    if let Some(source) = source_note {
+        turn["source_note"] = json!(source);
+    }
+    c.turns.push(turn);
     Ok(json!({"id":id,"job":job,"linked":linked}))
 }
 
@@ -444,7 +505,11 @@ pub(super) fn apply(
         return Ok(reply);
     }
     audit::begin(&mut c);
-    needs::refresh(&mut c, s, epoch);
+    // Local turns only append audit evidence and a request receipt. Leave
+    // application lifecycle and notification changes to the normal writer.
+    if !local_input(b) {
+        needs::refresh(&mut c, s, epoch);
+    }
     let reply = match b["op"].as_str() {
         Some("activate" | "narrow" | "withdraw" | "codex_budget" | "codex_stop") => {
             permits::change(tx, &mut c, s, &team::decisions(tx)?, b, epoch)
@@ -510,7 +575,9 @@ pub(super) fn apply(
         _ => converse(&mut c, s, b, &Value::Null),
     };
     if reply.as_ref().is_ok_and(|v| v["unchanged"] != true) {
-        notices::sync(&mut c, s);
+        if !local_input(b) {
+            notices::sync(&mut c, s);
+        }
         save(tx, &mut c)?;
     }
     Ok(reply)

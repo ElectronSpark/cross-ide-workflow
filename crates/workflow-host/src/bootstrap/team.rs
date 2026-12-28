@@ -357,6 +357,7 @@ pub(super) fn view(db: &SqliteLedger, s: &Office, epoch: &str, cfg: &Config) -> 
         let head=v["resource_center"]["queue"].as_array().into_iter().flatten()
             .find(|row|row["selected"]==true).and_then(|row|row["group"].as_u64());
         v["gateway"]=json!({"epoch":epoch,"codex":s.native.view(epoch,s.paused,head),
+            "codex_binding_sha256":cfg.codex_digest,
             "routes":team.routes.view_at(now(),epoch,s.paused),
             "surfaces":[
                 {"name":"DeepSeek Harness","status":if cfg.mode=="selfhost"{"单工单显式核准"}else{"隔离模拟"},"detail":"deepseek-v4-pro 单次制作 · Codex 自检及独验 · 无自动重发"},
@@ -924,17 +925,21 @@ fn handle(
                 _ => Err("未知协作区域".into()),
             }
         };
-        if reply.as_ref().is_ok_and(|value| {
-            !matches!(
-                cmd.area.as_str(),
-                "design"
-                    | "command_center"
-                    | "resource_center"
-                    | "portfolio"
-                    | "integration"
-                    | "escalations"
-            ) || value["unchanged"] != true
-        }) {
+        // Local conversation has its own append-only version. Its receipt is
+        // still committed atomically below, under the original expected check.
+        if !(cmd.area == "command_center" && command_center::local_input(&cmd.body))
+            && reply.as_ref().is_ok_and(|value| {
+                !matches!(
+                    cmd.area.as_str(),
+                    "design"
+                        | "command_center"
+                        | "resource_center"
+                        | "portfolio"
+                        | "integration"
+                        | "escalations"
+                ) || value["unchanged"] != true
+            })
+        {
             if !matches!(
                 cmd.area.as_str(),
                 "board"

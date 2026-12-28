@@ -1023,6 +1023,10 @@ main :is(.panel,summary,[tabindex="-1"]){scroll-margin-block:14px}
               <p class="small">可问状态、阻塞、目标、验收、进度和最近结果。本机查答会保留记录，不建单、不调用模型。</p>
             </div>
             <div class="stack tight fragment">
+              <button id="commandNote" data-team>暂存想法</button>
+              <p class="small">仅在本机原单对话留存，不建单、不派发，也不附入独立分析。</p>
+            </div>
+            <div class="stack tight fragment">
               <button id="commandAnalyze" data-team>请求独立分析</button>
               <p class="small">开放式问题可另建分析单，交由已绑定的 Codex 处理。派发须另行核准。</p>
             </div>
@@ -3915,7 +3919,7 @@ $("teamForm").onsubmit = async event => {
   let workflowSuccess=null;
   const ag = area === "seat" && fixed.actor === AG_ACTOR;
   const conversation = area === "command_center" && Object.hasOwn(commandKinds,fixed.op);
-  if (conversation && fixed.op !== "ask" && commandHold()) {
+  if (conversation && convertsToOrder(fixed.op) && commandHold()) {
     updateCommandControls();
     return;
   }
@@ -3984,7 +3988,7 @@ $("teamForm").onsubmit = async event => {
         result("操作冲突。"+message+" 请核对刷新后的记录再操作。","warn");
       } else {
         notice("teamError",message);
-        if (conversation && body.op !== "ask" && reply.status === 409)
+        if (conversation && convertsToOrder(body.op) && reply.status === 409)
           offerCommandOrder(body,message);
         $("teamError").scrollIntoView({block:"nearest"});
       }
@@ -4165,9 +4169,10 @@ $("planningOpen").onclick = () => {
 
 // Command history is scoped to one original order. Polling never rebuilds an open form.
 let commandJob = null;
-const commandKinds = {ask:"本机提问",analysis:"独立分析",task:"指令转工单"};
+const commandKinds = {ask:"本机提问",note:"暂存想法",analysis:"独立分析",task:"指令转工单",transfer_note:"想法转工单"};
+const convertsToOrder = op => op === "analysis" || op === "task" || op === "transfer_note";
 function commandHold() {
-  if (state.paused) return "派发已暂停。草稿保留在此处，仍可在指挥页本机提问。";
+  if (state.paused) return "派发已暂停。草稿保留在此处，仍可在指挥页本机提问或暂存想法。";
   if (edit.token !== token || edit.expected !== state.team?.version)
     return "原单或协作版本已变。请先复制草稿，关闭后核对原单和最新材料。";
   return "";
@@ -4191,7 +4196,7 @@ function offerCommandOrder(body,message) {
         draft.fields.some(f=>f.input.value.trim() !== String(body[f.name]))) return;
     const order = state.items.find(j=>j.id===id);
     if (!order) return;
-    const same = body.op === "task" ? order.detail === body.text :
+    const same = body.op !== "analysis" ? order.detail === body.text :
       order.detail.startsWith("分析本工程原单 #"+body.job+" ") && order.detail.endsWith("\n本次问题："+body.text);
     if (same) return order;
   }
@@ -4207,23 +4212,29 @@ function offerCommandOrder(body,message) {
   };
   $("teamError").replaceChildren("已有同一事项，",open);
 }
-function commandDialog(op) {
+function commandDialog(op,source=null) {
   const snapshot = state;
-  if (op !== "ask" && snapshot.paused) return;
+  if (convertsToOrder(op) && snapshot.paused) return;
   if (!snapshot.team?.command_center || !snapshot.items.some(row => row.id === commandJob)) return;
   const lead = {
     ask:"可直接追问，例如“现在进展如何？”或“为什么阻塞？”。答复依据本机当前记录，不调用模型。",
+    note:"保存后可在原单对话中查看。想法不会自动转工单、改变派发或附入独立分析。请勿填写凭据。",
+    transfer_note:"按想法记录 #"+source?.id+" 的原文登记一张新工单。请核对范围和验收要求，派发须另行核准。",
     analysis:"仅将本次问题、原单标题和状态、同一原单最近两次本机提问用于独立分析，不附原单详情。建单不自动批准派发或扩大权限。请核对下方上下文，勿填写凭据。",
     task:"请先核对同一目标是否已有承办单。写明任务范围、允许使用的材料和验收标准。转单不自动批准派发，不授予写仓或发布权限。"
   };
   const job = field("job","原工单号","number",{value:commandJob,wide:true});
   const fields = [job];
-  if (op === "task") fields.push(field("title","任务标题","text",{limit:120,wide:true}));
-  fields.push(field("text",op === "task" ? "指令与验收要求" : "问题","long",{limit:1000,hint:"最多 1000 字"}));
-  teamForm("command_center",commandKinds[op],lead[op],{op},fields,
-    {ask:"本机查答",analysis:"确认建立分析单",task:"确认转工单"}[op]);
+  if (op === "task" || source) fields.push(field("title","任务标题","text",{limit:120,wide:true}));
+  fields.push(field("text",source ? "想法原文" : op === "task" ? "指令与验收要求" : op === "note" ? "想法" : "问题",
+    "long",{limit:1000,hint:"最多 1000 字",value:source?.text}));
+  const fixed = op === "analysis" ? {op,turn_version:snapshot.team.command_center.turn_version} : {op};
+  if (source) fixed.source_note = source.id;
+  teamForm("command_center",commandKinds[op],lead[op],fixed,fields,
+    {ask:"本机查答",note:"仅保存到原单",analysis:"确认建立分析单",task:"确认转工单",transfer_note:"确认按原文登记"}[op]);
   if (!job.input) return;
-  if (op !== "ask") {
+  if (source) job.input.readOnly = fields.at(-1).input.readOnly = true;
+  if (convertsToOrder(op)) {
     const hold = el("p",null,"notice warn wide");
     hold.id = "commandHold";
     hold.setAttribute("role","status");
@@ -4255,10 +4266,26 @@ function commandDialog(op) {
   };
   job.input.oninput();
 }
-function commandTurn(turn,orders) {
+function commandTurn(turn,orders,transfers,similar) {
   const row = record(group("between",group("row",badge(commandKinds[turn.kind],"info"),el("small","记录 #"+turn.id)),
     el("time",format(turn.time))),el("p",turn.text,"prose"),el("p",turn.answer,"answer prose"));
   row.dataset.commandTurn = turn.id;
+  if (turn.source_note) row.append(el("small","来源 · 想法记录 #"+turn.source_note));
+  if (turn.kind === "note") {
+    const transfer = transfers.get(turn.id);
+    const existing = orders.get(transfer?.linked);
+    if (transfer) {
+      if (existing && existing.detail === turn.text.replace(/\r\n/g,"\n")) {
+        row.append(viewButton("已登记 · 查看工单 #"+existing.id,()=>jumpToOrder(existing)));
+      } else row.append(el("p","转单记录不一致，请核对原件。","notice warn"));
+    } else {
+      const matches = similar.get(turn.id);
+      if (matches) row.append(el("small","内容相近，请先核对 "+matches));
+      if (state.paused) row.append(el("small","暂停期间仅保留想法。"));
+      else if (state.team.command_center.audit.ok)
+        row.append(teamButton("将想法 #"+turn.id+" 转工单",()=>commandDialog("transfer_note",turn)));
+    }
+  }
   if (turn.linked == null) return row;
   const linked = orders.get(turn.linked);
   if (!linked) {
@@ -5083,13 +5110,23 @@ function renderCommandCenter(model) {
     if(prior && prior!==active) $("commandFacts").append(viewButton("返回上次对话 #"+prior.id,()=>commandFor(prior)));
   } else $("commandFacts").replaceChildren();
   const orders = new Map(state.items.map(item => [item.id,item]));
-  entries("commandTurns",turns.map(turn => commandTurn(turn,orders)),active ? "还没有对话。可以先问“最近一次结果是什么？”" :
+  const transfers = new Map(turns.filter(t=>t.source_note).map(t=>[t.source_note,t]));
+  const similar = new Map(), prior = new Map();
+  const key = text => text.replace(/\s+/g,"").toLowerCase();
+  for (const j of orders.values()) prior.set(key(j.detail),"工单 #"+j.id);
+  for (const t of [...turns].reverse()) if (t.kind === "note") {
+    const normalized = key(t.text);
+    if (prior.has(normalized)) similar.set(t.id,prior.get(normalized));
+    else prior.set(normalized,"想法 #"+t.id);
+  }
+  entries("commandTurns",turns.map(turn => commandTurn(turn,orders,transfers,similar)),active ? "还没有对话。可以先问“最近一次结果是什么？”" :
     rows.length ? "找到多张工单，请按原号选定一张。" : "请核对工单号、目标号或标题。");
   renderCommandExtras(model);
 }
 $("commandQuery").oninput = () => { commandJob = null; renderCommandCenter(state.team?.command_center); };
 $("commandJob").onchange = () => { commandJob = Number($("commandJob").value); renderCommandCenter(state.team?.command_center); };
 $("commandAsk").onclick = () => commandDialog("ask");
+$("commandNote").onclick = () => commandDialog("note");
 $("commandAnalyze").onclick = () => commandDialog("analysis");
 $("commandTask").onclick = () => commandDialog("task");
 
