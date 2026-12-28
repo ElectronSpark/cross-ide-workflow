@@ -124,6 +124,8 @@ class ContinuitySuite(unittest.TestCase):
             's722-dispute': [
                 f'PASS S7.22b {self.replay_version}: unresolved and different block acceptance, '
                 'matched permits explicit acceptance',
+                *([f'PASS S7.22o {self.replay_version}: disputed in-flight work receipt preserved '
+                   'without another claim'] if tuple(map(int, self.replay_version.split('.'))) >= (5, 51, 3) else []),
             ],
             's722-relay': [
                 'PASS S7.22d replay relay: different confirmed, matched pending, restart without resend',
@@ -1246,6 +1248,35 @@ class ContinuitySuite(unittest.TestCase):
         summary = json.loads(output)
         self.assertEqual(summary['report_cross_version'], 'passed')
         self.assertEqual(summary['replay_cross_version'], 'passed')
+
+    def test_report_requires_inflight_dispute_marker_on_new_host_only(self):
+        self.replay_version = '5.51.3'
+        options = ('--suite', 'replay', '--previous-report', self.previous_report)
+        result, _, _ = self.cli(*options)
+        self.assertEqual(result, 0)
+        dispute = next(phase for phase in self.commands if phase.name == 's722-dispute')
+        marker = 'PASS S7.22o 5.51.3: disputed in-flight work receipt preserved without another claim'
+        self.assertTrue(dispute.exact_markers)
+        self.assertIn(marker, dispute.markers)
+
+        def omit(phase, stdout, stderr):
+            if phase.name == 's722-dispute':
+                stdout = '\n'.join(line for line in stdout.splitlines() if line != marker) + '\n'
+            return stdout, stderr
+
+        self.commands.clear()
+        self.alter = omit
+        result, output, _ = self.cli(*options)
+        self.assertEqual(result, 1)
+        failed = [phase['phase'] for phase in json.loads(output)['phases'] if not phase['passed']]
+        self.assertEqual(failed, ['s722-dispute'])
+
+        self.commands.clear()
+        self.replay_version = '5.51.2'
+        result, _, _ = self.cli(*options)
+        self.assertEqual(result, 0)
+        dispute = next(phase for phase in self.commands if phase.name == 's722-dispute')
+        self.assertTrue(all('S7.22o' not in line for line in dispute.markers))
 
     def test_report_baseline_rejects_old_host_wrong_version_and_alias(self):
         for host_version, baseline_version, baseline, suite in (

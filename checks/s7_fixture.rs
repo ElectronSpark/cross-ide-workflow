@@ -141,7 +141,9 @@ fn main() {
         .unwrap();
     writeln!(log, "{run} {phase} {thread}").unwrap();
     drop(log);
-    if phase == "work" && text == "candidate-S7-A1" {
+    let gated_fault =
+        text == "candidate-集成故障" && root.join("hold-replay-dispute-work").is_file();
+    if phase == "work" && (text == "candidate-S7-A1" || gated_fault) {
         // 让试验宿主有时间在首单派出后暂停并撤权。
         let start = Instant::now();
         while !root.join("release-first").is_file() {

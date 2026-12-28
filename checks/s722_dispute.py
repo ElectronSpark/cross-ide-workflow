@@ -1,6 +1,7 @@
 """Verify the replay dispute gate and acceptance advice on an isolated synthetic Pilot."""
 import argparse
 from copy import deepcopy
+import json
 from pathlib import Path
 import re
 import subprocess
@@ -23,6 +24,10 @@ from smoke import request
 from test_revision_inspection import snapshot
 
 
+class InFlightReplayRejected(RuntimeError):
+    """The synthetic Pilot refused the in-flight replay report."""
+
+
 def synthetic_pilot(host, fixture, digest, scenario):
     # The executor requires the s7 trial's specific pilot home and marker.
     # Capture init output as in the isolated fixture while preserving that layout.
@@ -38,12 +43,14 @@ def synthetic_pilot(host, fixture, digest, scenario):
         trial(host, fixture, digest, scenario)
 
 
-def exercise(p, source, repo, good, failed, revised, engine, digest, directory, *, divergent, version, no_report=False, before_claim=False):
+def exercise(p, source, repo, good, failed, revised, engine, digest, directory, *, divergent, version,
+             no_report=False, before_claim=False, during_claim=False):
     assert p.status()['version'] == version
     version_parts = tuple(map(int, version.split('.')))
     check_advice = version_parts >= (5, 51, 1)
     enforce_dispatch_gate = version_parts >= (5, 51, 3)
-    assert not before_claim or (enforce_dispatch_gate and divergent and not no_report)
+    assert not (before_claim and during_claim)
+    assert not (before_claim or during_claim) or (enforce_dispatch_gate and divergent and not no_report)
     alternate = deepcopy(revised)
     if divergent:
         probe = next(row for row in alternate['report']['attempts'] if row['outcome'] == 'passed')
@@ -161,6 +168,101 @@ def exercise(p, source, repo, good, failed, revised, engine, digest, directory, 
     ready = p.status()
     assert ready['scheduler']['item'] == 6 and ready['scheduler']['state'] == 'approval'
     assert not calls(p) and native(ready)['used'] == 0
+    if during_claim:
+        release = p.work / 'release-first'
+        assert not release.exists()
+        (p.work / 'hold-replay-dispute-work').touch()
+        scoped_budget(p, 3, groups=[6])
+        running = wait_for(
+            p, lambda state: state['busy'] and bool(calls(p)), 'original fault work is in flight',
+        )
+        rows = calls(p)
+        (run, phase, thread), = rows
+        card = running['items'][-1]
+        assert card['id'] == 6 and card['state'] == 'running' and card['phase'] == phase == 'work'
+        seat = running['executor_seat']
+        assert seat['state'] == 'held' and seat['run'] == card['run'] == run
+        gate = native(running)
+        assert (gate['pending'], gate['used'], gate['remaining'], gate['groups']) == (run, 1, 2, [6])
+        ticket = p.path / 'runs' / str(run)
+        result_path = ticket / 'result.json'
+        assert (ticket / 'started').is_file() and not result_path.exists()
+
+        try:
+            report(dict(kind='observed', observed_sha256=observed), observed, label)
+        except AssertionError as exc:
+            detail = exc.args[0] if exc.args else None
+            if isinstance(detail, tuple) and len(detail) == 4 and detail[:3] == ('team', 409, 200):
+                refused = p.status()
+                unchanged = (
+                    refused['items'] == running['items'] and refused['executor_seat'] == seat
+                    and native(refused) == gate and calls(p) == rows and not result_path.exists()
+                )
+                replay_cards(refused, None, 'unresolved')
+                raise InFlightReplayRejected(
+                    f'job #6, work run {run}, HTTP 409, original work unchanged={unchanged}: {detail[3]}',
+                ) from exc
+            raise
+        disputed = p.status()
+        assert disputed['items'] == running['items'] and disputed['executor_seat'] == seat
+        assert native(disputed) == gate and calls(p) == rows and not result_path.exists()
+        in_flight_notice = disputed['team']['command_center']['next']['6']
+        assert in_flight_notice['kind'] == 'running' and f'操作 {run}' in in_flight_notice['stage']
+        release.touch()
+
+        def audit_for(state):
+            audit = state['team']['command_center']['audit']
+            assert audit['ok']
+            return [entry for entry in audit['operations']
+                    if entry['job'] == 6 and entry['event'] in ('reserved', 'launched', 'receipt')]
+
+        def check_receipt(state):
+            assert state['items'][:-1] == items[:-1]
+            job = state['items'][-1]
+            assert (job['id'], job['state'], job['phase'], job['run'], job['attempt']) == (
+                6, 'queued', 'check', run, 1,
+            )
+            assert (job['candidate'], job['author']) == ('candidate-集成故障', thread)
+            assert calls(p) == rows and set((p.path / 'runs').iterdir()) == {ticket}
+            assert native(state)['used'] == 1 and native(state)['pending'] is None
+            assert not state['busy'] and state['executor_seat']['state'] == 'free'
+            operations = audit_for(state)
+            assert [entry['event'] for entry in operations] == ['reserved', 'launched', 'receipt']
+            assert all(entry['run'] == run and entry['phase'] == 'work' for entry in operations)
+            assert operations[-1]['facts']['source'] == 'on_time' and operations[-1]['facts']['valid']
+            dispute_notice(state)
+            assert state['scheduler']['delay_ms'] != 0
+            return operations
+
+        received = wait_for(p, lambda state: state['items'][-1]['phase'] == 'check',
+                            'receipt for disputed original work')
+        operations = check_receipt(received)
+        assert native(received)['remaining'] == 2
+        receipt = result_path.read_bytes()
+        result = json.loads(receipt)
+        assert result['run'] == run and result['thread'] == thread and not result['fault']
+        sleep(1.2)
+        assert check_receipt(p.status()) == operations and result_path.read_bytes() == receipt
+
+        process = p.p
+        p.action('stop')
+        assert process.wait(15) == 0
+        p.start()
+        assert p.p is not process and p.p.poll() is None and p.status()['version'] == version
+        assert check_receipt(p.status()) == operations and result_path.read_bytes() == receipt
+        # Renew the isolated approval in the new epoch to exercise the dispute gate again.
+        scoped_budget(p, 2, groups=[6])
+        sleep(1.2)
+        cold = p.status()
+        assert check_receipt(cold) == operations and native(cold)['remaining'] == 2
+        assert cold['items'] == received['items'] and result_path.read_bytes() == receipt
+        assert query(dict(area='integration_query', body=dict(op='verification_packet', **fields))) == packet
+        assert snapshot(repo, source) == git
+        assert {path.name: path.read_bytes() for path in directory.iterdir()} == saved
+        p.action('stop')
+        assert p.p.wait(15) == 0
+        return
+
     (p.work / 'release-first').touch()
     scoped_budget(p, 3, groups=[6])
     reviewed = wait_for(p, lambda current: current['items'][-1]['state'] == 'acceptance',
@@ -320,14 +422,15 @@ def main():
             material = reports(git_root, engine)
             cases = ('different', 'matched', 'no-report')
             if tuple(map(int, args.expected_version.split('.'))) >= (5, 51, 3):
-                cases += ('different-before-claim',)
+                cases += ('different-before-claim', 'different-during-claim')
             for label in cases:
                 directory = root / label / 'receipt'
                 directory.mkdir(parents=True)
                 def scenario(p):
                     exercise(p, *material, engine, digests[1], directory,
-                             divergent=label in ('different', 'different-before-claim'), version=args.expected_version,
-                             no_report=label == 'no-report', before_claim=label == 'different-before-claim')
+                             divergent=label.startswith('different'), version=args.expected_version,
+                             no_report=label == 'no-report', before_claim=label == 'different-before-claim',
+                             during_claim=label == 'different-during-claim')
 
                 synthetic_pilot(host, fixture, digests[0], scenario)
         assert [binary(path, synthetic=path == fixture) for path in paths] == digests
@@ -338,9 +441,14 @@ def main():
             if trace.tb_frame.f_code.co_filename == __file__:
                 line = trace.tb_lineno
             trace = trace.tb_next
-        print(f'S7.22b failed at line {line}', file=sys.stderr)
+        if isinstance(exc, InFlightReplayRejected):
+            print(f'S7.22o rejected in-flight replay report: {exc}', file=sys.stderr)
+        else:
+            print(f'S7.22b failed at line {line}', file=sys.stderr)
         return 1
     print(f'PASS S7.22b {args.expected_version}: unresolved and different block acceptance, matched permits explicit acceptance')
+    if 'different-during-claim' in cases:
+        print(f'PASS S7.22o {args.expected_version}: disputed in-flight work receipt preserved without another claim')
     return 0
 
 

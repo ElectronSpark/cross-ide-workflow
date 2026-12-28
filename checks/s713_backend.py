@@ -525,6 +525,12 @@ def replay_phases(checks, programs, version):
               exact_markers=True, timeout=600),
     )
     if 'previous_report' in programs:
+        dispute_markers = (f'PASS S7.22b {version}: unresolved and different block acceptance, '
+                           'matched permits explicit acceptance',)
+        if tuple(map(int, version.split('.'))) >= (5, 51, 3):
+            dispute_markers += (
+                f'PASS S7.22o {version}: disputed in-flight work receipt preserved without another claim',
+            )
         selected += (
             Phase('s722-replay', (*python, checks / REPORT_SCRIPTS[0], *common,
                                   '--baseline', programs['previous_report']), (*inputs, 'previous_report'),
@@ -533,8 +539,7 @@ def replay_phases(checks, programs, version):
                       'PASS replay report boundaries: selfhost refusal and 5.50.0 offline reader rejection',
                   ), exact_markers=True, timeout=600),
             Phase('s722-dispute', (*python, checks / REPORT_SCRIPTS[1], *common), inputs,
-                  markers=(f'PASS S7.22b {version}: unresolved and different block acceptance, '
-                           'matched permits explicit acceptance',), exact_markers=True, timeout=600),
+                  markers=dispute_markers, exact_markers=True, timeout=600),
             Phase('replay-relay-tests', (*python, checks / REPORT_SCRIPTS[2]), (),
                   test_count=11),
             Phase('replay-reserved-tests', (*python, checks / REPORT_SCRIPTS[3]), (),
