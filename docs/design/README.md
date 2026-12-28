@@ -1,5 +1,7 @@
 # KMOrchestrator（KanaMemoryOrchestrator）· 多代理与跨 IDE 协作框架第四版设计
 
+**[持续交付闭环](rolling-loop.md)**　从框架自身的真实需求开始，按原单追到受测版本、目标验收和后续领取。[路线和工单草案](roadmap.md#rolling-loop) · [Rust 分工](rust-modules.md#rolling-loop) · [验收矩阵](acceptance.md#rolling-loop)。这是增量设计，各阶段的实际开放范围另凭原件确认。
+
 **代码与验证入口**　[5.53.0 宿主源码](../../crates/workflow-host/src/bootstrap/mod.rs) · [桌面总览](desktop-parallel.md) · [Agent 会话中心](agent-sessions.md) · [可选项目协调器](project-coordinator.md) · [执行席与费用待核](charge-retirement.md)。宿主独占业务账本。协调器通过本机 API 按项目策略办理，常驻监督只管理自己的工作进程。下文的全局架构与岗位表为设计目标，实际开放范围按各阶段记录核对。
 
 **[S7.13–22 分段记录](roadmap.md#s722)**　[批次复验](s713.md)、[回执查回](s714.md)、[故障观察](s715.md)、[事件收件](s716.md)、[工作树盘点](s717.md)、[处置接续](s718.md)、[集成修订](s719.md)、[独立重测](s720.md)、[工作树重建](s721.md)、[争议回报](s722.md)。本机 Pilot 的合成结果仅覆盖所列场景。

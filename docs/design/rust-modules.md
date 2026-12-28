@@ -1,5 +1,20 @@
 # Rust 模块划分与接口约定 · 第四版
 
+<a id="rolling-loop"></a>
+## [持续交付闭环](rolling-loop.md)的 Rust 分工
+
+下列为拟增量，路径相对 [workflow-host/src](../../crates/workflow-host/src)。复用既有边界，避免为闭环再建一个业务写者。每项按[场景](acceptance.md#rolling-loop)验收。
+
+| 责任边界 | 拟处理的输入与输出 | 必守条件 |
+| --- | --- | --- |
+| RL01、RL05　`bootstrap/design`、`planning`、`workflow`、`portfolio` | 由需求版本、条款和流程绑定生成目标覆盖投影，列已验证、缺证、当前失效和组合报告 | 分母来自冻结条款，保留无单条款。旧操作的绑定不可原地替换 |
+| RL02　`bootstrap/command_center`、`team`、`mod.rs` | 普通收件按项目、来源及来源号查重，比对内容摘要，持久回执带独立序号。正式移交带来源、目标、预期业务版本和请求号 | 普通收件只动收件序号。正式移交由宿主按业务版本校验并记录唯一来源映射。撤权、审批答复和停令不可走普通收件 |
+| RL02　`bin/coord/client.rs`、`execution.rs` | 提交前留请求依据，提交后区分受理、明确拒绝和未知，按原号查询 | 只读回执须匹配原件和代次。沿用现有关期冲突特例，其他拒绝保留证据等待处置。超时不推断拒绝 |
+| RL03　`bin/coord/routine.rs`、`plan.rs`、`coverage.rs`、`bootstrap/sprint` | 逐项投影资格、首个否决原因、等待边和重评事件，输出一个可执行决定或等待原因 | 重评不签发额外许可。宿主提交时重核真实约束，调度预览不能视为已领取 |
+| RL03　`bin/coord/resident.rs`、`bootstrap/escalation` | 观察原号有效变化、同因累计、下一期限和监督进程状态。按根因归并一次告警 | 观察无业务写权。升级由有权方沿原单办理，保留原预算、停令及重启上限 |
+| RL04　`bootstrap/batches`、`validation`、`defects`、`resource_center` | 按基线、候选集合和受测产物建验证记录，关联环境、用例、租约、阶段回执及原缺陷 | 先核整组资源。按来源事件号与摘要去重，迟到回件只归原版。外部执行器不能直接写库 |
+| RL01–05　`bootstrap/agents`、`web`、`office.html` | 按目标、操作和受测批次提供可回查的只读摘要与原件入口 | 执行、原单处置、费用、部署和当前可用性分列。无数据保留未知，投影截断不能当作全量 |
+
 <a id="s717"></a>
 ## S7.17 [工作树中断后的盘点](s717.md)
 
