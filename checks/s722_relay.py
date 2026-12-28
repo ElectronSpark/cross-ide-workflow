@@ -1,0 +1,221 @@
+"""S7.22d one-send replay reporting from a real local receipt on a private Pilot.
+
+python -I -B -X utf8 checks/s722_relay.py ABS_HOST ABS_FIXTURE [--expected-version 5.51.0]
+"""
+import argparse
+from copy import deepcopy
+from http.client import RemoteDisconnected
+from pathlib import Path
+import re
+import sys
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+from uuid import UUID
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from batch_git import read_json, report_sha256, wire
+import repair_replay_receipt as receipts
+from repair_replay_relay import relay
+from s713_backend import binary, isolated as local_path, same_json_value
+from s715_boundary import isolated
+from s719_handoff import reports
+from s719_plan import frozen
+from s720_packet import bad_digest, expected, link, register_reports
+from s722_replay import UNRESOLVED, cards, cold_audit, persist, projection, restart, stop
+from test_revision_inspection import snapshot
+
+
+def directory_bytes(directory):
+    return {path.name: path.read_bytes() for path in directory.iterdir()}
+
+
+def exercise(p, material, engine, engine_digest, host_digest, version, location, *, divergent):
+    source, repo, good, failed, revised = material
+    alternate = deepcopy(revised)
+    if divergent:
+        probe = next(row for row in alternate['report']['attempts'] if row['outcome'] == 'passed')
+        probe['proof'] = bad_digest(probe['proof'])
+    observed = report_sha256(revised['report'])
+    _, fields = register_reports(p, good, failed, alternate)
+    assert (fields['next_sha256'] != observed) is divergent
+    link(p, failed, alternate)
+    prior = frozen(p)
+    _, unresolved = persist(p, fields, UNRESOLVED, prior)
+    initial = cards(p, fields, prior, unresolved)
+    initial_git = snapshot(repo, source)
+    input_proofs = wire([failed, revised, alternate])
+
+    directory = location / 'receipt'
+    outbox = directory.with_name(directory.name + '.relay')
+    pilot_root = Path(p.status()['root']).resolve(strict=True)
+    directory.mkdir()
+    outbox.mkdir()
+    options = dict(issue=fields['issue'], engine=engine, engine_sha256=engine_digest, directory=directory)
+    packet = expected(fields, failed, alternate)
+    packet_frame = dict(area='integration_query', body=dict(op='verification_packet', **fields))
+    queries = []
+    sent = []
+    committed = []
+    timeline = []
+
+    def query(frame):
+        assert frame == packet_frame or (len(sent) == 1 and frame == dict(area='receipt_query', body=sent[0]))
+        result = p.call('team', frame)['result']
+        if frame == packet_frame:
+            assert same_json_value(result, packet)
+        else:
+            known = dict(request=sent[0]['request'], found=divergent, accepted=True if divergent else None)
+            assert same_json_value(result, known)
+            timeline.append('receipt')
+        queries.append(deepcopy(frame))
+        return result
+
+    label = 'different' if divergent else 'matched'
+    history = dict(**fields, observed_sha256=observed, state=label, source='history')
+    observation = dict(kind='observed', observed_sha256=observed)
+    projected = projection(fields, observation)
+    current_projection = projected if divergent else unresolved
+    expected_state = 'confirmed' if divergent else 'pending'
+
+    with patch.object(receipts, 'run_worker', wraps=receipts.run_worker) as worker:
+        assert same_json_value(receipts.resume(repo, failed, alternate, query=query, **options),
+                               dict(history, source='fresh'))
+        worker.assert_called_once()
+    assert queries == [packet_frame, packet_frame] and frozen(p) == initial
+    prior_receipt = directory_bytes(directory)
+    assert not directory_bytes(outbox)
+
+    def read_status():
+        live = p.status()
+        assert Path(live['root']).resolve(strict=True) == pilot_root and live['version'] == version
+        rows = {row['id']: row for row in live['team']['integration']}
+        both = [rows[identity]['replay'] for identity in (fields['id'], fields['next'])]
+        assert same_json_value(both[0], both[1])
+        timeline.append(('status', both[0]['state']))
+        return live
+
+    def send(original):
+        assert not sent
+        number = UUID(original['request'])
+        assert number.version == 4 and str(number) == original['request']
+        wanted = dict(area='integration', request=original['request'], expected=p.status()['team']['version'],
+                      body=dict(op='report_replay', **fields, observation=observation))
+        assert same_json_value(original, wanted)
+        assert read_json((outbox / 'reservation.json').read_bytes())['original'] == original
+        sent.append(deepcopy(original))
+        timeline.append('send')
+        if divergent:
+            result = p.call('team', original)
+            assert same_json_value(result, dict(ok=True, result=projected))
+            committed.append(original['request'])
+        raise RemoteDisconnected('fixture loses response' if divergent else 'fixture loses transport before POST')
+
+    def transfer(*, transmit=None, lookup=query):
+        return relay(repo, failed, alternate, query=lookup, status=read_status,
+                     send=transmit, outbox=outbox, pilot_root=pilot_root, **options)
+
+    with patch.object(receipts, 'run_worker', side_effect=AssertionError('relay must never rerun')) as worker:
+        queries.clear()
+        assert same_json_value(receipts.recover(repo, failed, alternate, query=query, **options), history)
+        assert queries == [packet_frame, packet_frame] and frozen(p) == initial
+        assert not directory_bytes(outbox) and directory_bytes(directory) == prior_receipt
+
+        queries.clear()
+        assert transfer(transmit=send) == expected_state
+        receipt_frame = dict(area='receipt_query', body=sent[0])
+        assert [frame for frame in queries if frame != packet_frame] == [receipt_frame]
+        receipt_at = timeline.index('receipt')
+        assert timeline.index('send') < receipt_at and ('status', 'unresolved') in timeline[:receipt_at]
+        if divergent:
+            assert ('status', 'different') in timeline[receipt_at + 1:]
+            assert p.status()['team']['version'] > sent[0]['expected']
+        else:
+            assert frozen(p) == initial
+        expected_commits = [sent[0]['request']] if divergent else []
+        assert committed == expected_commits
+        saved = directory_bytes(outbox)
+        assert set(saved) == {'replay.lock', 'reservation.json'}
+        before_cold = cards(p, fields, prior, current_projection)
+
+        process = stop(p)
+        restart(p, process, version, host_digest)
+        prior = cold_audit(p, prior)
+        cold = cards(p, fields, prior, current_projection)
+        assert cold[1:3] == before_cold[1:3] and cold[4] == before_cold[4]
+        forbidden_send = Mock(side_effect=AssertionError('existing outbox must not transmit'))
+        for transmit in (None, forbidden_send):
+            queries.clear()
+            assert transfer(transmit=transmit) == expected_state
+            assert [frame for frame in queries if frame != packet_frame] == [receipt_frame]
+            assert frozen(p) == cold and directory_bytes(outbox) == saved
+        forbidden_send.assert_not_called()
+
+        if not divergent:
+            forged = []
+
+            def false_positive(frame):
+                result = query(frame)
+                if frame == receipt_frame:
+                    forged.append(frame)
+                    return dict(result, found=True, accepted=True)
+                return result
+
+            try:
+                assert transfer(transmit=forbidden_send, lookup=false_positive) == 'pending'
+            except ValueError:
+                pass
+            assert forged == [receipt_frame]
+            forbidden_send.assert_not_called()
+        worker.assert_not_called()
+
+    assert sent == [receipt_frame['body']] and committed == expected_commits
+    assert frozen(p) == cold and directory_bytes(directory) == prior_receipt and directory_bytes(outbox) == saved
+    assert snapshot(repo, source) == initial_git and wire([failed, revised, alternate]) == input_proofs
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('host', type=Path)
+    parser.add_argument('fixture', type=Path)
+    parser.add_argument('--expected-version', default='5.51.0', metavar='X.Y.Z')
+    args = parser.parse_args()
+    if (not __debug__ or not args.host.is_absolute() or not args.fixture.is_absolute()
+            or not re.fullmatch(r'(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}', args.expected_version)
+            or tuple(map(int, args.expected_version.split('.'))) < (5, 51, 0)):
+        parser.error('assertions, absolute trusted program paths, and version 5.51.0 or later required')
+    try:
+        host, fixture = local_path(args.host), local_path(args.fixture)
+        engine = local_path(host.with_name('workflow-batch' + host.suffix))
+        programs = host, engine, fixture
+        digests = [binary(path, synthetic=path == fixture) for path in programs]
+        assert len(set(digests)) == 3
+        with TemporaryDirectory(prefix='wr-') as temporary:
+            work = Path(temporary).resolve()
+            git_root = work / 'git'
+            git_root.mkdir()
+            material = reports(git_root, engine)
+            for divergent in (True, False):
+                location = work / ('different' if divergent else 'matched')
+                location.mkdir()
+                with isolated(host, fixture, 'pilot', digests[0]) as (p, _):
+                    assert p.status()['version'] == args.expected_version
+                    exercise(p, material, engine, digests[1], digests[0], args.expected_version, location,
+                             divergent=divergent)
+                    stop(p)
+        assert [binary(path, synthetic=path == fixture) for path in programs] == digests
+    except Exception as exc:
+        trace = exc.__traceback__
+        line = 0
+        while trace is not None:
+            if trace.tb_frame.f_code.co_filename == __file__:
+                line = trace.tb_lineno
+            trace = trace.tb_next
+        print(f'S7.22d replay relay failed at line {line}', file=sys.stderr)
+        return 1
+    print('PASS S7.22d replay relay: different confirmed, matched pending, restart without resend')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
