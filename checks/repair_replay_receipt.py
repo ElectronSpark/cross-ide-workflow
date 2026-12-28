@@ -94,6 +94,17 @@ def checked_receipts(directory, expected_entries, locked, binding):
 
 def resume(repo, failed, revised, *, issue, query, engine, engine_sha256, directory):
     """Run one new observation or recheck its original local receipt without replay."""
+    return _receipt(repo, failed, revised, issue=issue, query=query, engine=engine,
+                    engine_sha256=engine_sha256, directory=directory, history_only=False)
+
+
+def recover(repo, failed, revised, *, issue, query, engine, engine_sha256, directory):
+    """Inspect an existing reservation or outcome without creating evidence or replaying."""
+    return _receipt(repo, failed, revised, issue=issue, query=query, engine=engine,
+                    engine_sha256=engine_sha256, directory=directory, history_only=True)
+
+
+def _receipt(repo, failed, revised, *, issue, query, engine, engine_sha256, directory, history_only):
     require(callable(query), 'verification query required')
     failed, revised = deepcopy(failed), deepcopy(revised)
     fields, expected = bindings(failed, revised, issue)
@@ -103,7 +114,8 @@ def resume(repo, failed, revised, *, issue, query, engine, engine_sha256, direct
     spec = revised['report']['batch']
     binding = dict(fields=fields, suite=suite, engine_sha256=engine_sha256, **identity)
     original_entries = entries(directory)
-    require(original_entries in (set(), COMPLETE), 'replay receipt is incomplete or has unknown files')
+    allowed = (RESERVED, COMPLETE) if history_only else (set(), COMPLETE)
+    require(original_entries in allowed, 'replay receipt is incomplete or has unknown files')
     lock_path = directory / LOCK
     initial_lock = lock_identity(lock_path) if original_entries else None
 
@@ -125,10 +137,12 @@ def resume(repo, failed, revised, *, issue, query, engine, engine_sha256, direct
             pass
     locked = lock_identity(lock_path)
     require(initial_lock is None or locked == initial_lock, 'replay lock changed')
-    with exclusive(lock_path):
+    lock = exclusive(lock_path, existing=True) if history_only else exclusive(lock_path)
+    with lock:
         require(locations(repo, directory) == identity, 'replay directory identity changed')
         require(lock_identity(lock_path) == locked, 'replay lock changed')
         state = entries(directory)
+        final_entries = original_entries if history_only else COMPLETE
         if fresh and state == {LOCK}:
             persist(directory / RESERVATION, 'reservation', binding)
             checked_receipts(directory, RESERVED, locked, binding)
@@ -141,15 +155,17 @@ def resume(repo, failed, revised, *, issue, query, engine, engine_sha256, direct
                     'replay result changed after saving')
             source = 'fresh'
         else:
-            observed = checked_receipts(directory, COMPLETE, locked, binding)
+            observed = checked_receipts(directory, final_entries, locked, binding)
             source = 'history'
 
         read()
-        require(checked_receipts(directory, COMPLETE, locked, binding) == observed,
-                'replay result changed during final query')
         require(locations(repo, directory) == identity, 'replay directory identity changed')
         validate_source(repo, expected)
         validate_engine(engine, engine_sha256)
+        require(checked_receipts(directory, final_entries, locked, binding) == observed,
+                'replay result changed during final query')
+        if observed is None:
+            return dict(**fields, source='history', state='unresolved')
         return dict(**fields, observed_sha256=observed,
                     state='matched' if observed == fields['next_sha256'] else 'different',
                     source=source)

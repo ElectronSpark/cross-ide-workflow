@@ -5,14 +5,18 @@ python -I -B -X utf8 checks/s720_resume.py ABS_HOST ABS_FIXTURE [--expected-vers
 import argparse
 from copy import deepcopy
 from pathlib import Path
+from queue import Queue
 import re
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Thread
 from unittest.mock import patch
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from batch_git import exclusive, read_json, report_sha256
+import batch_git
+from batch_git import Retryable, exclusive, read_json, report_sha256
 import repair_replay_receipt as receipts
 from s713_backend import binary, isolated as local_path
 from s715_boundary import isolated
@@ -32,6 +36,41 @@ def expect_failure(operation, error=ValueError):
 
 def receipt_bytes(directory):
     return {entry.name: entry.read_bytes() for entry in directory.iterdir()}
+
+
+def check_cross_process_lock(path, recover):
+    helper = r"""
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from batch_git import exclusive
+with exclusive(Path(sys.argv[2])):
+    print('ready', flush=True)
+    assert sys.stdin.readline() == 'release\n'
+"""
+    ready = Queue()
+    command = [sys.executable, '-I', '-B', '-c', helper,
+               str(Path(batch_git.__file__).resolve().parent), str(path)]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True) as child:
+        reader = Thread(target=lambda: ready.put(child.stdout.readline()), daemon=True)
+        reader.start()
+        try:
+            assert ready.get(timeout=10) == 'ready\n'
+            try:
+                recover()
+            except Retryable as exc:
+                assert type(exc) is Retryable
+            else:
+                raise AssertionError('recovery accepted an independently held lock')
+            child.stdin.write('release\n')
+            child.stdin.flush()
+            assert child.wait(timeout=10) == 0
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=10)
+            reader.join(timeout=5)
 
 
 def exercise(p, source, repo, good, failed, revised, engine, digest, directory, version, host_digest):
@@ -91,6 +130,10 @@ def exercise(p, source, repo, good, failed, revised, engine, digest, directory, 
     before = cold
     query_calls.clear()
     result = dict(**fields, observed_sha256=fields['next_sha256'], state='matched', source='history')
+
+    def recover(*, callback=query, location=directory):
+        return receipts.recover(repo, failed, revised, issue=6, query=callback, engine=engine,
+                                engine_sha256=digest, directory=location)
 
     with patch.object(receipts, 'run_worker', side_effect=AssertionError('original work must not run again')):
         assert resume() == result
@@ -159,6 +202,45 @@ def exercise(p, source, repo, good, failed, revised, engine, digest, directory, 
             path.write_bytes(saved[receipts.OUTCOME])
         assert resume() == result
 
+    empty = directory.parent / 'empty-recovery'
+    empty.mkdir()
+    moved = directory.parent / 'moved-receipt'
+    with patch.object(receipts, 'run_worker', side_effect=AssertionError('recover must not run')) as forbidden_worker:
+        query_calls.clear()
+        assert recover() == result and query_calls == [query_frame, query_frame]
+        expect_failure(lambda: recover(location=empty))
+        assert not receipt_bytes(empty)
+        lock_only = directory.parent / 'lock-only'
+        lock_only.mkdir()
+        lock_only_bytes = {receipts.LOCK: saved[receipts.LOCK]}
+        (lock_only / receipts.LOCK).write_bytes(lock_only_bytes[receipts.LOCK])
+        expect_failure(lambda: recover(location=lock_only))
+        assert receipt_bytes(lock_only) == lock_only_bytes
+        query_calls.clear()
+        check_cross_process_lock(directory / receipts.LOCK, recover)
+        assert receipt_bytes(directory) == saved
+        query_calls.clear()
+        assert recover() == result and query_calls == [query_frame, query_frame]
+        expect_failure(lambda: recover(location=opposite))
+        with exclusive(directory / receipts.LOCK):
+            expect_failure(recover)
+
+        directory.rename(moved)
+        try:
+            expect_failure(lambda: recover(location=moved))
+            assert receipt_bytes(moved) == saved
+        finally:
+            moved.rename(directory)
+        target = directory / receipts.RESERVATION
+        try:
+            target.write_bytes(b'{broken receipt')
+            expect_failure(recover)
+            assert target.read_bytes() == b'{broken receipt'
+        finally:
+            target.write_bytes(saved[receipts.RESERVATION])
+        forbidden_worker.assert_not_called()
+    assert receipt_bytes(directory) == saved
+
     replaceable = directory.parent / 'replaceable'
     displaced = directory.parent / 'displaced'
     replaceable.mkdir()
@@ -182,6 +264,27 @@ def exercise(p, source, repo, good, failed, revised, engine, digest, directory, 
     assert set(evidence) == {receipts.LOCK, receipts.RESERVATION}
     with patch.object(receipts, 'run_worker', side_effect=AssertionError('orphan reservation must not rerun')):
         expect_failure(lambda: resume(location=abandoned))
+    assert receipt_bytes(abandoned) == evidence
+    target = abandoned / receipts.RESERVATION
+    query_calls.clear()
+
+    def replace_reservation_at_final(message):
+        verdict = query(message)
+        if len(query_calls) == 2:
+            target.write_bytes(b'{changed reservation')
+        return verdict
+
+    with patch.object(receipts, 'run_worker', side_effect=AssertionError('pending recovery must not run')) as forbidden_worker:
+        assert recover(location=abandoned) == dict(**fields, source='history', state='unresolved')
+        assert query_calls == [query_frame, query_frame] and receipt_bytes(abandoned) == evidence
+        query_calls.clear()
+        try:
+            expect_failure(lambda: recover(callback=replace_reservation_at_final, location=abandoned))
+            assert query_calls == [query_frame, query_frame]
+            assert target.read_bytes() == b'{changed reservation'
+        finally:
+            target.write_bytes(evidence[receipts.RESERVATION])
+        forbidden_worker.assert_not_called()
     assert receipt_bytes(abandoned) == evidence
 
     assert receipt_bytes(directory) == saved and frozen(p) == cold and snapshot(repo, source) == initial_git
@@ -233,6 +336,10 @@ def divergent_history(p, source, repo, good, failed, revised, engine, digest, di
     reads.clear()
     with patch.object(receipts, 'run_worker', side_effect=AssertionError('divergent receipt must not rerun')):
         assert resume() == dict(result, source='history')
+        assert reads == [frame, frame]
+        reads.clear()
+        assert receipts.recover(repo, failed, alternate, issue=6, query=query, engine=engine,
+                                engine_sha256=digest, directory=directory) == dict(result, source='history')
     assert reads == [frame, frame] and receipt_bytes(directory) == original
     assert frozen(p) == cold and snapshot(repo, source) == before_git
 

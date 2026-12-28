@@ -70,9 +70,13 @@ def read_regular(path, limit=1024 * 1024):
 
 
 @contextmanager
-def exclusive(path):
-    physical(path, stat.S_ISREG, optional=True)
-    with path.open('a+b') as stream:
+def exclusive(path, *, existing=False):
+    original = physical(path, stat.S_ISREG, optional=not existing)
+    with path.open('r+b' if existing else 'a+b') as stream:
+        if existing:
+            handle = os.fstat(stream.fileno())
+            require((handle.st_dev, handle.st_ino) == (original.st_dev, original.st_ino),
+                    'lock file changed during open')
         # Windows permits locking one byte beyond EOF. The persistent file is
         # only a lock rendezvous; its presence never denotes an active process.
         stream.seek(0)
