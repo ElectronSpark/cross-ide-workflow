@@ -418,10 +418,27 @@ fn preflight(
                                 })
                     } else if op == "retry" {
                         item["state"] == "returned"
-                            && item["attempt"]
-                                .as_u64()
-                                .is_some_and(|n| (1..=3).contains(&n))
-                            && item["checks"] == item["attempt"]
+                            && item["checks"].as_u64().is_some_and(|n| {
+                                (1..=3).contains(&n)
+                                    && (item["checks"] == item["attempt"]
+                                        || (item["attempt"] == n + 1
+                                            && fresh["items"] == s["items"]
+                                            && center["audit"]
+                                                == s["team"]["command_center"]["audit"]
+                                            && center["audit"]["operations"]
+                                                .as_array()
+                                                .is_some_and(|ops| {
+                                                    ops.iter()
+                                                        .filter(|row| {
+                                                            row["job"] == item["id"]
+                                                                && row["attempt"] == 1
+                                                                && row["phase"] == "work"
+                                                                && row["event"] == "cost_pending"
+                                                        })
+                                                        .count()
+                                                        == 1
+                                                })))
+                            })
                             && item["phase"] == "work"
                             && item["review"]
                                 .as_str()

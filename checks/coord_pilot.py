@@ -100,7 +100,7 @@ def test(p, binary, correction=0, lost=False):
         assert [op['event'] for op in audit if op['run'] == hold['run']] == [
             'reserved', 'launched', 'uncertain', 'cost_pending']
         assert rows[0]['cost_pending'] == 1 and rows[0]['pending'] == 0
-        assert rows[0]['used'] == 4 and rows[1]['used'] == 3
+        assert rows[0]['used'] == 4 + 3 * correction and rows[1]['used'] == 3
         assert not gate['pending'] and final['executor_seat']['state'] == 'free'
         print('PASS: coordinator recovered lost paid response and accepted the next Sprint')
     print('PASS: two scopes, one synthetic paid call, no replay, held original unchanged, repair', correction)
@@ -113,3 +113,4 @@ if __name__ == '__main__':
     trial(host, fixture, digest(host.read_bytes()), lambda p: test(p, binary))
     trial(host, fixture, digest(host.read_bytes()), lambda p: test(p, binary, 2))
     trial(host, fixture, digest(host.read_bytes()), lambda p: test(p, binary, lost=True))
+    trial(host, fixture, digest(host.read_bytes()), lambda p: test(p, binary, 2, lost=True))

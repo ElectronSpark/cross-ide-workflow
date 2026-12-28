@@ -1,6 +1,6 @@
 'use strict';
 
-// node checks/coord_drag.cjs PATH_TO_5_51_4_EXE [EVIDENCE_PARENT]
+// node checks/coord_drag.cjs PATH_TO_WORKFLOW_EXE [EVIDENCE_PARENT]
 // Uses a freshly initialized, paused pilot and real browser mouse gestures.
 const assert = require('node:assert/strict');
 const { execFileSync, spawn } = require('node:child_process');
@@ -13,7 +13,9 @@ const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { chromium } = require('playwright');
 
-const VERSION = '5.51.4';
+const hostSource = path.join(__dirname, '../crates/workflow-host/src/bootstrap/mod.rs');
+const VERSION = /^const BUILD: &str = "(\d+\.\d+\.\d+)";$/m.exec(fs.readFileSync(hostSource, 'utf8'))?.[1];
+assert(VERSION, 'expected the release version from the current host source');
 const TITLES = ['隔离拖放原单', '隔离相邻原单'];
 const viewport = {width: 1440, height: 900};
 

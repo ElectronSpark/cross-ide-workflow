@@ -77,7 +77,7 @@ fn scope(s: &Value, p: &mut Value, dir: &Path) -> Result<(), String> {
         }
         r["evidence_ready"] = json!(false);
         match r["accept"].as_str() {
-            Some("text") if r["text_only"] == true => {}
+            Some("text" | "manual") if r["text_only"] == true => {}
             Some("evidence") => {
                 let proof = read(
                     &dir.join(format!("proof-{id}.json")),

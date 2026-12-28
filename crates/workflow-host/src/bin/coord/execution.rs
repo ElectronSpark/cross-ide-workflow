@@ -77,6 +77,17 @@ impl Job<'_> {
     fn missing_paid_work(&self, policy: &Value, detached: bool) -> Option<(&Value, u64)> {
         let j = self.card;
         let run = j["run"].as_u64().filter(|n| *n > 0)?;
+        self.validate_paid_origin(policy, run, detached, false)
+    }
+
+    fn validate_paid_origin(
+        &self,
+        policy: &Value,
+        run: u64,
+        detached: bool,
+        historical: bool,
+    ) -> Option<(&Value, u64)> {
+        let j = self.card;
         let audit = self.center["audit"]["operations"].as_array()?;
         let records: Vec<_> = audit.iter().filter(|row| row["run"] == run).collect();
         let [reserved, launched, uncertain, ..] = records.as_slice() else {
@@ -100,26 +111,37 @@ impl Job<'_> {
             || self.complexity != Complexity::Simple
             || j["id"] != j["group"]
             || self.rule["group"] != j["group"]
-            || j["attempt"] != 1
+            || (!historical && j["attempt"] != 1)
             || j["phase"] != "work"
             || j["task"].as_u64().unwrap_or(0) == 0
-            || j["candidate"] != ""
-            || j["review"] != ""
-            || !j["prior"].as_array().is_some_and(Vec::is_empty)
+            || (!historical
+                && (j["candidate"] != ""
+                    || j["review"] != ""
+                    || !j["prior"].as_array().is_some_and(Vec::is_empty)))
             || !j["binding"].is_null()
             || self.gate["failures"] != 0
             || text(epoch).is_none()
             || text(current_epoch).is_none()
-            || self.gate["same_epoch"] != (epoch == current_epoch)
-            || permits[index + 1..]
-                .iter()
-                .any(|row| row["op"] != "invalidate" || row["actor"] != 0)
-            || self.operations().any(|row| row["run"] != run)
+            || (!historical
+                && (self.gate["same_epoch"] != (epoch == current_epoch)
+                    || permits[index + 1..]
+                        .iter()
+                        .any(|row| row["op"] != "invalidate" || row["actor"] != 0)))
+            || self.operations().any(|row| {
+                row["attempt"] == 1 && row["run"] != run || !historical && row["attempt"] != 1
+            })
+            || (historical
+                && self.operations().any(|row| {
+                    row["attempt"] != 1
+                        && row["event"] == "reserved"
+                        && (row["facts"]["executor"] != "codex"
+                            || row["run"].as_u64().unwrap_or_default() <= run)
+                }))
             || records.len() != if detached { 4 } else { 3 }
             || records.iter().any(|row| {
                 row["job"] != j["id"]
                     || row["group"] != j["group"]
-                    || row["attempt"] != j["attempt"]
+                    || row["attempt"] != 1
                     || row["phase"] != "work"
                     || row["permit"] != permit["id"]
             })
@@ -160,7 +182,7 @@ impl Job<'_> {
             || start["policy_version"] != grant["version"]
             || !grant["version"].is_u64()
             || start["executor"] != "deepseek-harness"
-            || start["selection"] != j["selection"]
+            || (!historical && start["selection"] != j["selection"])
             || start["selection"]["executor"] != "deepseek-harness"
             || start["selection"]["model"] != DEEPSEEK
             || start["selection"]["tier"] != "standard"
@@ -439,19 +461,26 @@ impl Job<'_> {
 
     // A confirmed review rejection is a new revision, not a replay of a
     // failed provider call. A fault, identity mix-up or stale grant stops here.
-    fn correction(&self) -> Option<String> {
+    fn correction(&self, policy: &Value) -> Option<String> {
         let j = self.card;
         let history = rows(&j["prior"]);
         let prior = history.last()?;
         let attempt = j["attempt"].as_u64()?;
-        if !(1..=3).contains(&attempt) || attempt != history.len() as u64 {
+        // The paid process consumed a dispatch, but it never produced a reviewable
+        // candidate. Only an independently validated first-operation hold explains this gap.
+        let offset = attempt.checked_sub(history.len() as u64)?;
+        if offset == 1 {
+            let hold = one(self.operations().filter(|op| op["event"] == "cost_pending"))?;
+            self.validate_paid_origin(policy, hold["run"].as_u64()?, true, true)?;
+        }
+        if !(1..=3).contains(&history.len()) || offset > 1 {
             return None;
         }
         let mut cases = std::collections::BTreeSet::new();
         for (i, row) in history.iter().enumerate() {
             let line = text(&row["review"])?.strip_prefix("RETURN\n")?.trim();
             let signature: Vec<_> = line.lines().next()?.split('|').map(str::trim).collect();
-            if row["attempt"] != i as u64 + 1
+            if row["attempt"] != i as u64 + 1 + offset
                 || row["reason"] != line
                 || signature.len() != 3
                 || signature.contains(&"")
@@ -473,7 +502,7 @@ impl Job<'_> {
         let numbers = [w["run"].as_u64()?, c["run"].as_u64()?, r["run"].as_u64()?];
         if self.rule["repair_return"] != true
             || j["state"] != "returned" && j["state"] != "queued"
-            || j["checks"] != j["attempt"]
+            || j["checks"] != history.len()
             || j["phase"] != "work"
             || j["error"] != ""
             || prior["attempt"] != j["attempt"]
@@ -523,7 +552,12 @@ impl Job<'_> {
             || c["facts"]["binding"]
                 != one(self.receipts("review").filter(|x| x["event"] == "reserved"))?["facts"]["binding"]
             || !r["facts"]["binding"].is_null()
-            || r["facts"]["next_state"] != "returned"
+            || r["facts"]["next_state"]
+                != (if offset == 1 && history.len() == 1 {
+                    "queued"
+                } else {
+                    "returned"
+                })
             || ["check", "review"].iter().any(|phase| {
                 !one(self.receipts(phase).filter(|x| x["event"] == "reserved")).is_some_and(|x| {
                     let pick = &x["facts"]["selection"];
@@ -643,18 +677,21 @@ impl Job<'_> {
         let (grant, limit) = if fallback {
             (Value::Null, 3)
         } else if work && self.card["attempt"].as_u64().is_some_and(|n| n > 0) {
-            let Some(reason) = self.correction() else {
+            let Some(reason) = self.correction(policy) else {
                 return Ok(wait("未核清的退回或修订"));
             };
-            if self.card["reason"]
-                != format!(
-                    "{}\n{}",
-                    rows(&self.card["prior"])
-                        .last()
-                        .and_then(|row| text(&row["reason"]))
-                        .unwrap_or_default(),
-                    reason
-                )
+            let auto = self.card["attempt"] == 2 && self.card["checks"] == 1;
+            if auto && self.card["reason"] != self.card["prior"][0]["reason"]
+                || !auto
+                    && self.card["reason"]
+                        != format!(
+                            "{}\n{}",
+                            rows(&self.card["prior"])
+                                .last()
+                                .and_then(|row| text(&row["reason"]))
+                                .unwrap_or_default(),
+                            reason
+                        )
             {
                 return Ok(wait("修订理由发生变化"));
             }
@@ -815,8 +852,10 @@ pub fn step(s: &Value, policy: &Value, id: u64, now: u64) -> Result<Value, Strin
         Some("simple") => Complexity::Simple,
         _ => return Err("工单复杂度未核定".into()),
     };
-    if !matches!(rule["accept"].as_str(), Some("text" | "evidence"))
-        || !rule["paid"].is_boolean()
+    if !matches!(
+        rule["accept"].as_str(),
+        Some("text" | "evidence" | "manual")
+    ) || !rule["paid"].is_boolean()
         || rule["required"]
             .as_array()
             .is_none_or(|r| r.iter().any(|x| text(x).is_none()))
@@ -860,6 +899,21 @@ pub fn step(s: &Value, policy: &Value, id: u64, now: u64) -> Result<Value, Strin
         evidence: &evidence,
         now,
     };
+    if rule["accept"] == "manual"
+        && (rule["paid"] != false
+            || complexity != Complexity::Complex
+            || ["repair_return", "allow_revision", "allow_failover"]
+                .iter()
+                .any(|k| rule[*k] == true)
+            || card["state"] != "queued"
+            || card["attempt"] != 0
+            || card["run"] != 0
+            || card["phase"] != "work")
+    {
+        return Ok(wait(
+            "仅限首轮 Codex 制作与独验，完成后交还，不自动签收或追加额度",
+        ));
+    }
     if card["state"] == "uncertain" {
         let Some((start, uncertain_time)) = job.missing_paid_work(policy, false) else {
             return Ok(wait("原操作待核，禁止自动重发"));
@@ -918,7 +972,7 @@ pub fn step(s: &Value, policy: &Value, id: u64, now: u64) -> Result<Value, Strin
                     .last()
                     .is_some_and(|row| card["reason"] == row["reason"]) =>
         {
-            Ok(match job.correction() {
+            Ok(match job.correction(policy) {
                 Some(reason) => command("retry", card, json!(reason)),
                 None => wait("退回证据未齐，禁止自动重发"),
             })
@@ -1126,6 +1180,29 @@ mod tests {
         waiting(&s, &p);
         s["team"]["command_center"]["answers"][0]["epoch"] = json!("new-epoch");
         assert_eq!(step(&s, &p, 88, NOW).unwrap()["body"]["op"], "activate");
+    }
+
+    #[test]
+    fn manual_handoff_only_opens_one_unpaid_round() {
+        let mut p = policy();
+        let r = &mut p["jobs"][0];
+        r["accept"] = json!("manual");
+        r["complexity"] = json!("complex");
+        let mut s = snapshot();
+        let a = step(&s, &p, 88, 100).unwrap();
+        assert_eq!(a["body"]["op"], "ballot");
+        assert_eq!(a["body"]["answers"][0]["limit"], 3);
+        assert_eq!(a["body"]["answers"][0]["models"]["paid_calls"], 0);
+        for key in ["paid", "repair_return", "allow_revision", "allow_failover"] {
+            let mut bad = p.clone();
+            bad["jobs"][0][key] = json!(true);
+            assert!(step(&s, &bad, 88, 100).unwrap()["wait"].is_string());
+        }
+        for state in ["acceptance", "returned", "queued", "uncertain"] {
+            s["items"][0]["state"] = json!(state);
+            s["items"][0]["attempt"] = json!(1);
+            assert!(step(&s, &p, 88, 100).unwrap()["wait"].is_string());
+        }
     }
 
     fn answered(s: &mut Value, ballot: &Value) {
