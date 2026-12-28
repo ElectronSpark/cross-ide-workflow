@@ -105,7 +105,7 @@ def query_cases(p, cases, read):
     return result
 
 
-def page_worker(connection, directory, originals, progress_file):
+def page_worker(connection, directory, originals, progress_file, progress_dir, hold_after_save):
     with connection:
         progress = None
         current = None
@@ -119,15 +119,28 @@ def page_worker(connection, directory, originals, progress_file):
                 raise TimeoutError('receipt proxy did not answer')
             return connection.recv()
 
-        updated = pr_audit.audit_next(directory, INSTANCE, originals, query=query, progress=progress)
-        following = pr_audit.resume(directory, INSTANCE, updated)
+        if progress_dir is None:
+            updated = pr_audit.audit_next(directory, INSTANCE, originals, query=query, progress=progress)
+            following = pr_audit.resume(directory, INSTANCE, updated)
+        else:
+            current = pr_audit.saved_page(directory, INSTANCE, progress_dir=progress_dir)
+            updated = pr_audit.audit_saved(directory, INSTANCE, originals, query=query, progress_dir=progress_dir)
+            if hold_after_save:
+                # Only a checkpoint signal crosses the pipe. The parent kills this child
+                # before any progress or page descriptor can be returned.
+                connection.send(('saved', None))
+                connection.recv()
+                raise AssertionError('parent did not terminate saved-page worker')
+            following = pr_audit.saved_page(directory, INSTANCE, progress_dir=progress_dir)
         connection.send(('done', (current, updated, following)))
 
 
-def separate_page(directory, originals, query, *, progress_file=None):
+def separate_page(directory, originals, query, *, progress_file=None, progress_dir=None, hold_after_save=False):
     context = get_context('spawn')
     parent, child = context.Pipe()
-    worker = context.Process(target=page_worker, args=(child, directory, originals, progress_file))
+    worker = context.Process(target=page_worker, args=(
+        child, directory, originals, progress_file, progress_dir, hold_after_save,
+    ))
     with parent, child:
         worker.start()
         child.close()
@@ -137,7 +150,14 @@ def separate_page(directory, originals, query, *, progress_file=None):
                 if not parent.poll(max(0, deadline - monotonic())):
                     raise TimeoutError('audit page worker did not finish')
                 kind, message = parent.recv()
+                if kind == 'saved':
+                    assert hold_after_save and message is None and worker.is_alive()
+                    worker.terminate()
+                    worker.join(timeout=5)
+                    assert worker.exitcode not in (None, 0)
+                    return None
                 if kind == 'done':
+                    assert not hold_after_save
                     worker.join(timeout=5)
                     assert worker.exitcode == 0
                     return message
@@ -226,6 +246,20 @@ def exercise(p, engine, root, version, host_digest):
     saved_mtime = progress_file.stat().st_mtime_ns
     assert ledger(p, batch) == before and read_files(directory) == file_before
 
+    persisted_dir = root / 'caller-saved-progress'
+    persisted_dir.mkdir()
+
+    def save_and_interrupt(originals, query):
+        return separate_page(directory, originals, query, progress_dir=persisted_dir,
+                             hold_after_save=True)
+
+    assert query_cases(p, first, save_and_interrupt) is None
+    before_restart = read_files(persisted_dir)
+    assert set(before_restart) == {'audit-progress.json'}
+    assert same_json_value(json.loads(before_restart['audit-progress.json'][0]), earlier)
+    assert progress_file.read_bytes() == saved_progress and progress_file.stat().st_mtime_ns == saved_mtime
+    assert ledger(p, batch) == before and read_files(directory) == file_before
+
     stopped = p.p
     p.action('stop')
     assert stopped.wait(15) == 0
@@ -261,6 +295,18 @@ def exercise(p, engine, root, version, host_digest):
     assert same_json_value(completed, dict(version=1, snapshot=digest, total=33,
                                            results=results(cases), next_cursor=None))
     assert completed['results'][:PAGE_SIZE] == earlier['results']
+
+    def resume_saved(originals, query):
+        return separate_page(directory, originals, query, progress_dir=persisted_dir)
+
+    assert read_files(persisted_dir) == before_restart
+    saved_current, saved_completed, saved_next = query_cases(p, last, resume_saved)
+    assert same_json_value(saved_current, tail_page) and saved_next is None
+    assert same_json_value(saved_completed, completed)
+    after_resume = read_files(persisted_dir)
+    assert set(after_resume) == {'audit-progress.json'}
+    assert same_json_value(json.loads(after_resume['audit-progress.json'][0]), completed)
+
     assert pr_audit.resume(directory, INSTANCE, completed) is None
     assert progress_file.read_bytes() == saved_progress and progress_file.stat().st_mtime_ns == saved_mtime
     assert ledger(p, batch) == cold and projections(p, batch)[key] == card
@@ -295,9 +341,9 @@ def main():
             if trace.tb_frame.f_code.co_filename == __file__:
                 line = trace.tb_lineno
             trace = trace.tb_next
-        print(f'S7.16k 失败 · 第 {line} 行', file=sys.stderr)
+        print(f'S7.16o 失败 · 第 {line} 行', file=sys.stderr)
         return 1
-    print('S7.16k 通过 · 双进程按页接续，冷启后核齐 33 条并保留末条冲突，无重发')
+    print('S7.16o 通过 · 首批落盘后中断，冷启仅查末条，核齐 33 条并保留冲突，无重发')
     return 0
 
 

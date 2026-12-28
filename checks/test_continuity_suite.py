@@ -168,12 +168,12 @@ class ContinuitySuite(unittest.TestCase):
                     'S7.16f 通过 · 历史回执逐条只读核对，无重发\n', '')
         if phase.name == 's716-pages':
             return ('初始化完成 pilot · http://127.0.0.1:55716\n'
-                    'S7.16k 通过 · 双进程按页接续，冷启后核齐 33 条并保留末条冲突，无重发\n', '')
+                    'S7.16o 通过 · 首批落盘后中断，冷启仅查末条，核齐 33 条并保留冲突，无重发\n', '')
         if phase.name == 's5b':
             return lab_output(40), ''
         test_counts = {'batch-resume-tests': 11, 'pr-receipt-tests': 20, 'pr-process-tests': 2,
                        'repair-receipt-tests': 6, 'repair-handoff-tests': 9, 'pr-audit-tests': 5,
-                       'pr-sweep-tests': 9, 'pr-pages-tests': 9, 'replay-relay-tests': 10,
+                       'pr-sweep-tests': 9, 'pr-pages-tests': 14, 'replay-relay-tests': 10,
                        'replay-reserved-tests': 11, 'replay-start-tests': 6}
         if phase.name in test_counts:
             count = test_counts[phase.name]
@@ -1347,7 +1347,8 @@ class ContinuitySuite(unittest.TestCase):
     def test_pages_reject_forged_success_missing_tests_and_wrong_line_order(self):
         for defect, failed in [('wrong-count', 'pr-pages-tests'), ('skipped', 'pr-pages-tests'),
                                ('missing-init', 's716-pages'), ('wrong-order', 's716-pages'),
-                               ('extra-success', 's716-pages'), ('old-marker', 's716-pages')]:
+                               ('extra-success', 's716-pages'), ('old-marker-i', 's716-pages'),
+                               ('old-marker-k', 's716-pages')]:
             with self.subTest(defect=defect):
                 self.commands.clear()
 
@@ -1355,16 +1356,18 @@ class ContinuitySuite(unittest.TestCase):
                     if phase.name != failed:
                         return stdout, stderr
                     if defect == 'wrong-count':
-                        return stdout, stderr.replace('.........', '.....').replace('Ran 9 tests', 'Ran 5 tests')
+                        return stdout, stderr.replace('.' * 14, '.' * 9).replace('Ran 14 tests', 'Ran 9 tests')
                     if defect == 'skipped':
-                        return stdout, stderr.replace('OK', 'OK (skipped=1)')
+                        return stdout, 's' + stderr[1:].replace('OK', 'OK (skipped=1)')
                     startup, marker = stdout.splitlines(keepends=True)
                     if defect == 'missing-init':
                         return marker, stderr
                     if defect == 'wrong-order':
                         return marker + startup, stderr
-                    if defect == 'old-marker':
+                    if defect == 'old-marker-i':
                         return startup + 'S7.16i 通过 · 33 条历史按双号分页，冷启后查到末条冲突，无重发\n', stderr
+                    if defect == 'old-marker-k':
+                        return startup + 'S7.16k 通过 · 双进程按页接续，冷启后核齐 33 条并保留末条冲突，无重发\n', stderr
                     return stdout + marker, stderr
 
                 self.alter = alter

@@ -443,9 +443,9 @@ def recovery_phases(checks, programs, version):
         Phase('pr-sweep-tests', (*python, checks / RECOVERY_SCRIPTS[8]), (),
               test_count=9),
         Phase('pr-pages-tests', (*python, checks / RECOVERY_SCRIPTS[9]), (),
-              test_count=9),
+              test_count=14),
         Phase('s716-pages', (*python, checks / RECOVERY_SCRIPTS[10], host, '--expected-version', version),
-              ('host', 'batch'), terminal_marker='S7.16k 通过 · 双进程按页接续，冷启后核齐 33 条并保留末条冲突，无重发',
+              ('host', 'batch'), terminal_marker='S7.16o 通过 · 首批落盘后中断，冷启仅查末条，核齐 33 条并保留冲突，无重发',
               pilot_start=True, timeout=600),
     )
 

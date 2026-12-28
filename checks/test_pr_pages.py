@@ -6,11 +6,12 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from pr_audit import audit, audit_next, audit_page, page, resume
-from pr_receipt import CHECKPOINT, confirm, wire
+import pr_audit
+from pr_audit import PROGRESS_FILE, audit, audit_next, audit_page, audit_saved, page, resume, saved_page
+from pr_receipt import CHECKPOINT, LOCK, ReceiptBusy, confirm, exclusive, wire
 from test_pr_receipt import INSTANCE, original, reply
 
 
@@ -270,6 +271,137 @@ class PrPagesTests(unittest.TestCase):
         callback.assert_called_once_with(dict(area='receipt_query', body=tail))
         self.assertEqual(progress, saved)
         self.assertEqual(self.contents(), dict(before, **{CHECKPOINT: altered}))
+
+
+    def saved_directory(self, name='progress'):
+        target = self.directory.with_name(name)
+        target.mkdir()
+        return target
+
+    def accepted_receipt(self, wrapper):
+        self.assertEqual(wrapper['area'], 'receipt_query')
+        return reply(request=wrapper['body']['request'])
+
+    def test_saved_pages_persist_exactly_the_redacted_prefix_and_tail(self):
+        target = self.saved_directory()
+        checkpoint = self.contents()
+        self.assertEqual(saved_page(self.directory, INSTANCE, progress_dir=target),
+                         page(self.directory, INSTANCE))
+        self.assertEqual(list(target.iterdir()), [])
+        query = Mock(side_effect=self.accepted_receipt)
+        first = audit_saved(self.directory, INSTANCE, self.originals[:32], query=query,
+                            progress_dir=target)
+        self.assertEqual((target / PROGRESS_FILE).read_bytes(), wire(first))
+        self.assertEqual(saved_page(self.directory, INSTANCE, progress_dir=target),
+                         page(self.directory, INSTANCE, cursor=first['next_cursor']))
+        final = audit_saved(self.directory, INSTANCE, self.originals[32:], query=query,
+                            progress_dir=target)
+        self.assertEqual(final['results'], [*first['results'],
+                         dict(repo_id=10, delivery=100, state='confirmed', conclusion='matched')])
+        self.assertIsNone(saved_page(self.directory, INSTANCE, progress_dir=target))
+        self.assertEqual((target / PROGRESS_FILE).read_bytes(), wire(final))
+        self.assertEqual([call.args[0] for call in query.call_args_list],
+                         [dict(area='receipt_query', body=original) for original in self.originals])
+        for payload in self.originals:
+            self.assertNotIn(payload['request'].encode('ascii'), wire(final))
+        query.reset_mock()
+        with self.assertRaises(ValueError):
+            audit_saved(self.directory, INSTANCE, self.originals[32:], query=query, progress_dir=target)
+        query.assert_not_called()
+        self.assertEqual(self.contents(), checkpoint)
+
+    def test_saved_audit_rejects_contention_damage_and_non_dedicated_paths(self):
+        target = self.saved_directory()
+        checkpoint = self.contents()
+        query = Mock(side_effect=AssertionError('unexpected receipt query'))
+        with exclusive(self.directory / LOCK, existing=True), self.assertRaises(ReceiptBusy):
+            audit_saved(self.directory, INSTANCE, self.originals[:32], query=query, progress_dir=target)
+        self.assertEqual(list(target.iterdir()), [])
+        with self.assertRaises(ValueError):
+            saved_page(self.directory, INSTANCE, progress_dir=self.directory.parent)
+        path = target / PROGRESS_FILE
+        for raw in (b'{', b'null', b'{"version":1,"version":1}'):
+            with self.subTest(raw=raw):
+                path.write_bytes(raw)
+                with self.assertRaises(ValueError):
+                    saved_page(self.directory, INSTANCE, progress_dir=target)
+                with self.assertRaises(ValueError):
+                    audit_saved(self.directory, INSTANCE, self.originals[:32], query=query, progress_dir=target)
+                self.assertEqual(path.read_bytes(), raw)
+        foreign = target / 'extra'
+        foreign.write_bytes(b'hold')
+        with self.assertRaises(ValueError):
+            audit_saved(self.directory, INSTANCE, self.originals[:32], query=query, progress_dir=target)
+        self.assertEqual(foreign.read_bytes(), b'hold')
+        query.assert_not_called()
+        self.assertEqual(self.contents(), checkpoint)
+
+    def test_saved_audit_restarts_read_only_after_interruption_before_save(self):
+        target = self.saved_directory()
+        checkpoint = self.contents()
+        query = Mock(side_effect=self.accepted_receipt)
+        with (
+            patch.object(pr_audit, 'atomic_json', side_effect=OSError('save interrupted')),
+            self.assertRaisesRegex(OSError, 'save interrupted'),
+        ):
+            audit_saved(self.directory, INSTANCE, self.originals[:32], query=query, progress_dir=target)
+        self.assertEqual(query.call_count, 32)
+        self.assertEqual(list(target.iterdir()), [])
+        self.assertEqual(saved_page(self.directory, INSTANCE, progress_dir=target),
+                         page(self.directory, INSTANCE))
+        query.reset_mock()
+        first = audit_saved(self.directory, INSTANCE, self.originals[:32], query=query,
+                            progress_dir=target)
+        self.assertEqual(query.call_count, 32)
+        self.assertEqual((target / PROGRESS_FILE).read_bytes(), wire(first))
+        self.assertEqual(self.contents(), checkpoint)
+
+    def test_saved_audit_stops_after_progress_replacement_or_edit_during_query(self):
+        later = self.item(10, 101)
+        self.seed(later)
+        checkpoint = self.contents()
+        tail = self.originals[-1]
+        for change in ('directory', 'content'):
+            with self.subTest(change=change):
+                target = self.saved_directory(change)
+                first = audit_saved(self.directory, INSTANCE, self.originals[:32],
+                                    query=self.accepted_receipt, progress_dir=target)
+                retained = target.with_name(change + '-retained')
+                edited = deepcopy(first)
+                edited['results'][0]['conclusion'] = 'unverified'
+                expected = wire(first) if change == 'directory' else wire(edited)
+
+                def drift(wrapper):
+                    self.assertEqual(wrapper, dict(area='receipt_query', body=tail))
+                    if change == 'directory':
+                        target.rename(retained)
+                        target.mkdir()
+                    (target / PROGRESS_FILE).write_bytes(expected)
+                    return self.accepted_receipt(wrapper)
+
+                query = Mock(side_effect=drift)
+                with self.assertRaises(ValueError):
+                    audit_saved(self.directory, INSTANCE, [tail, later], query=query, progress_dir=target)
+                query.assert_called_once_with(dict(area='receipt_query', body=tail))
+                self.assertEqual((target / PROGRESS_FILE).read_bytes(), expected)
+                if change == 'directory':
+                    self.assertEqual((retained / PROGRESS_FILE).read_bytes(), wire(first))
+        self.assertEqual(self.contents(), checkpoint)
+
+    def test_saved_audit_rejects_stale_and_out_of_order_originals_without_queries(self):
+        later = self.item(10, 101)
+        self.seed(later)
+        checkpoint = self.contents()
+        target = self.saved_directory()
+        first = audit_saved(self.directory, INSTANCE, self.originals[:32],
+                            query=self.accepted_receipt, progress_dir=target)
+        query = Mock(side_effect=AssertionError('unexpected receipt query'))
+        for wrong in (self.originals[:32], [later, self.originals[-1]], [later]):
+            with self.assertRaises(ValueError):
+                audit_saved(self.directory, INSTANCE, wrong, query=query, progress_dir=target)
+        query.assert_not_called()
+        self.assertEqual((target / PROGRESS_FILE).read_bytes(), wire(first))
+        self.assertEqual(self.contents(), checkpoint)
 
 
 if __name__ == '__main__':

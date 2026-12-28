@@ -1,12 +1,15 @@
 """Read-only audit of caller-supplied originals against existing PR checkpoints."""
 from hashlib import sha256
 import json
+import stat
 
 from pr_receipt import (
-    ReceiptConflict, _checkpoint_reader, envelope, invoke, queried, require, wire,
+    ReceiptConflict, _checkpoint_reader, atomic_json, envelope, invoke, physical, queried,
+    read_json, require, wire, workspace,
 )
 
 PAGE_SIZE = 32
+PROGRESS_FILE = "audit-progress.json"
 
 
 def audit(directory, instance, originals, *, query):
@@ -97,13 +100,18 @@ def _validate_page_inputs(originals, query):
             'audit page requires at most 32 original envelopes and one query callback')
 
 
-def _audit_page(data, read, originals, query, current):
+def _audit_page(data, read, originals, query, current, *, after_query=None):
     verified = _verify(data, originals)
     actual = [dict(repo_id=row[0], delivery=row[1]) for row in verified]
     if actual != current['ids']:
         raise ReceiptConflict('audit originals do not cover the page in checkpoint order')
     expected = wire(data)
-    results = _query(verified, query, after_query=lambda: _unchanged(read, expected))
+    def unchanged():
+        _unchanged(read, expected)
+        if after_query is not None:
+            after_query()
+
+    results = _query(verified, query, after_query=unchanged)
     return dict(total=current['total'], offset=current['offset'], results=results,
                 next_cursor=current['next_cursor'])
 
@@ -168,5 +176,86 @@ def audit_next(directory, instance, originals, *, query, progress=None):
         history, current = ([], _page(data, None)) if progress is None else _progress(data, progress)
         require(current is not None, 'audit progress is already complete')
         result = _audit_page(data, read, originals, query, current)
-        return dict(version=1, snapshot=sha256(wire(data)).hexdigest(), total=result['total'],
-                    results=history + result['results'], next_cursor=result['next_cursor'])
+        return _append(data, history, result)
+
+
+def _append(data, history, result):
+    return dict(version=1, snapshot=sha256(wire(data)).hexdigest(), total=result['total'],
+                results=history + result['results'], next_cursor=result['next_cursor'])
+
+
+def _progress_store(directory, progress_dir):
+    original = workspace(directory).resolve(strict=True)
+    root = workspace(progress_dir).resolve(strict=True)
+    require(not root.is_relative_to(original) and not original.is_relative_to(root),
+            'audit progress must be outside the checkpoint directory')
+    path = root / PROGRESS_FILE
+
+    def ident():
+        workspace(root)
+        meta = root.lstat()
+        require(meta.st_ino != 0, 'audit progress directory has no physical identity')
+        return meta.st_dev, meta.st_ino
+
+    root_id = ident()
+
+    def stamp():
+        physical(path, stat.S_ISREG)
+        meta = path.lstat()
+        require(meta.st_ino != 0, 'audit progress file has no physical identity')
+        return meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns
+
+    def read():
+        require(ident() == root_id, 'audit progress directory changed')
+        names = {entry.name for entry in root.iterdir()}
+        if not names:
+            return None, None
+        require(names == {PROGRESS_FILE}, 'unexpected files in audit progress directory')
+        before = stamp()
+        saved = read_json(path)
+        require(type(saved) is dict, 'saved audit progress must be an object')
+        require(stamp() == before and ident() == root_id, 'audit progress file changed while reading')
+        return saved, (before, wire(saved))
+
+    return path, read
+
+
+def _saved_history(data, progress):
+    return ([], _page(data, None)) if progress is None else _progress(data, progress)
+
+
+def saved_page(directory, instance, *, progress_dir):
+    """Describe the next page from saved audit history without creating a file."""
+    with _checkpoint_reader(directory, instance) as (_, read):
+        data = read()
+        _, read_progress = _progress_store(directory, progress_dir)
+        progress, original = read_progress()
+        _, current = _saved_history(data, progress)
+        _unchanged(read, wire(data))
+        require(read_progress()[1] == original, 'saved audit progress changed')
+        return current
+
+
+def audit_saved(directory, instance, originals, *, query, progress_dir):
+    """Query and save one redacted page under the original checkpoint's lock.
+
+    An interruption before the atomic save may repeat read-only queries.
+    Use the original cooperative lock for all writers of this progress directory.
+    """
+    _validate_page_inputs(originals, query)
+    with _checkpoint_reader(directory, instance) as (_, read):
+        data = read()
+        path, read_progress = _progress_store(directory, progress_dir)
+        progress, original = read_progress()
+        history, current = _saved_history(data, progress)
+        require(current is not None, 'audit progress is already complete')
+
+        def unchanged():
+            require(read_progress()[1] == original, 'saved audit progress changed during audit')
+
+        result = _audit_page(data, read, originals, query, current, after_query=unchanged)
+        updated = _append(data, history, result)
+        _unchanged(read, wire(data))
+        unchanged()
+        atomic_json(path, updated)
+        return updated
