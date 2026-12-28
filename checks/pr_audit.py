@@ -55,8 +55,12 @@ def _cursor(data, offset):
     return dict(snapshot=sha256(wire([data, offset])).hexdigest(), offset=offset)
 
 
+def _keys(data):
+    return sorted(tuple(map(int, key.split('/'))) for key in data['receipts'])
+
+
 def _page(data, cursor):
-    keys = sorted(tuple(map(int, key.split('/'))) for key in data['receipts'])
+    keys = _keys(data)
     total = len(keys)
     offset = 0
     if cursor is not None:
@@ -86,18 +90,81 @@ def page(directory, instance, *, cursor=None):
         return result
 
 
-def audit_page(directory, instance, originals, *, query, cursor=None):
-    """Verify all originals on one exact page before querying any receipts."""
+def _validate_page_inputs(originals, query):
     require(type(originals) in (list, tuple) and len(originals) <= PAGE_SIZE and callable(query),
             'audit page requires at most 32 original envelopes and one query callback')
+
+
+def _audit_page(data, read, originals, query, current):
+    verified = _verify(data, originals)
+    actual = [dict(repo_id=row[0], delivery=row[1]) for row in verified]
+    if actual != current['ids']:
+        raise ReceiptConflict('audit originals do not cover the page in checkpoint order')
+    expected = wire(data)
+    results = _query(verified, query, after_query=lambda: _unchanged(read, expected))
+    return dict(total=current['total'], offset=current['offset'], results=results,
+                next_cursor=current['next_cursor'])
+
+
+def audit_page(directory, instance, originals, *, query, cursor=None):
+    """Verify all originals on one exact page before querying any receipts."""
+    _validate_page_inputs(originals, query)
     with _checkpoint_reader(directory, instance) as (_, read):
         data = read()
-        current = _page(data, cursor)
-        verified = _verify(data, originals)
-        actual = [dict(repo_id=row[0], delivery=row[1]) for row in verified]
-        if actual != current['ids']:
-            raise ReceiptConflict('audit originals do not cover the page in checkpoint order')
-        expected = wire(data)
-        results = _query(verified, query, after_query=lambda: _unchanged(read, expected))
-        return dict(total=current['total'], offset=current['offset'], results=results,
-                    next_cursor=current['next_cursor'])
+        return _audit_page(data, read, originals, query, _page(data, cursor))
+
+
+def _progress(data, progress):
+    keys = _keys(data)
+    total = len(keys)
+    require(type(progress) is dict
+            and progress.keys() == {'version', 'snapshot', 'total', 'results', 'next_cursor'}
+            and type(progress['version']) is int and progress['version'] == 1
+            and type(progress['snapshot']) is str and progress['snapshot'] == sha256(wire(data)).hexdigest()
+            and type(progress['total']) is int and progress['total'] == total
+            and type(progress['results']) is list,
+            'audit progress does not match the checkpoint')
+    results = progress['results']
+    offset = len(results)
+    require(0 < offset <= total and (offset == total or offset % PAGE_SIZE == 0),
+            'audit progress is not at a page boundary')
+    history = []
+    for (repo_id, delivery), result in zip(keys, results):
+        state = data['receipts'][f'{repo_id}/{delivery}']['state']
+        allowed = ('unverified', 'reconcile') if state == 'pending' else ('unverified', 'matched', 'conflict')
+        require(type(result) is dict and result.keys() == {'repo_id', 'delivery', 'state', 'conclusion'}
+                and type(result['repo_id']) is int and result['repo_id'] == repo_id
+                and type(result['delivery']) is int and result['delivery'] == delivery
+                and type(result['state']) is str and result['state'] == state
+                and type(result['conclusion']) is str and result['conclusion'] in allowed,
+                'audit progress history does not match the checkpoint')
+        history.append(result.copy())
+    cursor = progress['next_cursor']
+    if offset == total:
+        require(cursor is None, 'completed audit progress must have no cursor')
+        return history, None
+    require(type(cursor) is dict and cursor.keys() == {'snapshot', 'offset'}
+            and type(cursor['snapshot']) is str and type(cursor['offset']) is int
+            and cursor == _cursor(data, offset), 'audit progress cursor does not match its history')
+    return history, _page(data, cursor)
+
+
+def resume(directory, instance, progress):
+    """Validate trusted caller-held history and describe the next unread page."""
+    with _checkpoint_reader(directory, instance) as (_, read):
+        data = read()
+        _, current = _progress(data, progress)
+        _unchanged(read, wire(data))
+        return current
+
+
+def audit_next(directory, instance, originals, *, query, progress=None):
+    """Append one page to trusted caller-held history without modifying the checkpoint."""
+    _validate_page_inputs(originals, query)
+    with _checkpoint_reader(directory, instance) as (_, read):
+        data = read()
+        history, current = ([], _page(data, None)) if progress is None else _progress(data, progress)
+        require(current is not None, 'audit progress is already complete')
+        result = _audit_page(data, read, originals, query, current)
+        return dict(version=1, snapshot=sha256(wire(data)).hexdigest(), total=result['total'],
+                    results=history + result['results'], next_cursor=result['next_cursor'])

@@ -140,9 +140,9 @@ class ContinuitySuite(unittest.TestCase):
                     'S7.16f 通过 · 历史回执逐条只读核对，无重发\n', '')
         if phase.name == 's716-pages':
             return ('初始化完成 pilot · http://127.0.0.1:55716\n'
-                    'S7.16i 通过 · 33 条历史按双号分页，冷启后查到末条冲突，无重发\n', '')
+                    'S7.16k 通过 · 双进程按页接续，冷启后核齐 33 条并保留末条冲突，无重发\n', '')
         strict_counts = {'repair-handoff-tests': 9, 'pr-audit-tests': 3, 'pr-sweep-tests': 7,
-                         'pr-pages-tests': 5, 'replay-relay-tests': 10}
+                         'pr-pages-tests': 9, 'replay-relay-tests': 10}
         if phase.name in strict_counts:
             count = strict_counts[phase.name]
             return '', f"{'.' * count}\n{'-' * 70}\nRan {count} tests in 0.230s\n\nOK\n"
@@ -1094,7 +1094,7 @@ class ContinuitySuite(unittest.TestCase):
     def test_pages_reject_forged_success_missing_tests_and_wrong_line_order(self):
         for defect, failed in [('wrong-count', 'pr-pages-tests'), ('skipped', 'pr-pages-tests'),
                                ('missing-init', 's716-pages'), ('wrong-order', 's716-pages'),
-                               ('extra-success', 's716-pages')]:
+                               ('extra-success', 's716-pages'), ('old-marker', 's716-pages')]:
             with self.subTest(defect=defect):
                 self.commands.clear()
 
@@ -1102,7 +1102,7 @@ class ContinuitySuite(unittest.TestCase):
                     if phase.name != failed:
                         return stdout, stderr
                     if defect == 'wrong-count':
-                        return stdout, stderr.replace('Ran 5 tests', 'Ran 4 tests')
+                        return stdout, stderr.replace('.........', '.....').replace('Ran 9 tests', 'Ran 5 tests')
                     if defect == 'skipped':
                         return stdout, stderr.replace('OK', 'OK (skipped=1)')
                     startup, marker = stdout.splitlines(keepends=True)
@@ -1110,13 +1110,16 @@ class ContinuitySuite(unittest.TestCase):
                         return marker, stderr
                     if defect == 'wrong-order':
                         return marker + startup, stderr
+                    if defect == 'old-marker':
+                        return startup + 'S7.16i 通过 · 33 条历史按双号分页，冷启后查到末条冲突，无重发\n', stderr
                     return stdout + marker, stderr
 
                 self.alter = alter
                 result, output, _ = self.cli('--suite', 'recovery')
                 self.assertEqual(result, 1)
-                self.assertEqual([row['phase'] for row in json.loads(output)['phases'] if not row['passed']],
-                                 [failed])
+                phases = json.loads(output)['phases']
+                self.assertEqual(len(phases), 24)
+                self.assertEqual([row['phase'] for row in phases if not row['passed']], [failed])
 
 
     def test_relay_requires_all_ten_tests_and_exact_pilot_marker(self):

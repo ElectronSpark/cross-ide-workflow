@@ -4,10 +4,13 @@ python -I -B -X utf8 checks/s716_pages.py ABS_HOST [--expected-version 5.51.0]
 """
 import argparse
 from hashlib import sha256
+import json
+from multiprocessing import get_context
 from pathlib import Path
 import re
 import sys
 from tempfile import TemporaryDirectory
+from time import monotonic
 from uuid import uuid4
 
 sys.dont_write_bytecode = True
@@ -88,7 +91,7 @@ def query_cases(p, cases, read):
 
     def query(wrapper):
         original, _, accepted, _ = cases[len(queries)]
-        assert wrapper == dict(area='receipt_query', body=original)
+        assert same_json_value(wrapper, dict(area='receipt_query', body=original))
         result = raw_team(p, wrapper, want=200)
         expected = dict(ok=True, result=dict(request=original['request'], found=accepted is not None,
                                             accepted=accepted))
@@ -100,6 +103,56 @@ def query_cases(p, cases, read):
     assert queries == [pr_receipt.wire(original) for original in originals]
     assert pr_receipt.wire(originals) == untouched
     return result
+
+
+def page_worker(connection, directory, originals, progress_file):
+    with connection:
+        progress = None
+        current = None
+        if progress_file is not None:
+            progress = json.loads(progress_file.read_bytes())
+            current = pr_audit.resume(directory, INSTANCE, progress)
+
+        def query(wrapper):
+            connection.send(('query', wrapper))
+            if not connection.poll(15):
+                raise TimeoutError('receipt proxy did not answer')
+            return connection.recv()
+
+        updated = pr_audit.audit_next(directory, INSTANCE, originals, query=query, progress=progress)
+        following = pr_audit.resume(directory, INSTANCE, updated)
+        connection.send(('done', (current, updated, following)))
+
+
+def separate_page(directory, originals, query, *, progress_file=None):
+    context = get_context('spawn')
+    parent, child = context.Pipe()
+    worker = context.Process(target=page_worker, args=(child, directory, originals, progress_file))
+    with parent, child:
+        worker.start()
+        child.close()
+        deadline = monotonic() + 60
+        try:
+            for _ in range(len(originals) + 1):
+                if not parent.poll(max(0, deadline - monotonic())):
+                    raise TimeoutError('audit page worker did not finish')
+                kind, message = parent.recv()
+                if kind == 'done':
+                    worker.join(timeout=5)
+                    assert worker.exitcode == 0
+                    return message
+                assert kind == 'query'
+                parent.send(query(message))
+            raise AssertionError('audit page worker exceeded its query budget')
+        finally:
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(timeout=5)
+                if worker.is_alive():
+                    worker.kill()
+                    worker.join(timeout=5)
+            if not worker.is_alive():
+                worker.close()
 
 
 def results(cases):
@@ -154,6 +207,25 @@ def exercise(p, engine, root, version, host_digest):
     assert all(row['conclusion'] != 'conflict' for row in results(first))
     assert ledger(p, batch) == before and read_files(directory) == file_before
 
+    progress_dir = root / 'caller-progress'
+    progress_dir.mkdir()
+    progress_file = progress_dir / 'page.json'
+
+    def first_process(originals, query):
+        return separate_page(directory, originals, query)
+
+    current, earlier, next_page = query_cases(p, first, first_process)
+    tail_page = dict(total=33, offset=32, ids=page_ids(last), next_cursor=None)
+    checkpoint = json.loads(file_before[pr_receipt.CHECKPOINT][0])
+    digest = sha256(pr_receipt.wire(checkpoint)).hexdigest()
+    assert current is None and same_json_value(next_page, tail_page)
+    assert same_json_value(earlier, dict(version=1, snapshot=digest, total=33,
+                                        results=results(first), next_cursor=cursor))
+    saved_progress = pr_receipt.wire(earlier)
+    progress_file.write_bytes(saved_progress)
+    saved_mtime = progress_file.stat().st_mtime_ns
+    assert ledger(p, batch) == before and read_files(directory) == file_before
+
     stopped = p.p
     p.action('stop')
     assert stopped.wait(15) == 0
@@ -180,6 +252,17 @@ def exercise(p, engine, root, version, host_digest):
     assert same_json_value(query_cases(p, last, last_page),
                            dict(total=33, offset=32, results=results(last), next_cursor=None))
     assert results(last) == [dict(repo_id=binding['repo_id'], delivery=1100, state='confirmed', conclusion='conflict')]
+
+    def last_process(originals, query):
+        return separate_page(directory, originals, query, progress_file=progress_file)
+
+    current, completed, next_page = query_cases(p, last, last_process)
+    assert same_json_value(current, tail_page) and next_page is None
+    assert same_json_value(completed, dict(version=1, snapshot=digest, total=33,
+                                           results=results(cases), next_cursor=None))
+    assert completed['results'][:PAGE_SIZE] == earlier['results']
+    assert pr_audit.resume(directory, INSTANCE, completed) is None
+    assert progress_file.read_bytes() == saved_progress and progress_file.stat().st_mtime_ns == saved_mtime
     assert ledger(p, batch) == cold and projections(p, batch)[key] == card
     assert read_files(directory) == file_before and pr_receipt.wire([case[0] for case in cases]) == originals_before
     assert snapshot(repo, root / 'source') == git_before
@@ -212,9 +295,9 @@ def main():
             if trace.tb_frame.f_code.co_filename == __file__:
                 line = trace.tb_lineno
             trace = trace.tb_next
-        print(f'S7.16i 失败 · 第 {line} 行', file=sys.stderr)
+        print(f'S7.16k 失败 · 第 {line} 行', file=sys.stderr)
         return 1
-    print('S7.16i 通过 · 33 条历史按双号分页，冷启后查到末条冲突，无重发')
+    print('S7.16k 通过 · 双进程按页接续，冷启后核齐 33 条并保留末条冲突，无重发')
     return 0
 
 

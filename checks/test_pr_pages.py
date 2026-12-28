@@ -1,5 +1,6 @@
 """Offline tests for bounded, snapshot-bound PR checkpoint audit pages."""
 from copy import deepcopy
+from hashlib import sha256
 import json
 from pathlib import Path
 import sys
@@ -8,7 +9,7 @@ import unittest
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from pr_audit import audit, audit_page, page
+from pr_audit import audit, audit_next, audit_page, page, resume
 from pr_receipt import CHECKPOINT, confirm, wire
 from test_pr_receipt import INSTANCE, original, reply
 
@@ -153,6 +154,121 @@ class PrPagesTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             audit_page(self.directory, INSTANCE, self.originals[:32], query=callback)
         callback.assert_called_once_with(dict(area='receipt_query', body=first))
+        self.assertEqual(self.contents(), dict(before, **{CHECKPOINT: altered}))
+
+
+    def progress(self, *, query=None):
+        if query is None:
+            def query(wrapper):
+                return reply(request=wrapper['body']['request'])
+        return audit_next(self.directory, INSTANCE, self.originals[:32], query=query)
+
+    def test_progress_json_round_trip_retains_first_and_last_results(self):
+        before = self.contents()
+        originals = deepcopy(self.originals)
+        seen = []
+
+        def query(wrapper):
+            message = originals[len(seen)]
+            self.assertEqual(wrapper, dict(area='receipt_query', body=message))
+            seen.append(message)
+            if message is originals[0]:
+                return reply(request=message['request'], found=False, accepted=None)
+            return reply(request=message['request'], accepted=message is not originals[-1])
+
+        progress = self.progress(query=query)
+        first = page(self.directory, INSTANCE)
+        snapshot = sha256(wire(json.loads(before[CHECKPOINT]))).hexdigest()
+        expected = [dict(**self.ident(message), state='pending',
+                         conclusion='unverified' if message is originals[0] else 'reconcile')
+                    for message in originals[:32]]
+        self.assertEqual(progress, dict(version=1, snapshot=snapshot, total=33, results=expected,
+                                        next_cursor=first['next_cursor']))
+        restored = json.loads(json.dumps(progress))
+        self.assertEqual(resume(self.directory, INSTANCE, restored),
+                         page(self.directory, INSTANCE, cursor=first['next_cursor']))
+        finished = audit_next(self.directory, INSTANCE, originals[32:], query=query, progress=restored)
+        tail = dict(**self.ident(originals[-1]), state='confirmed', conclusion='conflict')
+        self.assertEqual(finished, dict(progress, results=[*expected, tail], next_cursor=None))
+        self.assertEqual(restored, progress)
+        self.assertEqual(seen, originals)
+        self.assertIsNone(resume(self.directory, INSTANCE, json.loads(json.dumps(finished))))
+        callback = Mock()
+        with self.assertRaises(ValueError):
+            audit_next(self.directory, INSTANCE, originals[32:], query=callback, progress=finished)
+        callback.assert_not_called()
+        self.assertEqual(self.contents(), before)
+
+    def test_bad_progress_never_queries_or_changes_the_checkpoint(self):
+        progress = self.progress()
+        before = self.contents()
+        rows = progress['results']
+        wrong_id = dict(rows[0], delivery=True)
+        wrong_state = dict(rows[0], state='confirmed')
+        wrong_conclusion = dict(rows[0], conclusion='matched')
+        for invalid in (
+            dict(progress, version=True), dict(progress, total=True),
+            dict(progress, snapshot='0' * 64), dict(progress, next_cursor=None),
+            dict(progress, next_cursor=dict(progress['next_cursor'], offset=True)),
+            dict(progress, results=[rows[1], rows[0], *rows[2:]]),
+            dict(progress, results=rows[:-1]), dict(progress, results=[*rows, rows[0]]),
+            dict(progress, results=[wrong_id, *rows[1:]]),
+            dict(progress, results=[wrong_state, *rows[1:]]),
+            dict(progress, results=[wrong_conclusion, *rows[1:]]),
+            dict(progress, results=[dict(rows[0], conclusion='invented'), *rows[1:]]),
+        ):
+            with self.subTest(invalid=invalid):
+                query = Mock()
+                with self.assertRaises(ValueError):
+                    resume(self.directory, INSTANCE, invalid)
+                with self.assertRaises(ValueError):
+                    audit_next(self.directory, INSTANCE, self.originals[32:], query=query, progress=invalid)
+                query.assert_not_called()
+        self.assertEqual(self.contents(), before)
+
+    def test_progress_from_another_instance_or_changed_checkpoint_is_refused(self):
+        progress = self.progress()
+        saved = deepcopy(progress)
+        query = Mock()
+        before = self.contents()
+        with self.assertRaises(ValueError):
+            resume(self.directory, 'other-isolated-instance', progress)
+        with self.assertRaises(ValueError):
+            audit_next(self.directory, 'other-isolated-instance', self.originals[32:],
+                       query=query, progress=progress)
+        self.assertEqual(self.contents(), before)
+        self.seed(self.item(10, 101))
+        changed = self.contents()
+        with self.assertRaises(ValueError):
+            resume(self.directory, INSTANCE, progress)
+        with self.assertRaises(ValueError):
+            audit_next(self.directory, INSTANCE, self.originals[32:], query=query, progress=progress)
+        query.assert_not_called()
+        self.assertEqual(progress, saved)
+        self.assertEqual(self.contents(), changed)
+
+    def test_resumed_page_stops_at_checkpoint_change_and_preserves_prior_progress(self):
+        later = self.item(10, 101)
+        self.seed(later)
+        progress = self.progress()
+        saved = deepcopy(progress)
+        before = self.contents()
+        path = self.directory / CHECKPOINT
+        edited = json.loads(before[CHECKPOINT])
+        edited['receipts']['9/1']['state'] = 'confirmed'
+        altered = wire(edited)
+        tail = self.originals[-1]
+
+        def query(wrapper):
+            message = wrapper['body']
+            path.write_bytes(altered if message == tail else before[CHECKPOINT])
+            return reply(request=message['request'])
+
+        callback = Mock(side_effect=query)
+        with self.assertRaises(ValueError):
+            audit_next(self.directory, INSTANCE, [tail, later], query=callback, progress=progress)
+        callback.assert_called_once_with(dict(area='receipt_query', body=tail))
+        self.assertEqual(progress, saved)
         self.assertEqual(self.contents(), dict(before, **{CHECKPOINT: altered}))
 
 
