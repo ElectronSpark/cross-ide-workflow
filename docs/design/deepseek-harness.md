@@ -58,6 +58,14 @@ const usage = summarizeUsage(rows)
 
 未决操作没有完整用量回执，须另查 `reserved` 和 `receipt`。不能将缺失记录计为免费调用。
 
+使用 `reconcileUsage(operations, {calls, totalTokens})` 核对账户面板和本机审计时，先确认面板使用的日期、时区和模型。按预扣时间选择原操作，并纳入这些操作后续的启动和回件事件，避免截断跨日回件。先检查宿主审计通过。函数只做本地统计，核对原工单、尝试、启动、输入和回件绑定后按供应商请求摘要去重。
+
+- `confirmed` 统计有可核用量的请求。用量不证明业务交付合格。
+- `unresolved` 保留缺少用量的原操作。即使总数一致，也不能自动释放席位或重发。
+- `difference` 为面板汇总减已核回件，可能为负。日期边界、共用账户、统计口径或迟到回件均可能影响这个差值。禁止把差额分摊到任一原单。
+
+原操作进程退出后仍缺回件时，应保留原预扣、启动标记及操作目录，先查原交付与独立账务凭据。面板截图不能重建候选。只读检查可与其他隔离试验并行。
+
 ~~~powershell
 node --test checks/dsh_api.test.mjs checks/dsh_delivery.test.mjs checks/dsh_maker.test.mjs checks/dsh_usage.test.mjs
 ~~~
