@@ -66,6 +66,10 @@ pub(super) fn replacement_checkpoint(point: &str) {
     }
 }
 
+pub(super) fn claim_checkpoint(stage: &str, generation: u64) {
+    claim::checkpoint(stage, generation);
+}
+
 fn replace_child(root: &Path) -> Check<()> {
     let mut wire = Vec::new();
     io::stdin()
@@ -523,8 +527,8 @@ fn interrupted_coordinator_reopens_one_intent_after_its_writer_stops() -> Check<
         )?;
         let custody = head(&takeover)?;
         require(
-            custody.revision == intent.revision + 1,
-            "claim was not recorded exactly once",
+            custody.revision == intent.revision + 2,
+            "claim did not record one intent and one registration",
         )?;
         let lease = replacement.leases.held(active)?;
         require(

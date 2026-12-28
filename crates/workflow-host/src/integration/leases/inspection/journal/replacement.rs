@@ -44,6 +44,10 @@ fn same_scope(left: &Allocation, right: &Allocation) -> bool {
 }
 
 impl Replacement {
+    pub(super) fn pending(&self) -> bool {
+        self.completed.is_none()
+    }
+
     pub(super) fn has_unknown_pending_slot(&self) -> bool {
         self.planned_tree.is_none() && self.completed.is_none()
     }
@@ -116,18 +120,23 @@ impl Replacement {
 }
 
 fn no_registered_overlap(state: &State, ticket: &Ticket, old: &Allocation) -> bool {
-    state.rows.iter().all(|row| {
-        let allocation = &row.snapshot.allocation;
-        row.ticket == *ticket
-            || (row.finding == Some(Finding::CleanStopped)
-                && state
-                    .replacements
-                    .get(&row.ticket.tree)
-                    .is_none_or(|r| r.completed.is_some()))
-            || (allocation.job != old.job
-                && allocation.branch != old.branch
-                && allocation.parts & old.parts == 0)
-    })
+    state
+        .meta
+        .pending
+        .iter()
+        .all(|intent| !intent.overlaps(old.job, &old.branch, old.parts))
+        && state.rows.iter().all(|row| {
+            let allocation = &row.snapshot.allocation;
+            row.ticket == *ticket
+                || (row.finding == Some(Finding::CleanStopped)
+                    && state
+                        .replacements
+                        .get(&row.ticket.tree)
+                        .is_none_or(|r| r.completed.is_some()))
+                || (allocation.job != old.job
+                    && allocation.branch != old.branch
+                    && allocation.parts & old.parts == 0)
+        })
 }
 
 impl Journal {
@@ -265,9 +274,12 @@ impl Journal {
             if row.snapshot != snapshot
                 || row.finding != Some(Finding::CleanStopped)
                 || state.replacements.contains_key(&ticket.tree)
-                || state.rows.len() >= MAX_TREES
+                || state.tree_count() >= MAX_TREES
                 || planned_tree <= old.tree
                 || generation < state.meta.generation
+                || state.meta.pending.iter().any(|intent| {
+                    intent.generation == generation && intent.fence > lab.leases.next_fence
+                })
                 || state.rows.iter().any(|entry| {
                     let allocation = &entry.snapshot.allocation;
                     allocation.generation == generation && allocation.fence > lab.leases.next_fence

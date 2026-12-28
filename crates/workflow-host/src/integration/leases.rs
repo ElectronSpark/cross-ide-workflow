@@ -108,7 +108,7 @@ impl<'a> Lab<'a> {
         self.claim_checked(claim, None)
     }
 
-    fn claim_checked(&mut self, claim: Claim<'_>, tree: Option<usize>) -> Check<Holder> {
+    fn preflight_claim(&self, claim: &Claim<'_>) -> Check<u64> {
         require(
             claim.job != 0
                 && claim.owner != 0
@@ -141,11 +141,14 @@ impl<'a> Lab<'a> {
                 .all(|lease| lease.branch != claim.branch && lease.parts.is_disjoint(&claim.parts)),
             "lease overlap",
         )?;
-        let fence = self
-            .leases
+        self.leases
             .next_fence
             .checked_add(1)
-            .ok_or("fence exhausted")?;
+            .ok_or("fence exhausted".into())
+    }
+
+    fn claim_checked(&mut self, claim: Claim<'_>, tree: Option<usize>) -> Check<Holder> {
+        let fence = self.preflight_claim(&claim)?;
         let tree = match tree {
             Some(tree) => tree,
             None => self.repo.next_checkout_number()?,

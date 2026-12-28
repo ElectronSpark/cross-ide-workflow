@@ -3,6 +3,7 @@ use super::*;
 
 const MAIN: &str = "refs/heads/main";
 const INDEPENDENT: &str = "refs/heads/claim-child";
+const LATER: &str = "refs/heads/claim-later";
 const WRITTEN: &[u8] = b"retained child checkout\n";
 const LIST: &[&str] = &["worktree", "list", "--porcelain", "-z"];
 const REFS: &[&str] = &[
@@ -15,6 +16,20 @@ const REFS: &[&str] = &[
 struct Packet {
     challenge: String,
     anchor: Anchor,
+    stage: String,
+}
+
+thread_local! {
+    static STAGE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn checkpoint(stage: &str, generation: u64) {
+    if STAGE.with(|selected| selected.get() == Some(stage)) {
+        if announce(format_args!("{stage}:{generation}")).is_ok() {
+            thread::sleep(Duration::from_secs(45));
+        }
+        std::process::exit(1);
+    }
 }
 
 fn independent(base: &str) -> Claim<'_> {
@@ -46,7 +61,15 @@ pub(super) fn run_child(root: &Path) -> Check<()> {
     let journal = Journal::open(&repo, &packet.anchor)?;
     let base = repo.oid(INDEPENDENT)?;
     let mut lab = Lab::new(&mut repo)?;
+    let stage = match packet.stage.as_str() {
+        "intent" => Some("intent"),
+        "checkout" => Some("checkout"),
+        "written" => None,
+        _ => return Err("unknown claim crash stage".into()),
+    };
+    STAGE.with(|selected| selected.set(stage));
     let holder = journal.claim_new(&mut lab, independent(&base))?;
+    require(stage.is_none(), "claim missed its selected crash point")?;
     let before = lab.repo.blob(&base, "right")?;
     let commit = lab.write(
         holder,
@@ -71,10 +94,15 @@ fn index(root: &Path, tree: &str) -> Check<Vec<u8>> {
 
 #[test]
 fn interrupted_claim_recovers_a_review_ticket_without_write_authority() -> Check<()> {
+    claim_crash("written")
+}
+
+fn claim_crash(stage: &str) -> Check<()> {
     let mut repo = Repository::new(MAIN)?;
     let root = repo.fixture_root().to_path_buf();
     let base = repo.oid(MAIN)?;
     repo.run(&["update-ref", INDEPENDENT, &base, ""])?;
+    repo.run(&["update-ref", LATER, &base, ""])?;
     let (journal, anchor) = Journal::create(&repo)?;
     let mut lab = Lab::new(&mut repo)?;
     let initial = journal.claim_new(
@@ -99,22 +127,77 @@ fn interrupted_claim_recovers_a_review_ticket_without_write_authority() -> Check
     let packet = Packet {
         challenge: parent_challenge(&root)?,
         anchor: anchor.clone(),
+        stage: stage.into(),
     };
     let mut child = FixtureChild::spawn(&root, "claim", Stdio::piped())?;
     let mut input = child.0.stdin.take().ok_or("missing fixture claim pipe")?;
     serde_json::to_writer(&mut input, &packet).map_err(|_| "cannot send fixture claim packet")?;
     drop(input);
-    let generation: u64 = child
-        .ready()?
-        .parse()
-        .map_err(|_| "invalid claim generation")?;
+    let signal = child.ready()?;
+    let generation: u64 = if stage == "written" {
+        signal.as_str()
+    } else {
+        let (point, value) = signal.split_once(':').ok_or("missing claim crash point")?;
+        assert_eq!(point, stage);
+        value
+    }
+    .parse()
+    .map_err(|_| "invalid claim generation")?;
     assert!(generation > initial.generation);
     assert!(Journal::open(&repo, &anchor).is_err());
     child.interrupt()?;
 
     let journal = Journal::open(&repo, &anchor)?;
     let stable = head(&journal)?;
-    assert_eq!(stable.revision, waterline.revision + 1);
+    assert_eq!(
+        stable.revision,
+        waterline.revision + if stage == "written" { 2 } else { 1 }
+    );
+    if stage != "written" {
+        let child_tree = root.join("tree-2");
+        let has_tree = stage == "checkout";
+        assert_eq!(child_tree.try_exists().map_err(io_error)?, has_tree);
+        let registration = repo.run(LIST)?;
+        let checkout = has_tree.then(|| index(&root, "tree-2")).transpose()?;
+        if has_tree {
+            repo.unchanged(&child_tree, &base)?;
+        }
+        let proposal = independent(&base);
+        assert!(journal.registered_ticket(generation, &proposal).is_err());
+        let mut later = Lab::new(&mut repo)?;
+        for (job, branch) in [(5, LATER), (7, INDEPENDENT)] {
+            let mut duplicate = independent(&base);
+            duplicate.job = job;
+            duplicate.branch = branch;
+            assert!(journal.claim_new(&mut later, duplicate).is_err());
+        }
+        assert!(later.leases.rows.is_empty());
+        assert_eq!(later.repo.next_checkout_number()?, cursor);
+        assert_eq!(head(&journal)?, stable);
+        assert_eq!(later.repo.run(LIST)?, registration);
+        assert_eq!(later.repo.run(REFS)?, original_refs);
+        assert_eq!(index(&root, "tree-1")?, first_index);
+        assert_eq!(
+            fs::read(root.join("tree-1/left")).map_err(io_error)?,
+            first_bytes
+        );
+        if let Some(saved) = checkout {
+            assert_eq!(index(&root, "tree-2")?, saved);
+            later.repo.unchanged(&child_tree, &base)?;
+        } else {
+            assert!(!child_tree.try_exists().map_err(io_error)?);
+        }
+        let mut disjoint = independent(&base);
+        disjoint.job = 7;
+        disjoint.branch = LATER;
+        disjoint.parts = [Part::Left].into();
+        let unrelated = journal.claim_new(&mut later, disjoint)?;
+        assert_eq!(later.leases.held(unrelated)?.dir, root.join("tree-3"));
+        assert_eq!(head(&journal)?.revision, stable.revision + 2);
+        assert_eq!(child_tree.try_exists().map_err(io_error)?, has_tree);
+        assert!(journal.registered_ticket(generation, &proposal).is_err());
+        return Ok(());
+    }
     let child_tree = root.join("tree-2");
     let child_index = index(&root, "tree-2")?;
     let registration = repo.run(LIST)?;
@@ -176,4 +259,14 @@ fn interrupted_claim_recovers_a_review_ticket_without_write_authority() -> Check
     assert_eq!(later.repo.next_checkout_number()?, cursor);
     assert_eq!(head(&journal)?, begun);
     Ok(())
+}
+
+#[test]
+fn pending_claim_survives_interruption_before_checkout() -> Check<()> {
+    claim_crash("intent")
+}
+
+#[test]
+fn pending_claim_preserves_checkout_after_interruption() -> Check<()> {
+    claim_crash("checkout")
 }

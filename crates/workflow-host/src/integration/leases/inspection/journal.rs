@@ -13,9 +13,11 @@ use std::time::Instant;
 use workflow_application::{Error, Ledger, Tx};
 use workflow_store::SqliteLedger;
 
+mod pending;
 #[cfg(test)]
 mod process;
 mod replacement;
+use pending::Pending;
 pub(in crate::integration::leases) use replacement::{ReplacementSite, ReplacementStatus};
 
 const PROJECT: &str = "private-s717";
@@ -53,6 +55,8 @@ pub(in crate::integration::leases) enum Outcome {
 struct Meta {
     anchor: Anchor,
     generation: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending: Vec<Pending>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,7 +205,7 @@ impl State {
             return Err(Error::InvalidData);
         }
         let stored = tx.scan(ROWS, None, MAX_TREES + 1)?;
-        if stored.len() > MAX_TREES {
+        if stored.len().saturating_add(meta.pending.len()) > MAX_TREES {
             return Err(Error::InvalidData);
         }
         let mut rows = Vec::with_capacity(stored.len());
@@ -233,18 +237,63 @@ impl State {
             rows.push(row);
         }
         let replacements = replacement::Replacement::load(tx, &rows, &mut highest)?;
-        if highest != meta.generation {
-            return Err(Error::InvalidData);
-        }
-        Ok(Self {
+        let state = Self {
             meta,
             rows,
             replacements,
-        })
+        };
+        for (index, intent) in state.meta.pending.iter().enumerate() {
+            if !intent.valid()
+                || intent.generation > state.meta.generation
+                || state.has_review_generation(intent.generation)
+                || state.meta.pending[..index].iter().any(|earlier| {
+                    earlier.tree == intent.tree
+                        || earlier.overlaps(intent.job, &intent.branch, intent.parts)
+                        || (earlier.generation == intent.generation
+                            && earlier.fence == intent.fence)
+                })
+                || state.rows.iter().any(|row| {
+                    let allocation = &row.snapshot.allocation;
+                    allocation.tree == intent.tree
+                        || allocation.job == intent.job
+                        || allocation.branch == intent.branch
+                        || (allocation.generation == intent.generation
+                            && allocation.fence == intent.fence)
+                        || (state.replacements.contains_key(&row.ticket.tree)
+                            && intent.overlaps(
+                                allocation.job,
+                                &allocation.branch,
+                                allocation.parts,
+                            ))
+                })
+                || state
+                    .replacements
+                    .values()
+                    .any(|other| other.planned_tree == Some(intent.tree))
+            {
+                return Err(Error::InvalidData);
+            }
+            highest = highest.max(intent.generation);
+        }
+        if highest != state.meta.generation {
+            return Err(Error::InvalidData);
+        }
+        Ok(state)
+    }
+
+    fn tree_count(&self) -> usize {
+        self.rows.len()
+            + self.meta.pending.len()
+            + self
+                .replacements
+                .values()
+                .filter(|intent| intent.pending())
+                .count()
     }
 
     fn slot_taken(&self, tree: usize) -> bool {
         self.rows.iter().any(|row| row.ticket.tree == tree)
+            || self.meta.pending.iter().any(|intent| intent.tree == tree)
             || self
                 .replacements
                 .values()
@@ -280,8 +329,12 @@ impl State {
         branch: &str,
         parts: u8,
     ) -> Result<(), Error> {
-        if self.rows.len() >= MAX_TREES
+        if self.tree_count() >= MAX_TREES
             || generation < self.meta.generation
+            || self.meta.pending.iter().any(|intent| {
+                intent.overlaps(job, branch, parts)
+                    || (intent.generation == generation && intent.fence >= fence)
+            })
             || self.has_review_generation(generation)
         {
             return Err(Error::InvalidData);
@@ -313,9 +366,15 @@ impl State {
             }
             return Ok(ticket);
         }
-        if self.rows.len() == MAX_TREES
+        let allocation = &snapshot.allocation;
+        if self.tree_count() >= MAX_TREES
             || self.slot_taken(ticket.tree)
-            || self.has_review_generation(snapshot.allocation.generation)
+            || self.has_review_generation(allocation.generation)
+            || self.meta.pending.iter().any(|intent| {
+                intent.overlaps(allocation.job, &allocation.branch, allocation.parts)
+                    || (intent.generation == allocation.generation
+                        && intent.fence == allocation.fence)
+            })
         {
             return Err(Error::InvalidData);
         }
@@ -361,6 +420,7 @@ impl Journal {
                 let meta = Meta {
                     anchor: anchor.clone(),
                     generation: 0,
+                    pending: vec![],
                 };
                 tx.put("office", META, encode(&meta)?)?;
                 Ok(anchor)
@@ -425,35 +485,50 @@ impl Journal {
             root_id(lab.repo.fixture_root())? == self.anchor.root,
             "lease journal fixture changed",
         )?;
-        require(
-            !lab.leases.stopped && Instant::now() < claim.until,
-            "invalid lease",
-        )?;
-        require(recorded_branch(claim.branch), "invalid branch")?;
+        let fence = lab.preflight_claim(&claim)?;
         let generation = lab.leases.generation;
-        let fence = lab
-            .leases
-            .next_fence
-            .checked_add(1)
-            .ok_or("fence exhausted")?;
-        let parts = requested_parts(&claim);
         let first = lab.repo.next_checkout_number()?;
-        let tree = self.transact(|_, state| {
-            state.check_claim(generation, fence, claim.job, claim.branch, parts)?;
-            state.next_available(first)
+        let pending = self.transact(|tx, mut state| {
+            let tree = state.next_available(first)?;
+            let intent = Pending::new(tree, generation, fence, &claim);
+            if !intent.valid() {
+                return Err(Error::InvalidData);
+            }
+            state.check_claim(generation, fence, claim.job, claim.branch, intent.parts)?;
+            state.meta.pending.push(intent.clone());
+            state.meta.generation = generation;
+            tx.put("office", META, encode(&state.meta)?)?;
+            Ok(intent)
         })?;
-        let holder = lab.claim_checked(claim, Some(tree))?;
+        #[cfg(all(test, any(unix, windows)))]
+        process::claim_checkpoint("intent", generation);
+        require(
+            lab.repo.next_checkout_number()? == first,
+            "ordinary checkout number changed",
+        )?;
+        let holder = match lab.claim_checked(claim, Some(pending.tree)) {
+            Ok(holder) => holder,
+            Err(error) => {
+                lab.leases.next_fence = lab.leases.next_fence.max(fence);
+                return Err(error);
+            }
+        };
+        #[cfg(all(test, any(unix, windows)))]
+        process::claim_checkpoint("checkout", generation);
         let custody = (|| {
             let snapshot = super::freeze(lab, holder)?;
             let allocation = &snapshot.allocation;
             self.transact(|tx, mut state| {
-                if allocation.tree != tree
-                    || allocation.generation != generation
-                    || allocation.fence != fence
-                    || state.next_available(first)? != tree
-                {
+                let position = state
+                    .meta
+                    .pending
+                    .iter()
+                    .position(|intent| intent == &pending)
+                    .ok_or(Error::InvalidData)?;
+                if !pending.binds(allocation) {
                     return Err(Error::InvalidData);
                 }
+                state.meta.pending.remove(position);
                 state.check_claim(
                     generation,
                     fence,
@@ -512,6 +587,12 @@ impl Journal {
             "invalid registered lease lookup",
         )?;
         self.transact(|_, state| {
+            if state.meta.pending.iter().any(|intent| {
+                intent.generation == generation
+                    && (intent.job == claim.job || intent.branch == claim.branch)
+            }) {
+                return Err(Error::InvalidData);
+            }
             let mut matches = state.rows.into_iter().filter(|row| {
                 let allocation = &row.snapshot.allocation;
                 allocation.generation == generation
@@ -860,7 +941,7 @@ mod tests {
             .claim_new(&mut lab, claim(1, branch, Part::Left))
             .unwrap();
         let locked = journal.db.head().unwrap();
-        assert_eq!(locked.revision, start.revision + 1);
+        assert_eq!(locked.revision, start.revision + 2);
         let snapshot = freeze(&lab, first).unwrap();
         assert_eq!(
             journal.register(&snapshot).unwrap(),
@@ -873,7 +954,7 @@ mod tests {
             .unwrap();
         assert_eq!(first.generation, second.generation);
         let committed = journal.db.head().unwrap();
-        assert_eq!(committed.revision, locked.revision + 1);
+        assert_eq!(committed.revision, locked.revision + 2);
         drop(lab);
         drop(journal);
 
@@ -1048,5 +1129,127 @@ mod tests {
         let mut new = Lab::new(old.repo).unwrap();
         assert_eq!(inspect(&new, &s, &second_stop), Finding::Retain);
         assert!(new.leases.held(first).is_err());
+    }
+
+    #[test]
+    fn pending_checkout_blocks_overlaps_and_allows_an_independent_new_generation() {
+        let branch = "refs/heads/main";
+        let other = "refs/heads/independent";
+        let mut repo = Repository::new(branch).unwrap();
+        let base = repo.oid(branch).unwrap();
+        repo.run(&["update-ref", other, &base, ""]).unwrap();
+        let (journal, anchor) = Journal::create(&repo).unwrap();
+        let mut lab = Lab::new(&mut repo).unwrap();
+        let claim = |job, branch, part| Claim {
+            job,
+            owner: 2,
+            branch,
+            base: &base,
+            parts: [part].into(),
+            until: Instant::now() + Duration::from_secs(120),
+        };
+        let generation = lab.leases.generation;
+        let intent = Pending::new(1, generation, 1, &claim(1, branch, Part::Left));
+        journal
+            .transact(|tx, mut state| {
+                state.meta.generation = generation;
+                state.meta.pending.push(intent.clone());
+                tx.put("office", META, encode(&state.meta)?)
+            })
+            .unwrap();
+        let reserved = journal.db.head().unwrap();
+        let list = ["worktree", "list", "--porcelain"];
+        let original = lab.repo.run(&list).unwrap();
+        let lookup = claim(1, branch, Part::Left);
+        assert!(journal.registered_ticket(generation, &lookup).is_err());
+        assert!(
+            journal
+                .claim_new(&mut lab, claim(2, other, Part::Right))
+                .is_err()
+        );
+        assert_eq!(journal.db.head().unwrap(), reserved);
+        drop(lab);
+        drop(journal);
+
+        let journal = Journal::open(&repo, &anchor).unwrap();
+        let mut lab = Lab::new(&mut repo).unwrap();
+        for candidate in [
+            claim(1, other, Part::Right),
+            claim(2, branch, Part::Right),
+            claim(2, other, Part::Left),
+        ] {
+            assert!(journal.claim_new(&mut lab, candidate).is_err());
+        }
+        assert_eq!(lab.repo.run(&list).unwrap(), original);
+        assert_eq!(journal.db.head().unwrap(), reserved);
+        assert!(lab.leases.rows.is_empty());
+        let next = journal
+            .claim_new(&mut lab, claim(2, other, Part::Right))
+            .unwrap();
+        assert_eq!(
+            lab.leases.rows[&next.fence].dir,
+            lab.repo.fixture_root().join("tree-2")
+        );
+        assert_eq!(journal.db.head().unwrap().revision, reserved.revision + 2);
+        assert!(journal.registered_ticket(generation, &lookup).is_err());
+        assert!(
+            journal
+                .transact(|_, state| Ok(state.meta.pending == vec![intent]))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn pending_checkout_load_rejects_duplicate_and_invalid_intents() {
+        let branch = "refs/heads/main";
+        let repo = Repository::new(branch).unwrap();
+        let base = repo.oid(branch).unwrap();
+        let (journal, anchor) = Journal::create(&repo).unwrap();
+        let before = journal.db.head().unwrap();
+        let intent = Pending::new(
+            1,
+            1,
+            1,
+            &Claim {
+                job: 1,
+                owner: 2,
+                branch,
+                base: &base,
+                parts: [Part::Left].into(),
+                until: Instant::now() + Duration::from_secs(120),
+            },
+        );
+        for invalid in [
+            vec![intent.clone(), intent.clone()],
+            vec![Pending {
+                owner: 0,
+                ..intent.clone()
+            }],
+            vec![Pending {
+                generation: 2,
+                ..intent.clone()
+            }],
+            vec![
+                intent.clone(),
+                Pending {
+                    tree: 2,
+                    job: 2,
+                    branch: "refs/heads/disjoint".into(),
+                    parts: 2,
+                    ..intent.clone()
+                },
+            ],
+        ] {
+            let result: Result<(), Error> = journal.db.transact(|tx| {
+                let mut state = State::load(tx, &anchor)?;
+                state.meta.generation = 1;
+                state.meta.pending = invalid;
+                tx.put("office", META, encode(&state.meta)?)?;
+                assert!(State::load(tx, &anchor).is_err());
+                Err(Error::InvalidData)
+            });
+            assert!(result.is_err());
+            assert_eq!(journal.db.head().unwrap(), before);
+        }
     }
 }

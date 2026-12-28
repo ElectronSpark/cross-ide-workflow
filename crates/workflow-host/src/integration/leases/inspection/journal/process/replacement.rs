@@ -92,7 +92,7 @@ fn crash_at(point: &str, has_tree: bool, recorded: bool) -> Check<()> {
     let before_claim = head(&journal)?;
     let holder = journal.claim_new(&mut old, claim(1, 2, ORIGINAL, &base, Part::Left))?;
     let claimed = head(&journal)?;
-    assert_eq!(claimed.revision, before_claim.revision + 1);
+    assert_eq!(claimed.revision, before_claim.revision + 2);
     let snapshot = freeze(&old, holder)?;
     let ticket = journal.register(&snapshot)?;
     assert_eq!(head(&journal)?, claimed);
@@ -266,7 +266,7 @@ fn crash_at(point: &str, has_tree: bool, recorded: bool) -> Check<()> {
     assert_eq!(current.repo.next_checkout_number()?, 2);
     let other = journal.claim_new(&mut current, claim(8, 9, OTHER, &base, Part::Right))?;
     let custody = head(&journal)?;
-    assert_eq!(custody.revision, stable.revision + 1);
+    assert_eq!(custody.revision, stable.revision + 2);
     let other_snapshot = freeze(&current, other)?;
     let other_ticket = journal.register(&other_snapshot)?;
     assert_eq!(other_ticket.tree, 3);
