@@ -665,6 +665,7 @@ fn handle(
                 | "sprint"
                 | "defects"
                 | "retrieval"
+                | "escalations"
                 | "command_center"
                 | "resource_center"
         )
@@ -712,6 +713,8 @@ fn handle(
         defects::check_call(bytes)?;
     } else if cmd.area == "retrieval" {
         retrieval::check_call(bytes)?;
+    } else if cmd.area == "escalations" {
+        escalation::decision::check_call(bytes)?;
     }
     let key = format!("{actor}-{}", cmd.request);
     let digest = format!(
@@ -767,6 +770,7 @@ fn handle(
                 "sprint" => sprint::apply(tx, &s, &cmd.body, actor, &cmd.request)?,
                 "defects" => defects::apply(tx, &s, &cmd.body, actor, &cmd.request)?,
                 "retrieval" => retrieval::apply(tx, &s, &cmd.body, actor, epoch, &cmd.request)?,
+                "escalations" => escalation::decision::apply(tx, &mut s, epoch, &cmd.body)?,
                 "board" if delivery => delivery::apply(tx, &s, &cmd.body)?,
                 "board" if cmd.body["op"] == "close" => close(tx, &mut s, &cmd.body)?,
                 "board" => board(&mut s, &cmd.body),
@@ -789,7 +793,12 @@ fn handle(
         if reply.as_ref().is_ok_and(|value| {
             !matches!(
                 cmd.area.as_str(),
-                "design" | "command_center" | "resource_center" | "portfolio" | "integration"
+                "design"
+                    | "command_center"
+                    | "resource_center"
+                    | "portfolio"
+                    | "integration"
+                    | "escalations"
             ) || value["unchanged"] != true
         }) {
             if !matches!(
@@ -808,6 +817,7 @@ fn handle(
                     | "defects"
                     | "retrieval"
                     | "planning"
+                    | "escalations"
             ) {
                 // Advance the existing reader floor only with the first durable loss.
                 // Office::put retires the untagged serial in this transaction.
