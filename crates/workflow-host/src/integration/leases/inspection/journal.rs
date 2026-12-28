@@ -109,6 +109,7 @@ pub(in crate::integration::leases) struct Journal {
     directory_id: DirectoryIdentity,
     identity_file_id: Option<DirectoryIdentity>,
     cold_prepared: Option<Vec<Pending>>,
+    cold_replacements: BTreeMap<usize, replacement::Replacement>,
 }
 
 fn identity_file_id(directory: &Path) -> super::Check<Option<DirectoryIdentity>> {
@@ -513,6 +514,7 @@ impl Journal {
                 directory_id: directory_identity(&directory)?,
                 identity_file_id: identity_file_id(&directory)?,
                 cold_prepared: None,
+                cold_replacements: BTreeMap::new(),
                 directory,
             },
             anchor,
@@ -541,9 +543,10 @@ impl Journal {
             directory_id: directory_identity(&dir)?,
             identity_file_id: identity_file_id(&dir)?,
             cold_prepared: None,
+            cold_replacements: BTreeMap::new(),
             directory: dir,
         };
-        let (highest, prepared) = journal.transact(|_, state| {
+        let (highest, prepared, replacements) = journal.transact(|_, state| {
             Ok((
                 state.meta.generation,
                 state
@@ -552,9 +555,15 @@ impl Journal {
                     .into_iter()
                     .filter(|row| row.prepared)
                     .collect(),
+                state
+                    .replacements
+                    .into_iter()
+                    .filter(|(_, row)| row.resumable())
+                    .collect(),
             ))
         })?;
         journal.cold_prepared = Some(prepared);
+        journal.cold_replacements = replacements;
         GENERATION.fetch_max(highest, Ordering::Relaxed);
         Ok(journal)
     }

@@ -464,7 +464,19 @@ pub(super) fn exercise(repo: &mut Repository, branch: &str) -> Check<()> {
         journal.replacement_prepared(&ticket, 1)?.is_none(),
         "unclaimed replacement exposed a pending phase",
     )?;
+    require(
+        journal
+            .resume_prepared_replacement(&mut next_lab, &ticket, 1, &renewed_stopped, replacement())
+            .is_err(),
+        "unclaimed replacement was allowed to resume",
+    )?;
     let next = journal.replace_once(&mut next_lab, &ticket, 1, &renewed_stopped, replacement())?;
+    require(
+        journal
+            .resume_prepared_replacement(&mut next_lab, &ticket, 1, &renewed_stopped, replacement())
+            .is_err(),
+        "recorded replacement was allowed to resume",
+    )?;
     require(
         journal.replacement_prepared(&ticket, 1)?.is_none(),
         "recorded replacement exposed a pending phase",

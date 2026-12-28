@@ -79,7 +79,7 @@ fn original_index(root: &Path, tree: &str) -> Check<Vec<u8>> {
     .map_err(io_error)
 }
 
-fn crash_at(point: &str) -> Check<()> {
+fn crash_at(point: &str, resume: bool) -> Check<()> {
     let (has_tree, recorded, revision_delta, prepared) = match point {
         "intent" => (false, false, 1, Some(true)),
         "launch" => (false, false, 2, Some(false)),
@@ -244,6 +244,14 @@ fn crash_at(point: &str) -> Check<()> {
         current.leases.next_fence,
         current.leases.stopped,
     );
+    let successor = || claim(1, 42, ORIGINAL, &base, Part::Left);
+    if point != "intent" {
+        assert!(
+            journal
+                .resume_prepared_replacement(&mut current, &ticket, REQUEST, &stop, successor())
+                .is_err()
+        );
+    }
     assert!(
         current
             .claim(claim(1, 3, ORIGINAL, &base, Part::Left))
@@ -278,6 +286,136 @@ fn crash_at(point: &str) -> Check<()> {
         lease_before
     );
     assert!(current.leases.rows.is_empty());
+
+    if resume {
+        assert_eq!(prepared, Some(true));
+        let unchanged = |lab: &Lab<'_>| -> Check<()> {
+            assert_eq!(head(&journal)?, stable);
+            assert_eq!(journal.replacement_prepared(&ticket, REQUEST)?, Some(true));
+            assert_eq!(worktrees(lab.repo)?, crashed_registration);
+            assert_eq!(refs(lab.repo)?, original_refs);
+            assert_eq!(lab.leases.next_fence, lease_before.1);
+            assert!(lab.leases.rows.is_empty());
+            Ok(())
+        };
+        for (request, candidate) in [
+            (REQUEST + 1, successor()),
+            (REQUEST, claim(1, 43, ORIGINAL, &base, Part::Left)),
+            (
+                REQUEST,
+                Claim {
+                    until: Instant::now(),
+                    ..successor()
+                },
+            ),
+        ] {
+            assert!(
+                journal
+                    .resume_prepared_replacement(&mut current, &ticket, request, &stop, candidate)
+                    .is_err()
+            );
+            unchanged(&current)?;
+            assert!(!child_tree.exists());
+        }
+        current.leases.stopped = true;
+        assert!(
+            journal
+                .resume_prepared_replacement(&mut current, &ticket, REQUEST, &stop, successor())
+                .is_err()
+        );
+        unchanged(&current)?;
+        assert!(current.leases.stopped && !child_tree.exists());
+        current.leases.stopped = false;
+
+        fs::write(&child_tree, b"retain slot obstruction").map_err(io_error)?;
+        assert!(
+            journal
+                .resume_prepared_replacement(&mut current, &ticket, REQUEST, &stop, successor())
+                .is_err()
+        );
+        unchanged(&current)?;
+        assert_eq!(
+            fs::read(&child_tree).map_err(io_error)?,
+            b"retain slot obstruction"
+        );
+        fs::remove_file(&child_tree).map_err(io_error)?;
+
+        let draft = original.join("resume-draft");
+        fs::write(&draft, b"retain changed original").map_err(io_error)?;
+        assert!(
+            journal
+                .resume_prepared_replacement(&mut current, &ticket, REQUEST, &stop, successor())
+                .is_err()
+        );
+        unchanged(&current)?;
+        assert_eq!(
+            fs::read(&draft).map_err(io_error)?,
+            b"retain changed original"
+        );
+        assert!(!child_tree.exists());
+        fs::remove_file(&draft).map_err(io_error)?;
+
+        assert_eq!(current.repo.next_checkout_number()?, 2);
+        let active = journal.resume_prepared_replacement(
+            &mut current,
+            &ticket,
+            REQUEST,
+            &stop,
+            successor(),
+        )?;
+        let completed = head(&journal)?;
+        assert_eq!(completed.revision, stable.revision + 2);
+        let ReplacementStatus::Recorded(receipt) = journal.replacement_status(&ticket, REQUEST)?
+        else {
+            panic!("resumed replacement has no durable receipt");
+        };
+        assert_eq!(receipt.tree, 2);
+        assert_ne!(receipt, ticket);
+        assert_eq!(journal.replacement_prepared(&ticket, REQUEST)?, None);
+        assert_eq!(journal.register(&freeze(&current, active)?)?, receipt);
+        assert_eq!(journal.register(&snapshot)?, ticket);
+        assert_eq!(current.leases.held(active)?.dir, child_tree);
+        assert_eq!(current.repo.next_checkout_number()?, 3);
+        let edit = || Edit {
+            part: Part::Left,
+            before: original_bytes.clone(),
+            after: b"9\n".to_vec(),
+        };
+        assert!(current.write(holder, 1, edit()).is_err());
+        let new_head = current.write(active, 1, edit())?;
+        assert_eq!(current.repo.blob(&new_head, "left")?, b"9\n");
+        added_worktree(
+            &original_registration,
+            worktrees(current.repo)?,
+            &child_tree,
+            &new_head,
+        )?;
+        current.repo.unchanged(&original, &base)?;
+        assert_eq!(original_index(&root, "tree-1")?, original_index_bytes);
+        assert_eq!(refs(current.repo)?, original_refs);
+        assert_eq!(head(&journal)?, completed);
+        let trees = worktrees(current.repo)?;
+        drop(current);
+        drop(journal);
+
+        let journal = Journal::open(&repo, &anchor)?;
+        let mut cold = Lab::new(&mut repo)?;
+        assert_eq!(
+            journal.replacement_status(&ticket, REQUEST)?,
+            ReplacementStatus::Recorded(receipt)
+        );
+        assert!(
+            journal
+                .resume_prepared_replacement(&mut cold, &ticket, REQUEST, &stop, successor())
+                .is_err()
+        );
+        assert!(journal.claim_new(&mut cold, successor()).is_err());
+        assert!(cold.write(active, 1, edit()).is_err());
+        assert!(cold.leases.rows.is_empty());
+        assert_eq!(head(&journal)?, completed);
+        assert_eq!(worktrees(cold.repo)?, trees);
+        return Ok(());
+    }
 
     assert_eq!(current.repo.next_checkout_number()?, 2);
     let other = journal.claim_new(&mut current, other_claim())?;
@@ -367,20 +505,25 @@ fn crash_at(point: &str) -> Check<()> {
 
 #[test]
 fn replacement_intent_survives_process_exit_without_a_tree() -> Check<()> {
-    crash_at("intent")
+    crash_at("intent", false)
+}
+
+#[test]
+fn cold_prepared_replacement_resumes_once_on_the_original_reserved_slot() -> Check<()> {
+    crash_at("intent", true)
 }
 
 #[test]
 fn replacement_launch_survives_process_exit_before_creating_a_tree() -> Check<()> {
-    crash_at("launch")
+    crash_at("launch", false)
 }
 
 #[test]
 fn replacement_tree_survives_process_exit_without_a_receipt() -> Check<()> {
-    crash_at("tree")
+    crash_at("tree", false)
 }
 
 #[test]
 fn replacement_receipt_survives_process_exit_before_return() -> Check<()> {
-    crash_at("recorded")
+    crash_at("recorded", false)
 }

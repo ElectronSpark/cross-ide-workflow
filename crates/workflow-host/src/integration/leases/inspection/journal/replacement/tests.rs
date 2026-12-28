@@ -499,6 +499,11 @@ fn checkout_failure_leaves_one_intent_and_cannot_reissue_after_reopen() {
     let mut legacy_lab = Lab::new(&mut repo).unwrap();
     assert!(
         journal
+            .resume_prepared_replacement(&mut legacy_lab, &ticket, 101, &stopped, followup())
+            .is_err()
+    );
+    assert!(
+        journal
             .claim_new(&mut legacy_lab, claim(21, 22, OTHER, &base, Part::Right))
             .is_err()
     );
@@ -540,6 +545,286 @@ fn checkout_failure_leaves_one_intent_and_cannot_reissue_after_reopen() {
     assert_eq!(
         fs::read(obstruction.join("keep")).unwrap(),
         b"fixture obstruction"
+    );
+}
+
+#[test]
+fn replacement_resume_rejects_non_cold_inputs_and_changed_original() {
+    use super::super::save_meta;
+
+    let mut repo = Repository::new(MAIN).unwrap();
+    let base = repo.oid(MAIN).unwrap();
+    repo.run(&["update-ref", OTHER, &base, ""]).unwrap();
+    let mut old = Lab::new(&mut repo).unwrap();
+    let (journal, anchor) = Journal::create(old.repo).unwrap();
+    let (holder, _, ticket, original) =
+        prepare(&mut old, &journal, claim(11, 12, MAIN, &base, Part::Left));
+    let (other, _, other_ticket, _) =
+        prepare(&mut old, &journal, claim(21, 22, OTHER, &base, Part::Right));
+    let proof = review(&mut old, &journal, holder, &ticket, 101);
+    let reviewed = journal.begin(&ticket, 101).unwrap();
+    let _ = review(&mut old, &journal, other, &other_ticket, 102);
+    let other_review = journal.begin(&other_ticket, 102).unwrap();
+    assert!(other_review > reviewed);
+    drop(old);
+    let planned = repo.fixture_root().join("tree-3");
+    let proposal = || claim(11, 30, MAIN, &base, Part::Left);
+
+    // Seed the prepared record before any checkout attempt can consume tree 3.
+    let generation = Lab::new(&mut repo).unwrap().leases.generation;
+    assert!(generation > other_review);
+    let record = super::Replacement {
+        ticket: ticket.clone(),
+        review_request: 101,
+        job: 11,
+        owner: 30,
+        generation,
+        planned_tree: Some(3),
+        completed: None,
+        prepared: true,
+        resumed_from: None,
+    };
+    assert!(
+        !serde_json::to_value(&record)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("resumed_from")
+    );
+    journal
+        .transact(|tx, mut state| {
+            record.save(tx)?;
+            state.meta.generation = generation;
+            save_meta(tx, &state.meta)
+        })
+        .unwrap();
+
+    let mut not_cold = Lab::new(&mut repo).unwrap();
+    assert_eq!(not_cold.repo.next_checkout_number().unwrap(), 3);
+    let prepared = journal.db.head().unwrap();
+    assert_eq!(
+        journal.replacement_prepared(&ticket, 101).unwrap(),
+        Some(true)
+    );
+    assert!(
+        journal
+            .resume_prepared_replacement(&mut not_cold, &ticket, 101, &proof, proposal())
+            .is_err()
+    );
+    assert_eq!(journal.db.head().unwrap(), prepared);
+    assert!(!planned.exists());
+    drop(not_cold);
+    drop(journal);
+
+    let journal = Journal::open(&repo, &anchor).unwrap();
+    let mut cold = Lab::new(&mut repo).unwrap();
+    assert_eq!(cold.repo.next_checkout_number().unwrap(), 3);
+    let new_generation = cold.leases.generation;
+    let trees = registered(cold.repo);
+    let refs = cold.repo.run(&["for-each-ref"]).unwrap();
+    let stable = journal.db.head().unwrap();
+    let mut wrong_stop = serde_json::to_value(&proof).unwrap();
+    wrong_stop["head"] = "0".repeat(base.len()).into();
+    let wrong_stop: StopProof = serde_json::from_value(wrong_stop).unwrap();
+    assert!(
+        journal
+            .resume_prepared_replacement(&mut cold, &ticket, 101, &wrong_stop, proposal())
+            .is_err()
+    );
+    for changed in [
+        claim(99, 30, MAIN, &base, Part::Left),
+        claim(11, 31, MAIN, &base, Part::Left),
+        claim(11, 30, OTHER, &base, Part::Left),
+        claim(11, 30, MAIN, &base, Part::Right),
+    ] {
+        assert!(
+            journal
+                .resume_prepared_replacement(&mut cold, &ticket, 101, &proof, changed)
+                .is_err()
+        );
+    }
+    cold.leases.generation = record.generation;
+    assert!(
+        journal
+            .resume_prepared_replacement(&mut cold, &ticket, 101, &proof, proposal())
+            .is_err()
+    );
+    cold.leases.generation = new_generation;
+
+    fs::write(original.join("left"), b"retained edit").unwrap();
+    assert!(
+        journal
+            .resume_prepared_replacement(&mut cold, &ticket, 101, &proof, proposal())
+            .is_err()
+    );
+    assert_eq!(fs::read(original.join("left")).unwrap(), b"retained edit");
+    fs::write(original.join("left"), b"2\n").unwrap();
+    fs::create_dir(&planned).unwrap();
+    assert!(
+        journal
+            .resume_prepared_replacement(&mut cold, &ticket, 101, &proof, proposal())
+            .is_err()
+    );
+    assert!(planned.is_dir() && fs::read_dir(&planned).unwrap().next().is_none());
+    fs::remove_dir(&planned).unwrap();
+    assert_eq!(journal.db.head().unwrap(), stable);
+
+    let mut changed = record.clone();
+    changed.owner += 1;
+    journal.db.transact(|tx| changed.save(tx)).unwrap();
+    let changed_head = journal.db.head().unwrap();
+    assert!(
+        journal
+            .resume_prepared_replacement(
+                &mut cold,
+                &ticket,
+                101,
+                &proof,
+                claim(11, changed.owner, MAIN, &base, Part::Left),
+            )
+            .is_err()
+    );
+    assert_eq!(journal.db.head().unwrap(), changed_head);
+    assert_eq!(registered(cold.repo), trees);
+    assert_eq!(cold.repo.run(&["for-each-ref"]).unwrap(), refs);
+    assert_eq!(cold.repo.next_checkout_number().unwrap(), 3);
+    assert!(cold.leases.rows.is_empty() && !planned.exists());
+    cold.repo.unchanged(&original, &base).unwrap();
+
+    let legacy = super::Replacement {
+        ticket: other_ticket.clone(),
+        review_request: 102,
+        job: 21,
+        owner: 32,
+        generation: new_generation,
+        planned_tree: None,
+        completed: None,
+        prepared: false,
+        resumed_from: None,
+    };
+    journal
+        .transact(|tx, mut state| {
+            record.save(tx)?;
+            legacy.save(tx)?;
+            state.meta.generation = legacy.generation;
+            save_meta(tx, &state.meta)
+        })
+        .unwrap();
+    drop(cold);
+    drop(journal);
+
+    let journal = Journal::open(&repo, &anchor).unwrap();
+    let mut cold = Lab::new(&mut repo).unwrap();
+    assert_eq!(cold.repo.next_checkout_number().unwrap(), 3);
+    assert_eq!(
+        journal.replacement_prepared(&ticket, 101).unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        journal.replacement_status(&other_ticket, 102).unwrap(),
+        ReplacementStatus::Pending
+    );
+    assert_eq!(
+        journal.replacement_site(cold.repo, &ticket, 101).unwrap(),
+        ReplacementSite::Absent
+    );
+    let pending = journal.db.head().unwrap();
+    assert!(
+        journal
+            .resume_prepared_replacement(&mut cold, &ticket, 101, &proof, proposal())
+            .is_err()
+    );
+    assert_eq!(journal.db.head().unwrap(), pending);
+    assert_eq!(registered(cold.repo), trees);
+    assert_eq!(cold.repo.next_checkout_number().unwrap(), 3);
+    assert!(cold.leases.rows.is_empty() && !planned.exists());
+
+    let mut resumed = record.clone();
+    resumed.prepared = false;
+    resumed.resumed_from = Some(record.generation);
+    resumed.generation = cold.leases.generation;
+    journal
+        .transact(|tx, mut state| {
+            resumed.save(tx)?;
+            state.meta.generation = resumed.generation;
+            save_meta(tx, &state.meta)
+        })
+        .unwrap();
+    drop(cold);
+    drop(journal);
+    for inconsistent in [
+        super::Replacement {
+            resumed_from: Some(reviewed),
+            ..resumed.clone()
+        },
+        super::Replacement {
+            resumed_from: Some(other_review),
+            ..resumed.clone()
+        },
+        super::Replacement {
+            resumed_from: Some(resumed.generation),
+            ..resumed.clone()
+        },
+        super::Replacement {
+            planned_tree: None,
+            ..resumed.clone()
+        },
+        super::Replacement {
+            prepared: true,
+            ..resumed.clone()
+        },
+    ] {
+        let journal = Journal::open(&repo, &anchor).unwrap();
+        assert_eq!(
+            journal.replacement_status(&ticket, 101).unwrap(),
+            ReplacementStatus::Pending
+        );
+        assert_eq!(
+            journal.replacement_prepared(&ticket, 101).unwrap(),
+            Some(false)
+        );
+        journal.db.transact(|tx| inconsistent.save(tx)).unwrap();
+        let corrupt = journal.db.head().unwrap();
+        assert!(journal.replacement_prepared(&ticket, 101).is_err());
+        assert_eq!(journal.db.head().unwrap(), corrupt);
+        drop(journal);
+        assert!(Journal::open(&repo, &anchor).is_err());
+        let ledger = workflow_store::SqliteLedger::open(
+            &repo.fixture_root().join(super::super::DIRECTORY),
+            super::super::PROJECT,
+        )
+        .unwrap();
+        ledger.transact(|tx| resumed.save(tx)).unwrap();
+    }
+    // Restore the prepared original and give the legacy intent a known,
+    // independent slot. The same original request can now resume.
+    let journal = Journal::open(&repo, &anchor).unwrap();
+    let known = super::Replacement {
+        planned_tree: Some(4),
+        ..legacy
+    };
+    journal
+        .transact(|tx, mut state| {
+            record.save(tx)?;
+            known.save(tx)?;
+            state.meta.generation = known.generation;
+            save_meta(tx, &state.meta)
+        })
+        .unwrap();
+    drop(journal);
+    let journal = Journal::open(&repo, &anchor).unwrap();
+    let mut cold = Lab::new(&mut repo).unwrap();
+    assert_eq!(cold.repo.next_checkout_number().unwrap(), 3);
+    assert_eq!(registered(cold.repo), trees);
+    let ready = journal.db.head().unwrap();
+    let successor = journal
+        .resume_prepared_replacement(&mut cold, &ticket, 101, &proof, proposal())
+        .unwrap();
+    assert_eq!(cold.leases.rows[&successor.fence].dir, planned);
+    assert_eq!(journal.db.head().unwrap().revision, ready.revision + 2);
+    assert_eq!(
+        journal.replacement_status(&other_ticket, 102).unwrap(),
+        ReplacementStatus::Pending
     );
 }
 

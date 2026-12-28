@@ -30,6 +30,8 @@ pub(super) struct Replacement {
     completed: Option<Ticket>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     prepared: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resumed_from: Option<u64>,
 }
 
 fn original<'a>(rows: &'a [Entry], ticket: &Ticket, request: u64) -> Result<&'a Entry, Error> {
@@ -46,6 +48,13 @@ fn same_scope(left: &Allocation, right: &Allocation) -> bool {
 }
 
 impl Replacement {
+    pub(super) fn resumable(&self) -> bool {
+        self.prepared
+            && self.pending()
+            && self.planned_tree.is_some()
+            && self.resumed_from.is_none()
+    }
+
     pub(super) fn pending(&self) -> bool {
         self.completed.is_none()
     }
@@ -70,16 +79,24 @@ impl Replacement {
             let intent: Self = decode(&bytes)?;
             let row = original(rows, &intent.ticket, intent.review_request)?;
             let old = &row.snapshot.allocation;
+            let review_generation = row.intent.ok_or(Error::InvalidData)?.generation;
             if key != intent.ticket.tree.to_string()
                 || row.finding != Some(Finding::CleanStopped)
                 || intent.job != old.job
                 || intent.owner == 0
                 || (intent.prepared && (intent.planned_tree.is_none() || !intent.pending()))
-                || intent.generation <= row.intent.ok_or(Error::InvalidData)?.generation
+                || intent.generation <= review_generation
+                || intent.resumed_from.is_some_and(|prior| {
+                    intent.prepared
+                        || intent.planned_tree.is_none()
+                        || prior <= review_generation
+                        || prior >= intent.generation
+                })
                 || rows.iter().any(|entry| {
-                    entry
-                        .intent
-                        .is_some_and(|i| i.generation == intent.generation)
+                    entry.intent.is_some_and(|i| {
+                        i.generation == intent.generation
+                            || intent.resumed_from == Some(i.generation)
+                    })
                 })
             {
                 return Err(Error::InvalidData);
@@ -254,16 +271,48 @@ impl Journal {
         stopped: &StopProof,
         claim: Claim<'_>,
     ) -> Check<Holder> {
+        self.replace(lab, ticket, review_request, stopped, claim, false)
+    }
+
+    pub(in crate::integration::leases) fn resume_prepared_replacement(
+        &self,
+        lab: &mut Lab<'_>,
+        ticket: &Ticket,
+        review_request: u64,
+        stopped: &StopProof,
+        claim: Claim<'_>,
+    ) -> Check<Holder> {
+        self.replace(lab, ticket, review_request, stopped, claim, true)
+    }
+
+    fn replace(
+        &self,
+        lab: &mut Lab<'_>,
+        ticket: &Ticket,
+        review_request: u64,
+        stopped: &StopProof,
+        claim: Claim<'_>,
+        resume: bool,
+    ) -> Check<Holder> {
         require(
             root_id(lab.repo.fixture_root())? == self.anchor.root,
             "lease journal fixture changed",
         )?;
         let generation = lab.leases.generation;
         let until = claim.until;
+        let cold = if resume {
+            Some(
+                self.cold_replacements
+                    .get(&ticket.tree)
+                    .ok_or("no cold-open prepared replacement for the original ticket")?,
+            )
+        } else {
+            None
+        };
         let snapshot = self.transact(|_, state| {
             let row = original(&state.rows, ticket, review_request)?;
             if row.finding != Some(Finding::CleanStopped)
-                || state.replacements.contains_key(&ticket.tree)
+                || state.replacements.get(&ticket.tree) != cold
             {
                 return Err(Error::InvalidData);
             }
@@ -315,66 +364,97 @@ impl Journal {
             })
             .collect::<Check<Vec<_>>>()?;
         let first = lab.repo.next_checkout_number()?;
-        let (mut intent, planned_tree) = self.transact(|tx, mut state| {
-            let planned_tree = state.next_available(first)?;
-            let intent = Replacement {
-                ticket: ticket.clone(),
-                review_request,
-                job: claim.job,
-                owner: claim.owner,
-                generation,
-                planned_tree: Some(planned_tree),
-                completed: None,
-                prepared: true,
-            };
-            let row = original(&state.rows, ticket, review_request)?;
-            if row.snapshot != snapshot
-                || row.finding != Some(Finding::CleanStopped)
-                || state.replacements.contains_key(&ticket.tree)
-                || state.tree_count() >= MAX_TREES
-                || planned_tree <= old.tree
-                || generation < state.meta.generation
-                || state.has_settled_generation(generation)
-                || state.meta.pending.iter().any(|intent| {
-                    intent.generation == generation && intent.fence > lab.leases.next_fence
-                })
-                || state.rows.iter().any(|entry| {
-                    let allocation = &entry.snapshot.allocation;
-                    allocation.generation == generation && allocation.fence > lab.leases.next_fence
-                })
-                || (generation == state.meta.generation
-                    && !state
-                        .replacements
-                        .values()
-                        .any(|r| r.generation == generation)
-                    && !state
-                        .rows
-                        .iter()
-                        .any(|r| current_allocations.contains(&r.snapshot.allocation)))
-                || !no_registered_overlap(&state, ticket, old)
-                || lab.leases.stopped
-                || Instant::now() >= until
-            {
-                return Err(Error::InvalidData);
-            }
-            intent.save(tx)?;
-            state.meta.generation = generation;
-            save_meta(tx, &state.meta)?;
-            Ok((intent, planned_tree))
-        })?;
+        let (mut intent, planned_tree) = if let Some(prior) = cold {
+            let tree = prior
+                .planned_tree
+                .ok_or("prepared replacement has no reserved tree")?;
+            require(
+                prior.resumable()
+                    && prior.ticket == *ticket
+                    && prior.review_request == review_request
+                    && prior.job == claim.job
+                    && prior.owner == claim.owner
+                    && lab.leases.rows.is_empty()
+                    && lab.leases.next_fence == 0
+                    && tree >= first
+                    && site::observe(lab.repo, tree, &old.base) == ReplacementSite::Absent,
+                "cold replacement intent or checkout site does not match",
+            )?;
+            (prior.clone(), tree)
+        } else {
+            let pending = self.transact(|tx, mut state| {
+                let planned_tree = state.next_available(first)?;
+                let intent = Replacement {
+                    ticket: ticket.clone(),
+                    review_request,
+                    job: claim.job,
+                    owner: claim.owner,
+                    generation,
+                    planned_tree: Some(planned_tree),
+                    completed: None,
+                    prepared: true,
+                    resumed_from: None,
+                };
+                let row = original(&state.rows, ticket, review_request)?;
+                if row.snapshot != snapshot
+                    || row.finding != Some(Finding::CleanStopped)
+                    || state.replacements.contains_key(&ticket.tree)
+                    || state.tree_count() >= MAX_TREES
+                    || planned_tree <= old.tree
+                    || generation < state.meta.generation
+                    || state.has_settled_generation(generation)
+                    || state.meta.pending.iter().any(|intent| {
+                        intent.generation == generation && intent.fence > lab.leases.next_fence
+                    })
+                    || state.rows.iter().any(|entry| {
+                        let allocation = &entry.snapshot.allocation;
+                        allocation.generation == generation
+                            && allocation.fence > lab.leases.next_fence
+                    })
+                    || (generation == state.meta.generation
+                        && !state
+                            .replacements
+                            .values()
+                            .any(|r| r.generation == generation)
+                        && !state
+                            .rows
+                            .iter()
+                            .any(|r| current_allocations.contains(&r.snapshot.allocation)))
+                    || !no_registered_overlap(&state, ticket, old)
+                    || lab.leases.stopped
+                    || Instant::now() >= until
+                {
+                    return Err(Error::InvalidData);
+                }
+                intent.save(tx)?;
+                state.meta.generation = generation;
+                save_meta(tx, &state.meta)?;
+                Ok((intent, planned_tree))
+            })?;
 
-        #[cfg(all(test, any(unix, windows)))]
-        super::process::replacement_checkpoint("intent");
+            #[cfg(all(test, any(unix, windows)))]
+            super::process::replacement_checkpoint("intent");
+            pending
+        };
         require(
             lab.repo.next_checkout_number()? == first,
             "replacement checkout number changed",
         )?;
-        intent = self.transact(|tx, state| {
+        intent = self.transact(|tx, mut state| {
             let row = original(&state.rows, ticket, review_request)?;
             if row.snapshot != snapshot
                 || row.finding != Some(Finding::CleanStopped)
                 || state.replacements.get(&ticket.tree) != Some(&intent)
-                || state.meta.generation != generation
+                || (if resume {
+                    generation <= state.meta.generation
+                        || state
+                            .replacements
+                            .values()
+                            .any(Replacement::has_unknown_pending_slot)
+                } else {
+                    state.meta.generation != generation
+                })
+                || state.tree_count() > MAX_TREES
                 || lab.leases.generation != generation
                 || lab
                     .leases
@@ -389,6 +469,12 @@ impl Journal {
             }
             let mut launched = intent.clone();
             launched.prepared = false;
+            if resume {
+                launched.resumed_from = Some(intent.generation);
+                launched.generation = generation;
+                state.meta.generation = generation;
+                save_meta(tx, &state.meta)?;
+            }
             launched.save(tx)?;
             Ok(launched)
         })?;
@@ -410,7 +496,7 @@ impl Journal {
                     || row.finding != Some(Finding::CleanStopped)
                     || state.replacements.get(&ticket.tree) != Some(&intent)
                     || state.meta.generation != generation
-                    || state.rows.len() >= MAX_TREES
+                    || state.tree_count() > MAX_TREES
                     || allocation.tree != planned_tree
                     || state.rows.iter().any(|r| r.ticket.tree == allocation.tree)
                     || !no_registered_overlap(&state, ticket, old)
