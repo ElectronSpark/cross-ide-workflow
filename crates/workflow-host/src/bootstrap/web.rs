@@ -17,6 +17,7 @@ mod registration;
 
 const PAGE: &str = include_str!("../office.html");
 const MAX_BODY: usize = 64 * 1024;
+const RECEIPT_WRAPPER: usize = 64;
 const WORKERS: usize = 8;
 type Reply = Response<Cursor<Vec<u8>>>;
 
@@ -219,7 +220,13 @@ fn route(req: &mut Request, access: &Access) -> Result<Route, u16> {
     {
         return Err(400);
     }
-    if req.body_length().unwrap_or_default() > MAX_BODY {
+    let oversized = req.body_length().unwrap_or_default() > MAX_BODY;
+    if oversized
+        && (req.body_length().unwrap_or_default() > MAX_BODY + RECEIPT_WRAPPER
+            || req.method() != &Method::Post
+            || req.url() != "/api/team"
+            || one(req, "X-Workflow-Seat")?.is_some())
+    {
         return Err(413);
     }
     if req.method() == &Method::Get && req.body_length().unwrap_or_default() != 0 {
@@ -294,6 +301,9 @@ fn route(req: &mut Request, access: &Access) -> Result<Route, u16> {
     req.as_reader().read_exact(&mut data).map_err(|_| 400u16)?;
     if started.elapsed() > Duration::from_secs(10) {
         return Err(408);
+    }
+    if oversized && !super::team::receipt_query::wrapped_receipt_fits(&data, MAX_BODY) {
+        return Err(413);
     }
     if !serde_json::from_slice::<Value>(&data).is_ok_and(|v| v.is_object()) {
         return Err(400);
@@ -491,7 +501,8 @@ fn wakes_scheduler(route: &Route) -> bool {
             matches!(
                 v["area"].as_str(),
                 Some(
-                    "filter"
+                    "receipt_query"
+                        | "filter"
                         | "view_query"
                         | "saved_views"
                         | "relations"

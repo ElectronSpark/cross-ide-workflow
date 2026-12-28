@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use workflow_application::team::{Clause, coverage, decisions::Decisions, inbox::Inbox};
 mod delivery;
 pub(in crate::bootstrap) mod filter;
+pub(in crate::bootstrap) mod receipt_query;
 mod registry;
 mod relations;
 pub(in crate::bootstrap) mod retrieval;
@@ -459,6 +460,31 @@ struct Call {
     expected: u64,
     body: Value,
 }
+impl Call {
+    fn validate_command(&self) -> R<()> {
+        if self.request.len() != 36
+            || !self
+                .request
+                .bytes()
+                .all(|b| b == b'-' || b.is_ascii_hexdigit())
+            || !self.body.is_object()
+            || self.body["op"]
+                .as_str()
+                .is_none_or(|op| op.trim() != op || op.is_empty())
+        {
+            return Err("协作请求格式无效".into());
+        }
+        Ok(())
+    }
+
+    fn digest(&self) -> R<String> {
+        Ok(format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(self).map_err(err)?)
+        ))
+    }
+}
+
 #[cfg(test)]
 fn command(db: &SqliteLedger, actor: u64, bytes: &[u8]) -> R<Value> {
     handle(db, actor, bytes, "test", true, false, None)
@@ -592,6 +618,9 @@ fn handle(
             .transact(|tx| saved_views::query(tx, actor, epoch, pilot, bytes))
             .map_err(err)?;
     }
+    if cmd.area == "receipt_query" {
+        return receipt_query::query(db, actor, bytes);
+    }
     if cmd.area == "receipt" {
         if actor == 1
             || cmd.expected != 0
@@ -636,18 +665,7 @@ fn handle(
             })
             .map_err(err)?;
     }
-    if cmd.request.len() != 36
-        || !cmd
-            .request
-            .bytes()
-            .all(|b| b == b'-' || b.is_ascii_hexdigit())
-        || !cmd.body.is_object()
-        || cmd.body["op"]
-            .as_str()
-            .is_none_or(|op| op.trim() != op || op.is_empty())
-    {
-        return Err("协作请求格式无效".into());
-    }
+    cmd.validate_command()?;
     if actor != 1
         && !(cmd.area == "resource_center" && cmd.body["op"] == "verify_repair")
         && matches!(
@@ -733,10 +751,7 @@ fn handle(
         }
     }
     let key = format!("{actor}-{}", cmd.request);
-    let digest = format!(
-        "{:x}",
-        Sha256::digest(serde_json::to_vec(&cmd).map_err(err)?)
-    );
+    let digest = cmd.digest()?;
     db.transact(|tx| {
         let mut t = Team::load(tx)?;
         if actor == antigravity::ACTOR && !t.inbox.active(actor) {
