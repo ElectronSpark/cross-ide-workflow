@@ -79,7 +79,24 @@ fn original_index(root: &Path, tree: &str) -> Check<Vec<u8>> {
     .map_err(io_error)
 }
 
-fn crash_at(point: &str, resume: bool) -> Check<()> {
+fn persisted_replacement(journal: &Journal, ticket: &Ticket) -> Check<serde_json::Value> {
+    use workflow_application::Error;
+    journal.transact(|tx, _| {
+        let bytes = tx
+            .get("lease-replacements", &ticket.tree.to_string())?
+            .ok_or(Error::InvalidData)?;
+        serde_json::from_slice(&bytes).map_err(|_| Error::InvalidData)
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Scenario {
+    Direct,
+    ResumeInParent,
+    ResumeInChild,
+}
+
+fn crash_at(point: &str, scenario: Scenario) -> Check<()> {
     let (has_tree, recorded, revision_delta, prepared) = match point {
         "intent" => (false, false, 1, Some(true)),
         "launch" => (false, false, 2, Some(false)),
@@ -124,14 +141,72 @@ fn crash_at(point: &str, resume: bool) -> Check<()> {
     drop(old);
     drop(journal);
 
-    let mut child = FixtureChild::replace(&root, &anchor, &ticket, REQUEST, &stop, point)?;
-    assert_eq!(child.ready()?, point);
+    let resume_in_child = matches!(scenario, Scenario::ResumeInChild);
+    let initial_point = if resume_in_child { "intent" } else { point };
+    let mut child = FixtureChild::replace(
+        &root,
+        &anchor,
+        &ticket,
+        REQUEST,
+        &stop,
+        initial_point,
+        false,
+    )?;
+    assert_eq!(child.ready()?, initial_point);
     assert!(Journal::open(&repo, &anchor).is_err());
     child.interrupt()?;
+
+    let first_attempt = if resume_in_child {
+        let journal = Journal::open(&repo, &anchor)?;
+        let prepared_head = head(&journal)?;
+        assert_eq!(prepared_head.revision, before.revision + 1);
+        assert_eq!(
+            journal.replacement_status(&ticket, REQUEST)?,
+            ReplacementStatus::Pending
+        );
+        assert_eq!(journal.replacement_prepared(&ticket, REQUEST)?, Some(true));
+        assert_eq!(
+            journal.replacement_site(&repo, &ticket, REQUEST)?,
+            ReplacementSite::Absent
+        );
+        assert_eq!(refs(&repo)?, original_refs);
+        assert_eq!(worktrees(&repo)?, original_registration);
+        assert!(!child_tree.exists());
+        assert_eq!(head(&journal)?, prepared_head);
+        let intent = persisted_replacement(&journal, &ticket)?;
+        let first_generation = intent["generation"]
+            .as_u64()
+            .ok_or("invalid intent generation")?;
+        assert!(first_generation > reviewed_generation);
+        assert_eq!(intent["prepared"].as_bool(), Some(true));
+        assert!(intent.get("resumed_from").is_none());
+        assert_eq!(head(&journal)?, prepared_head);
+        drop(journal);
+
+        let mut resumed =
+            FixtureChild::replace(&root, &anchor, &ticket, REQUEST, &stop, point, true)?;
+        assert_eq!(resumed.ready()?, point);
+        assert!(Journal::open(&repo, &anchor).is_err());
+        resumed.interrupt()?;
+        Some(first_generation)
+    } else {
+        None
+    };
 
     let journal = Journal::open(&repo, &anchor)?;
     let stable = head(&journal)?;
     assert_eq!(stable.revision, before.revision + revision_delta);
+    let stored = persisted_replacement(&journal, &ticket)?;
+    let generation = stored["generation"]
+        .as_u64()
+        .ok_or("invalid replacement generation")?;
+    assert!(generation > reviewed_generation);
+    if let Some(first_generation) = first_attempt {
+        assert!(generation > first_generation);
+        assert_eq!(stored["resumed_from"].as_u64(), Some(first_generation));
+    } else {
+        assert!(stored.get("resumed_from").is_none());
+    }
     let crash_status = journal.replacement_status(&ticket, REQUEST)?;
     assert_eq!(journal.replacement_prepared(&ticket, REQUEST)?, prepared);
     let original_claim = claim(1, 2, ORIGINAL, &base, Part::Left);
@@ -252,6 +327,9 @@ fn crash_at(point: &str, resume: bool) -> Check<()> {
                 .is_err()
         );
     }
+    if resume_in_child {
+        assert!(journal.claim_new(&mut current, successor()).is_err());
+    }
     assert!(
         current
             .claim(claim(1, 3, ORIGINAL, &base, Part::Left))
@@ -287,7 +365,7 @@ fn crash_at(point: &str, resume: bool) -> Check<()> {
     );
     assert!(current.leases.rows.is_empty());
 
-    if resume {
+    if matches!(scenario, Scenario::ResumeInParent) {
         assert_eq!(prepared, Some(true));
         let unchanged = |lab: &Lab<'_>| -> Check<()> {
             assert_eq!(head(&journal)?, stable);
@@ -505,25 +583,40 @@ fn crash_at(point: &str, resume: bool) -> Check<()> {
 
 #[test]
 fn replacement_intent_survives_process_exit_without_a_tree() -> Check<()> {
-    crash_at("intent", false)
+    crash_at("intent", Scenario::Direct)
 }
 
 #[test]
 fn cold_prepared_replacement_resumes_once_on_the_original_reserved_slot() -> Check<()> {
-    crash_at("intent", true)
+    crash_at("intent", Scenario::ResumeInParent)
 }
 
 #[test]
 fn replacement_launch_survives_process_exit_before_creating_a_tree() -> Check<()> {
-    crash_at("launch", false)
+    crash_at("launch", Scenario::Direct)
 }
 
 #[test]
 fn replacement_tree_survives_process_exit_without_a_receipt() -> Check<()> {
-    crash_at("tree", false)
+    crash_at("tree", Scenario::Direct)
 }
 
 #[test]
 fn replacement_receipt_survives_process_exit_before_return() -> Check<()> {
-    crash_at("recorded", false)
+    crash_at("recorded", Scenario::Direct)
+}
+
+#[test]
+fn resumed_replacement_launch_exit_cannot_be_resumed_again() -> Check<()> {
+    crash_at("launch", Scenario::ResumeInChild)
+}
+
+#[test]
+fn resumed_replacement_tree_exit_cannot_be_resumed_again() -> Check<()> {
+    crash_at("tree", Scenario::ResumeInChild)
+}
+
+#[test]
+fn resumed_replacement_receipt_exit_cannot_be_resumed_again() -> Check<()> {
+    crash_at("recorded", Scenario::ResumeInChild)
 }

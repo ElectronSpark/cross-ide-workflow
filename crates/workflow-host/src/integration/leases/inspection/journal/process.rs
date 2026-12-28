@@ -18,6 +18,7 @@ mod replacement;
 
 const MODE: &str = "WORKFLOW_S717B_FIXTURE_CHILD";
 const CHALLENGE: &str = "lease-journal-test-challenge";
+const RESUME_CHALLENGE: &str = "lease-journal-test-resume-challenge";
 const READY: &str = "s717b-fixture-ready:";
 const INTENT_PERSISTED: &str = "intent-persisted";
 const WAIT: Duration = Duration::from_secs(10);
@@ -71,7 +72,7 @@ pub(super) fn claim_checkpoint(stage: &str, generation: u64) {
     claim::checkpoint(stage, generation);
 }
 
-fn replace_child(root: &Path) -> Check<()> {
+fn replace_child(root: &Path, resume: bool) -> Check<()> {
     let mut wire = Vec::new();
     io::stdin()
         .take(4097)
@@ -81,6 +82,11 @@ fn replace_child(root: &Path) -> Check<()> {
     let packet: Replace =
         serde_json::from_slice(&wire).map_err(|_| "invalid fixture replacement packet")?;
     let point = crash_point(&packet.point)?;
+    require(
+        !resume || point != "intent",
+        "resume requires a later crash point",
+    )?;
+    let challenge_file = if resume { RESUME_CHALLENGE } else { CHALLENGE };
     let Begin {
         challenge,
         anchor,
@@ -89,7 +95,7 @@ fn replace_child(root: &Path) -> Check<()> {
     } = packet.begin;
     require(
         (16..=64).contains(&challenge.len())
-            && regular_bytes(&root.join(CHALLENGE), 64)? == challenge.as_bytes(),
+            && regular_bytes(&root.join(challenge_file), 64)? == challenge.as_bytes(),
         "fixture parent challenge does not match",
     )?;
     require(
@@ -105,20 +111,19 @@ fn replace_child(root: &Path) -> Check<()> {
         .filter_map(|(mask, part)| (original.parts & mask != 0).then_some(part))
         .collect();
     REPLACEMENT_POINT.with(|selected| selected.set(Some(point)));
-    let _ = journal.replace_once(
-        &mut lab,
-        &ticket,
-        request,
-        &packet.stopped,
-        Claim {
-            job: original.job,
-            owner: 42,
-            branch: &original.branch,
-            base: &original.base,
-            parts,
-            until: Instant::now() + Duration::from_secs(120),
-        },
-    )?;
+    let claim = Claim {
+        job: original.job,
+        owner: 42,
+        branch: &original.branch,
+        base: &original.base,
+        parts,
+        until: Instant::now() + Duration::from_secs(120),
+    };
+    if resume {
+        journal.resume_prepared_replacement(&mut lab, &ticket, request, &packet.stopped, claim)?;
+    } else {
+        journal.replace_once(&mut lab, &ticket, request, &packet.stopped, claim)?;
+    }
     Err("replacement child missed its selected crash point".into())
 }
 
@@ -190,7 +195,8 @@ fn journal_child() -> Check<()> {
             thread::sleep(limit);
             drop(journal);
         }
-        Ok("replacement") => return replace_child(&root),
+        Ok("replacement") => return replace_child(&root, false),
+        Ok("replacement-resume") => return replace_child(&root, true),
         Ok("claim") => return claim::run_child(&root),
         Ok("writer") => {
             // The writer knows no worktree or ledger path. The parent hands in an empty lock file.
@@ -238,7 +244,7 @@ impl FixtureChild {
                 command.env(key, value);
             }
         }
-        if matches!(role, "replacement" | "claim") {
+        if matches!(role, "replacement" | "replacement-resume" | "claim") {
             for key in ["PATH", "ComSpec"] {
                 if let Some(value) = std::env::var_os(key) {
                     command.env(key, value);
@@ -258,10 +264,20 @@ impl FixtureChild {
         request: u64,
         stopped: &StopProof,
         point: &str,
+        resume: bool,
     ) -> Check<Self> {
         crash_point(point)?;
-        let challenge = parent_challenge(root)?;
-        let mut child = Self::spawn(root, "replacement", Stdio::piped())?;
+        require(
+            !resume || point != "intent",
+            "resume requires a later crash point",
+        )?;
+        let (role, challenge_file) = if resume {
+            ("replacement-resume", RESUME_CHALLENGE)
+        } else {
+            ("replacement", CHALLENGE)
+        };
+        let challenge = parent_challenge_at(root, challenge_file)?;
+        let mut child = Self::spawn(root, role, Stdio::piped())?;
         let mut stdin = child
             .0
             .stdin
@@ -332,6 +348,10 @@ impl Drop for FixtureChild {
 }
 
 fn parent_challenge(root: &Path) -> Check<String> {
+    parent_challenge_at(root, CHALLENGE)
+}
+
+fn parent_challenge_at(root: &Path, name: &str) -> Check<String> {
     let random = tempfile::Builder::new()
         .prefix("s717b-parent-challenge-")
         .rand_bytes(24)
@@ -343,7 +363,7 @@ fn parent_challenge(root: &Path) -> Check<String> {
         .and_then(|name| name.to_str())
         .ok_or("unknown fixture challenge")?
         .to_owned();
-    let mut file = File::create_new(root.join(CHALLENGE)).map_err(io_error)?;
+    let mut file = File::create_new(root.join(name)).map_err(io_error)?;
     file.write_all(challenge.as_bytes()).map_err(io_error)?;
     file.sync_all().map_err(io_error)?;
     Ok(challenge)
