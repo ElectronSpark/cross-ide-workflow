@@ -143,6 +143,7 @@ fn make_request(j: &Job) -> E<Request> {
         _=>return Err(Error::InvalidData)
     };
     Ok(Request {
+        selection: j.selection.clone(),
         maker: j.maker.clone().filter(|_| j.phase == "work"),
         run: j.run,
         prompt,
@@ -154,6 +155,14 @@ fn dispatch(tx: &mut dyn Tx, idx: usize) -> E<Request> {
     dispatch_checked(tx, idx, None)
 }
 fn dispatch_checked(tx: &mut dyn Tx, idx: usize, gate: Option<&str>) -> E<Request> {
+    dispatch_selected(tx, idx, gate, None)
+}
+fn dispatch_selected(
+    tx: &mut dyn Tx,
+    idx: usize,
+    gate: Option<&str>,
+    selection: Option<workflow_application::model_policy::Pick>,
+) -> E<Request> {
     let mut s = Office::get(tx)?;
     let mut j = s.items[idx].clone();
     if s.paused
@@ -189,7 +198,22 @@ fn dispatch_checked(tx: &mut dyn Tx, idx: usize, gate: Option<&str>) -> E<Reques
         .into();
     }
     j.run = next(&mut s).0;
-    if let Some(ticket) = deepseek::ticket(&s, &j)? {
+    if s.native.models.is_some() != selection.is_some() {
+        return Err(Error::Pending);
+    }
+    j.selection = if s.native.models.is_none() && gate.is_some() {
+        resource_center::models::legacy(tx, &s, &s.items[idx]).map_err(|_| Error::Pending)?
+    } else {
+        selection
+    };
+    if let Some(approved) = &s.native.models
+        && j.selection
+            .as_ref()
+            .is_some_and(|p| p.executor == "deepseek-harness")
+    {
+        j.owner = "DeepSeek Harness · 制作".into();
+        j.maker = Some(deepseek::selected(&s, &j, &approved.grant)?);
+    } else if let Some(ticket) = deepseek::ticket(&s, &j)? {
         j.owner = "DeepSeek Harness · 制作".into();
         j.maker = Some(ticket);
     } else if j.phase == "work" {
@@ -214,6 +238,7 @@ fn dispatch_checked(tx: &mut dyn Tx, idx: usize, gate: Option<&str>) -> E<Reques
             "reserved",
             json!({
                 "input_sha256":recovery::digest(&serde_json::to_vec(&request).map_err(|_| Error::InvalidData)?),
+                "selection":request.selection,"policy_version":s.native.models.as_ref().map(|a|a.grant.version),
                 "executor":if request.maker.is_some(){"deepseek-harness"}else{"codex"},
                 "fence":fence,"epoch":epoch,"version":budget["version"],
                 "session_sha256":identities::fingerprint(&request.resume),"binding":j.binding,
@@ -228,13 +253,23 @@ fn dispatch_checked(tx: &mut dyn Tx, idx: usize, gate: Option<&str>) -> E<Reques
     s.put(tx)?;
     Ok(request)
 }
+fn may_revise(s: &Office, j: &Job) -> bool {
+    if let Some(v) = &s.native.models {
+        return v.grant.allow_revision
+            && j.id == v.grant.job
+            && j.attempt == 1
+            && s.native.expires() > now()
+            && s.native.view("", false, None)["remaining"] == 3;
+    }
+    j.maker.is_none()
+}
 fn reject(j: &mut Job, reason: String, auto: bool) {
     j.checks += 1;
     j.prior.push(json!({"attempt":j.attempt,"candidate":j.candidate,"author":j.author,"reviewer":j.reviewer,"review":j.review,"reason":reason}));
     j.reason = reason;
     j.phase = "work".into();
     j.binding = None;
-    j.state = if auto && j.checks == 1 && j.maker.is_none() {
+    j.state = if auto && j.checks == 1 {
         "queued"
     } else {
         "returned"
@@ -310,7 +345,8 @@ fn receive_classified(
     let task = TaskId(j.task);
     let fresh = identities::record(tx, &s, &j, f, session.as_deref())?;
     // A consumed preflight cannot leave a review-only slot eligible for a second check.
-    let clean = s.native.dual.is_none() || j.phase != "check" || fresh;
+    let clean =
+        (s.native.dual.is_none() && s.native.models.is_none()) || j.phase != "check" || fresh;
     s.native.settle(j.run, valid && clean)?;
     let app = contexts::for_job(tx, &s, j.id)?;
     j.error.clear();
@@ -430,7 +466,8 @@ fn receive_classified(
                         j.owner = "指挥者 · 签收".into();
                         "独验通过 · 等待签收"
                     } else {
-                        reject(&mut j, note.into(), true);
+                        let auto = may_revise(&s, &j);
+                        reject(&mut j, note.into(), auto);
                         "独验退回 · 保留反例"
                     }
                 }
@@ -460,7 +497,7 @@ fn receive_classified(
                 "actor":u8::from(command.is_some()),"epoch":proof["epoch"],"fence":proof["fence"],
                 "input_sha256":proof["input_sha256"],"started_sha256":proof["started_sha256"],
                 "result_sha256":proof["result_sha256"],
-                "provider":proof["provider"],"reconnected":proof["reconnected"],
+                "meter":f.meter,"provider":proof["provider"],"reconnected":proof["reconnected"],
                 "reason_sha256":command.map(|d|recovery::digest(d.reason.as_bytes())),
                 "source":source, "request":request, "transport_ok":valid,
                 "session_sha256":session,"binding":j.binding,
@@ -514,7 +551,25 @@ pub(super) fn pump_epoch(home: &Path, cfg: &Config, db: &SqliteLedger, epoch: &s
             if j.phase == "review" && identities::hold_unproven(tx, idx, j)? {
                 return Ok(None);
             }
-            dispatch_checked(tx, idx, Some(epoch)).map(Some)
+            let current = Office::get(tx)?;
+            let selection = if let Some(model) = &current.native.models {
+                model
+                    .choose(tx, &current, &current.items[idx], cfg)
+                    .map(Some)
+            } else {
+                resource_center::models::legacy(tx, &current, &current.items[idx]).map(|_| None)
+            };
+            let selection = match selection {
+                Ok(v) => v,
+                Err(reason) => {
+                    let mut hold = current;
+                    hold.native.finish_selection();
+                    hold.log(format!("模型预检未通过，未启动 · {reason}"));
+                    hold.put(tx)?;
+                    return Ok(None);
+                }
+            };
+            dispatch_selected(tx, idx, Some(epoch), selection).map(Some)
         })
         .map_err(err)?
     } else {
@@ -720,11 +775,19 @@ fn user_action(app: &App, s: &mut Office, d: &Input) -> E<()> {
                         seal(app, &j, "joint", &format!("{basis:?}"))?,
                     )?;
                 }
+                if s.native
+                    .models
+                    .as_ref()
+                    .is_some_and(|a| a.grant.job == j.id)
+                {
+                    s.native.finish_selection();
+                }
                 j.state = "done".into();
                 j.owner = "已签收".into();
                 "Web 签收"
             } else {
-                reject(&mut j, d.reason.clone(), true);
+                let auto = may_revise(s, &j);
+                reject(&mut j, d.reason.clone(), auto);
                 "Web 退回"
             }
         }

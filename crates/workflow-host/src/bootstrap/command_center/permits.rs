@@ -77,7 +77,9 @@ fn eligible(c: &Center, b: &Value, unfinished: &[u64], at: u64) -> R<(Vec<u64>, 
             .find(|r| r["key"] == *key && r["active"] == true && r["kind"] == "dispatch")
             .ok_or("请重新核对派发申请")?;
         let answer = latest(c, key).ok_or("请先明确答复")?;
-        if answer["route"] != b["route"]
+        if answer["models"] != b["models"]
+            || (!b["models"].is_null() && keys.len() != 1)
+            || answer["route"] != b["route"]
             || (!b["route"].is_null() && (keys.len() != 1 || b["limit"] != 3))
         {
             return Err("执行端与原授权不一致".into());
@@ -120,7 +122,7 @@ pub(super) fn change(
     let gate = s.native.view(epoch, s.paused, unfinished.first().copied());
     let version = &gate["version"];
     let op = b["op"].as_str().ok_or("缺少核准操作")?;
-    if op == "narrow" && s.native.dual.is_some() {
+    if op == "narrow" && (s.native.dual.is_some() || s.native.models.is_some()) {
         return Err("双端单次许可只能停止，不能转成通用额度".into());
     }
     let mut ids = Vec::new();
@@ -190,6 +192,27 @@ pub(super) fn change(
     // Check the exact proposed scope before publishing either the budget or its permit.
     let mut proposed = s.native.clone();
     let result = proposed.apply_in_order(&cmd, epoch, at, &unfinished, s.has_order())?;
+    if !b["models"].is_null() {
+        let approved = resource_center::models::freeze(tx, s, &b["models"], &b["limit"])?;
+        if op != "activate"
+            || !b["route"].is_null()
+            || proposed.scope_groups() != [approved.grant.job]
+            || ids.len() != 1
+            || !c
+                .answers
+                .iter()
+                .any(|a| a["id"] == ids[0] && a["model_binding"] == json!(approved))
+        {
+            return Err("模型选择范围与答复不一致".into());
+        }
+        proposed.models = Some(approved);
+    } else if matches!(op, "activate" | "codex_budget" | "narrow")
+        && resource_center::models::applies(tx, s, &proposed.scope_groups())?
+        && (!b["route"].is_null()
+            || !resource_center::models::continuing(s, &proposed.scope_groups()))
+    {
+        return Err("目标受模型策略约束，请通过模型许可启用".into());
+    }
     if !b["route"].is_null() {
         let route = deepseek::parse(&b["route"])?;
         if op != "activate" || proposed.scope_groups() != [route.job] || !route.eligible(s) {
@@ -205,7 +228,7 @@ pub(super) fn change(
     let id = c.permits.len() + 1;
     c.permits.push(json!({"id":id,"op":op,"groups":current["groups"],"answers":ids,
         "actor":if op=="invalidate"{0}else{1},"epoch":epoch,"time":at,"version":result["version"],"limit":current["remaining"],
-        "until":current["until"],"evidence":evidence,"pending":gate["pending"],"used":gate["used"],"overlap":current["overlap"],"retry":current["retry_left"],"route":b["route"]}));
+        "until":current["until"],"evidence":evidence,"pending":gate["pending"],"used":gate["used"],"overlap":current["overlap"],"retry":current["retry_left"],"route":b["route"],"models":b["models"]}));
     Ok(result)
 }
 

@@ -155,6 +155,7 @@ pub(super) fn check_call(bytes: &[u8]) -> R<()> {
             reason: String,
         },
         Activate {
+            models: Option<resource_center::models::Grant>,
             route: Option<deepseek::Route>,
             keys: Vec<String>,
             limit: u64,
@@ -181,6 +182,7 @@ pub(super) fn check_call(bytes: &[u8]) -> R<()> {
     #[serde(deny_unknown_fields)]
     #[allow(dead_code)]
     struct Entry {
+        models: Option<resource_center::models::Grant>,
         route: Option<deepseek::Route>,
         key: String,
         choice: String,
@@ -424,7 +426,26 @@ pub(super) fn apply(
         Some("activate" | "narrow" | "withdraw" | "codex_budget" | "codex_stop") => {
             permits::change(tx, &mut c, s, &team::decisions(tx)?, b, epoch)
         }
-        Some("ballot") => ballot::record(&mut c, &team::decisions(tx)?, b, epoch),
+        Some("ballot") => {
+            let models = b["answers"]
+                .as_array()
+                .and_then(|items| items.iter().find(|item| !item["models"].is_null()));
+            let approved = if let Some(item) = models {
+                match resource_center::models::freeze(tx, s, &item["models"], &item["limit"]) {
+                    Ok(v) => Some(v),
+                    Err(e) => return Ok(Err(e)),
+                }
+            } else {
+                None
+            };
+            let result = ballot::record(&mut c, &team::decisions(tx)?, b, epoch);
+            if result.is_ok()
+                && let Some(approved) = approved
+            {
+                c.answers.last_mut().ok_or(Error::InvalidData)?["model_binding"] = json!(approved);
+            }
+            result
+        }
         Some("reference") => routing::bind(&mut c, &team::decisions(tx)?, b),
         Some("ask") => {
             let (mut requests, _) = routing::project(&c, &team::decisions(tx)?);

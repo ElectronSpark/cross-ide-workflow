@@ -9,6 +9,8 @@ use std::{
 pub(super) struct Request {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maker: Option<deepseek::Ticket>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<workflow_application::model_policy::Pick>,
     pub run: u64,
     pub prompt: String,
     pub resume: String,
@@ -16,12 +18,22 @@ pub(super) struct Request {
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ResultFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meter: Option<Meter>,
     pub run: u64,
     pub thread: String,
     pub text: String,
     pub fault: String,
 }
 
+#[derive(Debug, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Meter {
+    reported_model: Option<String>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cached_input_tokens: Option<u64>,
+}
 pub(super) fn canonical_session(id: &str) -> Option<String> {
     if id.len() != 36 {
         return None;
@@ -123,6 +135,7 @@ pub(super) fn agent(home: &Path, run: u64, expected: &str) -> R<()> {
     writeln!(marker, "{}", std::process::id()).map_err(err)?;
     marker.sync_all().map_err(err)?;
     let mut receipt = ResultFile {
+        meter: None,
         run,
         thread: String::new(),
         text: String::new(),
@@ -187,6 +200,15 @@ fn execute(cfg: &Config, dir: &Path, req: &Request, out: &mut ResultFile) -> R<(
         "--disable",
         "multi_agent_v2",
     ]);
+    if let Some(pick) = &req.selection {
+        if pick.executor != "codex" {
+            return Err("模型执行端不一致".into());
+        }
+        c.args(["--model", &pick.model, "--effort", &pick.effort]);
+        if pick.tier == "fast" {
+            c.args(["--service-tier", "fast"]);
+        }
+    }
     if req.resume.is_empty() {
         c.args(["--no-read-memories", "--no-subagents"]);
     } else {
@@ -240,8 +262,17 @@ fn execute(cfg: &Config, dir: &Path, req: &Request, out: &mut ResultFile) -> R<(
     writer.join().map_err(|_| "输入线程失败")?.map_err(err)?;
     let lines = reader.join().map_err(|_| "读取执行进程失败")??;
     let mut done = false;
+    let mut meter = Meter::default();
     for line in lines {
         let v: Value = serde_json::from_str(&line).map_err(|_| "执行协议不匹配")?;
+        if let Some(model) = v["model"].as_str().filter(|id| {
+            id.len() <= 100
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+        }) {
+            meter.reported_model = Some(model.to_owned());
+        }
         match v["type"].as_str() {
             Some("thread.started") if out.thread.is_empty() => {
                 out.thread = v["thread_id"].as_str().ok_or("无会话号")?.into()
@@ -253,7 +284,16 @@ fn execute(cfg: &Config, dir: &Path, req: &Request, out: &mut ResultFile) -> R<(
                 }
             }
             Some("item.completed" | "item.started") if v["item"]["type"] == "reasoning" => {}
-            Some("turn.completed") => done = true,
+            Some("turn.completed") => {
+                let usage = &v["usage"];
+                meter.input_tokens = usage["input_tokens"].as_u64();
+                meter.output_tokens = usage["output_tokens"].as_u64();
+                meter.cached_input_tokens = usage["cached_input_tokens"].as_u64();
+                if req.selection.is_some() {
+                    out.meter = Some(std::mem::take(&mut meter));
+                }
+                done = true
+            }
             _ => return Err("执行包含非预期事件，拒收".into()),
         }
     }

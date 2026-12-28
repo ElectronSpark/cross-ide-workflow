@@ -62,7 +62,7 @@ fn instance_version(frozen: Option<u64>, default: u64, available: &[u64]) -> Opt
 #[serde(deny_unknown_fields)]
 pub(super) struct Binding {
     pub(super) instance: u64,
-    id: u64,
+    pub(super) id: u64,
     version: u64,
     digest: String,
     approval: u64,

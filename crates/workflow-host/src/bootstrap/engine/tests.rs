@@ -133,6 +133,7 @@ fn finish(db: &SqliteLedger, i: usize, r: &Request, text: &str, thread: &str) {
             tx,
             i,
             &ResultFile {
+                meter: None,
                 run: r.run,
                 text: text.into(),
                 thread: thread.into(),
@@ -167,6 +168,7 @@ fn legacy_misgroup_requires_explicit_split_then_separate_retry() {
         finish(&db, 0, &pre, "CLEAN", &judge);
         let review = launch(&db, 0);
         let old = ResultFile {
+            meter: None,
             run: review.run,
             thread: judge,
             text: format!("RETURN\n反例 {n}"),
@@ -274,6 +276,7 @@ fn failed_execution_reuses_lease() {
             tx,
             0,
             &ResultFile {
+                meter: None,
                 run: work.run,
                 text: "".into(),
                 thread: "".into(),
@@ -372,6 +375,7 @@ fn audit_rolls_back_with_reservation_and_receipt_and_keeps_the_original_phase() 
     assert_eq!(reserved[0]["facts"]["used"], 1);
     assert_eq!(reserved[0]["facts"]["remaining"], 3);
     let file = ResultFile {
+        meter: None,
         run: work.run,
         thread: session(1),
         text: "synthetic-private-result".into(),
@@ -666,6 +670,7 @@ fn seat_is_atomic_with_budget_and_each_real_dispatch_phase() {
     let next = dispatch(1).unwrap();
     assert_eq!(executor_seat(&db).unwrap()["fence"], 4);
     let failure = ResultFile {
+        meter: None,
         run: next.run,
         fault: "失败".into(),
         text: String::new(),

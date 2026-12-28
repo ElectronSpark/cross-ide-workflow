@@ -34,6 +34,17 @@ pub(super) fn record(c: &mut Center, d: &Value, b: &Value, epoch: &str) -> R<Val
         let choice = item["choice"].as_str().ok_or("未选择答复")?;
         let kind = r["kind"].as_str().unwrap_or_default();
         let reason = field(item, "reason", 500)?;
+        if !item["models"].is_null()
+            && (items.len() != 1
+                || !item["route"].is_null()
+                || choice != "approve"
+                || kind != "dispatch"
+                || r["job"] != item["models"]["job"]
+                || r["affected"] != json!([r["job"]])
+                || item["until"].as_u64().is_none_or(|t| t > at + 3600))
+        {
+            return Err("模型许可只能批准一张新单，最长一小时".into());
+        }
         if let Some(route) = item.get("route") {
             let plan = deepseek::parse(route)?;
             if items.len() != 1
@@ -72,7 +83,7 @@ pub(super) fn record(c: &mut Center, d: &Value, b: &Value, epoch: &str) -> R<Val
         let id = c.answers.len() + changes.len() + 1;
         changes.push(json!({"id":id,"key":key,"request":r["id"],"group":r["group"],"actor":1,
         "epoch":epoch,"choice":choice,"reason":reason,"time":at,"version":r["version"],"references":r["references"],
-        "limit":item["limit"],"until":item["until"],"route":item["route"]}));
+        "limit":item["limit"],"until":item["until"],"route":item["route"],"models":item["models"]}));
     }
     let ids: Vec<_> = changes.iter().map(|a| a["id"].clone()).collect();
     c.answers.extend(changes);

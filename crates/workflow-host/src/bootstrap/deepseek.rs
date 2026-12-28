@@ -93,6 +93,31 @@ impl Ticket {
     }
 }
 
+pub(super) fn selected(
+    s: &Office,
+    j: &Job,
+    grant: &resource_center::models::Grant,
+) -> Result<Ticket, Error> {
+    let route = Route {
+        job: grant.job,
+        maker: "deepseek-harness".into(),
+        review: "codex".into(),
+        model: MODEL.into(),
+        paid_calls: 1,
+        max_tokens: 2048,
+        runtime_sha256: grant.runtime_sha256.clone(),
+        disconnect_after_save: false,
+    };
+    if j.attempt != 1 || grant.paid_calls != 1 || !route.eligible(s) {
+        return Err(Error::Pending);
+    }
+    Ok(Ticket {
+        route,
+        run: j.run,
+        until: s.native.expires(),
+        operation: secret().map_err(|_| Error::InvalidData)?[..32].to_owned(),
+    })
+}
 pub(super) fn ticket(s: &Office, j: &Job) -> Result<Option<Ticket>, Error> {
     let Some(r) = &s.native.dual else {
         return Ok(None);
@@ -160,6 +185,7 @@ impl Handoff {
     }
     fn result(&self, t: &Ticket) -> codex::ResultFile {
         codex::ResultFile {
+            meter: None,
             run: self.run,
             thread: t.context(),
             text: self.text.clone(),
@@ -167,7 +193,7 @@ impl Handoff {
         }
     }
 }
-fn runtime() -> R<(PathBuf, String)> {
+pub(super) fn runtime() -> R<(PathBuf, String)> {
     let app = PathBuf::from(std::env::var_os("USERPROFILE").ok_or("本机账号不可用")?)
         .join("AppData/Local/Programs/DeepSeek Harness");
     regular_root(&app)?;

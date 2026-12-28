@@ -43,6 +43,8 @@ pub(super) fn check_call(bytes: &[u8]) -> R<()> {
 pub(super) struct Budget {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) dual: Option<deepseek::Route>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) models: Option<resource_center::models::Approved>,
     #[serde(default)]
     pub(super) deepseek_used: u64,
     version: u64,
@@ -198,6 +200,7 @@ impl Budget {
                 }
                 self.remaining = Some(limit);
                 self.dual = None;
+                self.models = None;
                 self.epoch = epoch.into();
                 self.until = until;
                 self.evidence = evidence.to_owned();
@@ -252,6 +255,13 @@ impl Budget {
     pub fn stale(&self, epoch: &str) -> bool {
         self.pending.is_some() && self.epoch != epoch
     }
+    pub(super) fn finish_selection(&mut self) {
+        if self.pending.is_none() && self.remaining.is_some_and(|n| n > 0) {
+            self.remaining = Some(0);
+            self.retry_left = 0;
+            self.version += 1;
+        }
+    }
     pub fn settle(&mut self, run: u64, success: bool) -> Result<(), Error> {
         if let Some(p) = self.pending {
             if p != run {
@@ -275,7 +285,7 @@ impl Budget {
     pub fn view(&self, epoch: &str, paused: bool, group: Option<u64>) -> Value {
         let reason = self.reason(epoch, group);
         json!({"same_epoch":self.same_epoch(epoch),"enabled":reason.is_empty()&&!paused,"reason":if paused{"已暂停新派发"}else{reason},
-          "route":self.dual,"deepseek_used":self.deepseek_used,"codex_used":self.used.saturating_sub(self.deepseek_used),
+          "route":self.dual,"models":self.models,"deepseek_used":self.deepseek_used,"codex_used":self.used.saturating_sub(self.deepseek_used),
           "pending":self.pending,"until":self.until,"remaining":self.remaining,"used":self.used,
           "groups":self.scope_groups(),"overlap":self.overlap,"retry_left":self.retry_left,
           "failures":self.failures,"version":self.version,"cooldown":self.cooldown})

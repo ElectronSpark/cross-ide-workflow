@@ -471,6 +471,7 @@ mod tests {
                         tx,
                         idx,
                         &ResultFile {
+                            meter: None,
                             run: req.run,
                             text: text.into(),
                             thread: format!("00000000-0000-4000-8000-{role}{idx:011}"),
@@ -564,6 +565,7 @@ mod tests {
                     tx,
                     0,
                     &ResultFile {
+                        meter: None,
                         run: req.run,
                         text: text.into(),
                         thread: format!("00000000-0000-4000-8000-{role:012}"),

@@ -222,6 +222,7 @@ fn legacy_prior_without_register_and_malformed_identifiers_fail_closed() {
     ] {
         current.run += 1;
         let f = ResultFile {
+            meter: None,
             run: current.run,
             thread: id.into(),
             text: "CLEAN".into(),
@@ -247,6 +248,7 @@ fn failed_review_and_legacy_binding_hold_only_the_original_before_recharge() {
         if failed {
             let review = launch(&db, 0);
             let fault = ResultFile {
+                meter: None,
                 run: review.run,
                 thread: String::new(),
                 text: String::new(),

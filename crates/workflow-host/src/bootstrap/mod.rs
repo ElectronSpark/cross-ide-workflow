@@ -32,7 +32,7 @@ mod web;
 mod workflow;
 
 const PROJECT: &str = "workflow-35";
-const BUILD: &str = "5.41.0";
+const BUILD: &str = "5.42.0";
 const ORDER_FLOOR: &[u8] = b"1+order";
 // Resource layout 1 with a reader requirement. A 5.25 reader would silently
 // discard a seat withdrawal and could permit an obsolete decision to pass.
@@ -101,6 +101,8 @@ struct Log {
 struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     maker: Option<deepseek::Ticket>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selection: Option<workflow_application::model_policy::Pick>,
     #[serde(default)]
     split: bool,
     #[serde(default)]
@@ -218,6 +220,12 @@ fn reader_features(tx: &dyn Tx, trust: bool, delivery: bool, stages: bool) -> Re
     if tx.get("office", "proposal_tip")?.is_some() || tx.get("office", "proposals")?.is_some() {
         features.push("proposal-v1");
     }
+    if let Some(v) = tx.get("office", "model_schema")? {
+        if v != b"1" {
+            return Err(Error::InvalidData);
+        }
+        features.push("model-policy-v1");
+    }
     if tx.get("office", "dual_v1")?.is_some() {
         features.push("dual-v1");
     }
@@ -267,6 +275,9 @@ impl Office {
         Ok(state)
     }
     fn put(&mut self, tx: &mut dyn Tx) -> Result<(), Error> {
+        if self.native.models.is_some() && tx.get("office", "model_schema")?.is_none() {
+            tx.put("office", "model_schema", b"1".to_vec())?;
+        }
         if self.native.dual.is_some() && tx.get("office", "dual_v1")?.is_none() {
             tx.put("office", "dual_v1", b"1".to_vec())?;
         }

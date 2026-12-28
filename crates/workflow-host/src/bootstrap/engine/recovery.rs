@@ -384,6 +384,7 @@ pub(super) fn reconcile(
                 return Ok(Some(new));
             }
             let failed = ResultFile {
+                meter: None,
                 run: j.run,
                 thread: String::new(),
                 text: String::new(),

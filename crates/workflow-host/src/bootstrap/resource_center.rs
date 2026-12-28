@@ -2,6 +2,7 @@
 use super::*;
 mod actions;
 mod admission;
+pub(super) mod models;
 pub(super) use admission::{ready, release, reserve};
 mod discovery;
 mod maintenance;
@@ -79,6 +80,7 @@ struct Center {
     overlap: Option<(u64, u64, u64)>,
     #[serde(skip)]
     sprint: sprint::Gates,
+    models: models::Settings,
     pools: BTreeMap<String, Pool>,
     events: Vec<Value>,
     cursor: Value,
@@ -101,6 +103,7 @@ struct Center {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Change {
+    ModelLayer(models::Edit),
     Discover {
         name: String,
         capacity: u64,
@@ -294,7 +297,7 @@ impl Center {
                 cause,
                 evidence,
             } => self.fault(s, epoch, pool, generation, cause, evidence),
-            Change::Repair { .. } | Change::VerifyRepair { .. } => {
+            Change::ModelLayer(_) | Change::Repair { .. } | Change::VerifyRepair { .. } => {
                 Err("限本轮指派的独立复验岗位".into())
             }
             Change::Rank {
@@ -407,7 +410,9 @@ impl Center {
 pub(super) fn view(tx: &dyn Tx, s: &Office, epoch: &str) -> Result<Value, Error> {
     let c = Center::load(tx)?;
     let audit_ok = c.contracts.is_empty() || command_center::order_audit_ok(tx)?;
-    Ok(c.project(s, epoch, audit_ok))
+    let mut view = c.project(s, epoch, audit_ok);
+    view["models"] = c.models.view(tx, s)?;
+    Ok(view)
 }
 
 pub(super) fn apply(
@@ -421,6 +426,7 @@ pub(super) fn apply(
     let mut c = Center::load(tx)?;
     let change = serde_json::from_value(b.clone()).map_err(|_| Error::InvalidData)?;
     let result = match change {
+        Change::ModelLayer(e) if actor == 1 => c.models.update(tx, s, epoch, e),
         Change::Repair {
             id,
             verifier,
@@ -452,6 +458,9 @@ pub(super) fn apply(
     if let Ok(detail) = &result
         && detail["unchanged"] != true
     {
+        if b["op"] == "model_layer" {
+            tx.put("office", "model_schema", b"1".to_vec())?;
+        }
         if b["op"] == "rank" {
             tx.put("office", "priority_version", b"1".to_vec())?;
         }
