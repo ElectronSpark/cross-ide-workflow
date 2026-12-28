@@ -288,6 +288,62 @@ def check_report(proof, batch, suite, observed):
     return oid(report['tip'])
 
 
+def loose_refs_directory(repo, parts):
+    directory = repo / '.git'
+    physical(directory, stat.S_ISDIR)
+    for part in parts:
+        directory /= part
+        if physical(directory, stat.S_ISDIR, optional=True) is None:
+            return None
+    return directory
+
+
+def direct_ref(repo, ref, deadline=None):
+    require(re.fullmatch(r'refs/workflow/(?:candidates/[0-9a-f]{64}|repair-reports/[0-9a-f]{64}/[0-9a-f]{64})', ref),
+            'invalid batch reference path')
+    parts = ref.split('/')
+    directory = loose_refs_directory(repo, parts[:-1])
+    if directory is not None:
+        physical(directory / parts[-1], stat.S_ISREG, optional=True)
+    # --no-recurse also detects symbolic refs whose destination is missing.
+    require(git(repo, 'symbolic-ref', '-q', '--no-recurse', ref, conflict=True, deadline=deadline) is None,
+            'symbolic batch reference is not allowed')
+    rows = git(repo, 'for-each-ref', '--format=%(refname) %(objectname) %(symref)',
+               ref, deadline=deadline)
+    if not rows:
+        return None
+    fields = rows.split()
+    require(len(fields) == 2 and fields[0] == ref, 'expected a single direct batch reference')
+    return oid(fields[1])
+
+
+def repair_ref(identity, report):
+    return f'refs/workflow/repair-reports/{identity}/{report_sha256(report)}'
+
+
+def repair_refs_remain(repo, identity, deadline):
+    namespace = 'refs/workflow/repair-reports/' + identity
+    directory = loose_refs_directory(repo, namespace.split('/'))
+    # Packed refs need the Git listing. A broken or dangling loose ref may be omitted there.
+    return ((directory is not None and next(directory.iterdir(), None) is not None)
+            or bool(git(repo, 'for-each-ref', '--format=%(refname)', namespace, deadline=deadline)))
+
+
+def retain_candidate(repo, proof, tip, deadline=None):
+    identity, report = proof['id'], proof['report']
+    refs = [('refs/workflow/candidates/' + identity, 'unstable candidate')]
+    if report['diagnosis']:
+        refs.append((repair_ref(identity, report), 'unstable repair report proof'))
+    updates = ['start']
+    for ref, error in refs:
+        current = direct_ref(repo, ref, deadline)
+        require(current is None or current == tip, error)
+        command = 'create' if current is None else 'verify'
+        updates.extend(('option no-deref', f'{command} {ref} {tip}'))
+    updates.extend(('prepare', 'commit', ''))
+    git(repo, 'update-ref', '--stdin', data='\n'.join(updates).encode('ascii'), deadline=deadline)
+
+
 def exchange(worker, message, timeout):
     results = Queue(maxsize=1)
 
@@ -310,7 +366,8 @@ def exchange(worker, message, timeout):
     return read_json(line)
 
 
-def integrate(bin_path, repo, batch, checker, timeout=240, suite=None, checkpoint=None, deadline=None):
+def integrate(bin_path, repo, batch, checker, timeout=240, suite=None, checkpoint=None, deadline=None,
+              *, replay_candidate=False):
     """Only for trusted local revisions. The controller never executes manifest text."""
     batch = normalized_batch(batch)
     checker, base, changes = prepare(repo, batch, checker, suite, deadline)
@@ -325,14 +382,13 @@ def integrate(bin_path, repo, batch, checker, timeout=240, suite=None, checkpoin
                 require(type(reply) is dict, 'invalid engine response')
                 if 'report' in reply:
                     require(worker.wait(timeout=remaining(10, deadline))==0,'invalid result')
-                    # A private ref keeps the candidate reachable. Never update a developer branch.
+                    # Keep the candidate and the exact diagnosed report without changing developer branches.
                     tip=check_report(reply, batch, suite, observed)
-                    target='refs/workflow/candidates/'+reply['id']
-                    known=git(repo,'for-each-ref','--format=%(objectname)',target,deadline=deadline)
-                    if not known:
-                        git(repo,'update-ref',target,tip,'0'*len(tip),deadline=deadline)
+                    if replay_candidate:
+                        require(direct_ref(repo, 'refs/workflow/candidates/' + reply['id'], deadline) == tip,
+                                'original candidate missing or changed; reconcile original')
                     else:
-                        require(known==tip,'unstable candidate')
+                        retain_candidate(repo, reply, tip, deadline)
                     return reply
                 ids = reply['probe']
                 require(set(reply) == {'probe'} and type(ids) is list and all(type(pr) is int and pr in changes for pr in ids)
@@ -348,18 +404,40 @@ def integrate(bin_path, repo, batch, checker, timeout=240, suite=None, checkpoin
                 worker.wait()
 
 
-def revise(repo, report, pr, destination):
+def revise(repo, report, pr, destination, *, receipt_id=None):
     """Start a new branch on the successful batch; leave failed hunks for the owning agent."""
-    require(pr in report['excluded'] and not destination.exists(), 'not excluded or destination exists')
-    require(type(pr) is int and pr > 0 and not git(repo,'remote'), 'private branch only')
-    tip=oid(report['tip'])
-    require(tip in git(repo,'for-each-ref','--format=%(objectname)','refs/workflow/candidates').splitlines(), 'untested tip')
-    change=next(c for c in report['batch']['changes'] if c['pr']==pr)
+    require(type(pr) is int and 0 < pr < 2**64, 'invalid revision PR')
+    require(isinstance(repo, Path) and isinstance(destination, Path), 'repository and destination paths required')
+    repo, destination = repo.absolute(), destination.absolute()
+    require(repo.is_dir() and repo.resolve() == repo and (repo / '.git').is_dir()
+            and physical(repo / '.git', stat.S_ISDIR) and not git(repo, 'remote'), 'private branch only')
+    require(destination.resolve() == destination and destination.parent.is_dir()
+            and not os.path.lexists(destination), 'fresh revision destination required')
+    for parent in destination.parents:
+        require(not os.path.lexists(parent / '.git')
+                and not all(os.path.lexists(parent / entry) for entry in ('HEAD', 'objects', 'refs')),
+                'revision destination overlaps an existing Git repository or its metadata')
+    worktrees = git(repo, 'worktree', 'list', '--porcelain', '-z', binary=True)
+    require(not any(destination.is_relative_to(Path(os.fsdecode(entry[9:])).resolve())
+                    for entry in worktrees.split(b'\0') if entry.startswith(b'worktree ')),
+            'revision destination overlaps a worktree')
+
+    digest = report_sha256(report)
+    batch = normalized_batch(report['batch'])
+    identity = batch_id(batch, report['suite'])
+    require(receipt_id is None or (digest64(receipt_id) and receipt_id == identity),
+            'wrong batch receipt identity')
+    tip = check_report(dict(id=identity, report=report), batch, report['suite'], report['attempts'])
+    require(report['diagnosis'] and pr in report['excluded'], 'not excluded by a diagnosed report')
+    require(direct_ref(repo, 'refs/workflow/candidates/' + identity) == tip, 'original candidate missing or changed')
+    require(direct_ref(repo, f'refs/workflow/repair-reports/{identity}/{digest}') == tip,
+            'exact repair report proof missing or changed; re-integrate from trusted original input')
+    change=next(c for c in batch['changes'] if c['pr']==pr)
     require(not set(change.get('needs',[])).intersection(report['excluded']), 'unresolved prerequisite')
     head=oid(change['head'])
     require(git(repo,'rev-parse',tip+'^{commit}')==tip, 'missing merged base')
     # The original commit is not rebased or force-pushed. Restore the delta with a three-way apply.
-    base=oid(report['batch']['base'])
+    base=batch['base']
     patch=git(repo,'diff','--no-ext-diff','--no-textconv','--binary',base,head,binary=True)
     git(repo,'worktree','add','-b',f'revise-{pr}-{tip[:12]}-{head[:8]}',str(destination),tip)
     if patch:
@@ -480,9 +558,13 @@ def process(args, manifest, *, deadline=None):
         ref = 'refs/workflow/candidates/'+receipt_id
         if completed is None:
             require(not target_exists, 'existing report has no verified local receipt; retain original')
-            known_candidate = git(source_repo, 'for-each-ref', '--format=%(objectname)',ref,deadline=deadline)
+            known_candidate = direct_ref(source_repo, ref, deadline)
+            known_proof = repair_refs_remain(source_repo, receipt_id, deadline)
+            require(not known_proof or known_candidate is not None,
+                    'repair report proof survives without its original candidate; reconcile original')
+            known_result = known_candidate is not None or bool(known_proof)
             if not cursor_exists:
-                require(not known_candidate,
+                require(not known_result,
                         'candidate survives without local receipt; reconcile original before running probes')
                 atomic_json(cursor, record, replace=False)
 
@@ -500,14 +582,15 @@ def process(args, manifest, *, deadline=None):
                                 == row['commit'], 'stored probe candidate is missing')
                     return result
                 require(index == len(probes) < 128, 'invalid probe cursor')
-                require(not known_candidate, 'candidate survives but its probe receipt is incomplete; reconcile original')
+                require(not known_result, 'candidate survives but its probe receipt is incomplete; reconcile original')
                 result = run()
                 require(observation(result)['prs'] == ids, 'probe result order changed')
                 probes.append(dict(sha256=sha(wire(result)), result=result))
                 atomic_json(cursor, record, replace=True)
                 return result
 
-            proof = integrate(engine, source_repo, batch, checker, args.timeout, suite, checkpoint, deadline)
+            proof = integrate(engine, source_repo, batch, checker, args.timeout, suite, checkpoint, deadline,
+                              replay_candidate=known_result)
             require(len(proof['report']['attempts']) == len(record['probes']), 'runner stopped before prior probes')
             completed = dict(sha256=sha(wire(proof)), proof=proof)
             record['completed'] = completed
@@ -522,7 +605,8 @@ def process(args, manifest, *, deadline=None):
                     'stored probe receipt changed')
             observed.append(observation(item['result']))
         tip = check_report(proof, batch, suite, observed)
-        require(git(source_repo, 'rev-parse', '--verify', ref+'^{commit}',deadline=deadline) == tip,
+        require(direct_ref(source_repo, ref, deadline) == tip
+                and git(source_repo, 'rev-parse', '--verify', tip+'^{commit}', deadline=deadline) == tip,
                 'original candidate changed')
         recorded = record['publications']
         require(all(digest64(key) and (pending_publication(issue) or valid_issue(issue, proof['report']))
@@ -613,12 +697,10 @@ def main():
     if args.op=='branches':
         provision(args.source.resolve(),args.destination.resolve(),args.base,args.jobs)
     elif args.op=='revise':
-        report=json.loads(args.report.read_bytes())
-        repo=args.repo.resolve()
-        require(re.fullmatch('[0-9a-f]{64}',report['id']) and
-                git(repo,'rev-parse','--verify','refs/workflow/candidates/'+report['id'])==report['report']['tip'],
-                'unknown candidate')
-        print(revise(repo,report['report'],args.pr,args.destination.resolve()))
+        proof = read_json(read_regular(args.report))
+        require(type(proof) is dict and set(proof) == {'id', 'report'} and digest64(proof['id']),
+                'invalid batch receipt envelope')
+        print(revise(args.repo, proof['report'], args.pr, args.destination, receipt_id=proof['id']))
     else:
         require(args.timeout>0 and args.out.is_dir(),'invalid timeout or missing output directory')
         if args.op=='run':
