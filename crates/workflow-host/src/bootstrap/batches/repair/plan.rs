@@ -12,33 +12,60 @@ use std::collections::BTreeSet;
 #[serde(deny_unknown_fields)]
 struct Envelope {
     area: String,
-    body: Plan,
+    body: Request,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Plan {
-    op: String,
     id: String,
     report_sha256: String,
     issue: u64,
 }
 
-fn parse(bytes: &[u8]) -> R<Plan> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Packet {
+    id: String,
+    report_sha256: String,
+    issue: u64,
+    next: String,
+    next_sha256: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum Request {
+    RepairPlan(Plan),
+    VerificationPacket(Packet),
+}
+
+fn parse(bytes: &[u8]) -> R<Request> {
     team::filter::strict(bytes)?;
     let shape: Value = serde_json::from_slice(bytes).map_err(|_| "无效的修订清单查询")?;
     if !shape.is_object() || !shape["body"].is_object() {
         return Err("修订清单查询及条件必须为对象".into());
     }
     let envelope: Envelope = serde_json::from_slice(bytes).map_err(|_| "无效的修订清单查询")?;
-    let plan = envelope.body;
-    if envelope.area != "integration_query" || plan.op != "repair_plan" {
+    if envelope.area != "integration_query" {
         return Err("无效的修订清单查询".into());
     }
-    if plan.issue == 0 || !is_digest(&plan.id, 64) || !is_digest(&plan.report_sha256, 64) {
+    let (id, digest, issue) = match &envelope.body {
+        Request::RepairPlan(plan) => (&plan.id, &plan.report_sha256, plan.issue),
+        Request::VerificationPacket(packet) => {
+            if packet.id == packet.next
+                || !is_digest(&packet.next, 64)
+                || !is_digest(&packet.next_sha256, 64)
+            {
+                return Err("请使用修订批次及完整报告摘要".into());
+            }
+            (&packet.id, &packet.report_sha256, packet.issue)
+        }
+    };
+    if issue == 0 || !is_digest(id, 64) || !is_digest(digest, 64) {
         return Err("请使用原批次、完整报告摘要及原故障号".into());
     }
-    Ok(plan)
+    Ok(envelope.body)
 }
 
 fn project(tx: &dyn Tx, plan: &Plan) -> Result<R<Value>, Error> {
@@ -95,9 +122,50 @@ fn project(tx: &dyn Tx, plan: &Plan) -> Result<R<Value>, Error> {
     })))
 }
 
+fn project_packet(tx: &dyn Tx, packet: &Packet) -> Result<R<Value>, Error> {
+    let office = Office::get(tx)?;
+    let entries = load(tx)?;
+    let entries = index(&entries)?;
+    let links = read_links(tx)?;
+    checked(&office, &entries, &links)?;
+    let Some(link) = links.iter().find(|link| link.old == packet.id) else {
+        return Ok(Err("原故障尚无已登记的修订关联".into()));
+    };
+    if link.issue != packet.issue
+        || link.next != packet.next
+        || link.old_sha256 != packet.report_sha256
+        || link.next_sha256 != packet.next_sha256
+    {
+        return Ok(Err("两份报告及原故障号须与同一条修订关联一致".into()));
+    }
+    let original = &entries.get(&link.old).ok_or(Error::InvalidData)?.report;
+    let revision = &entries.get(&link.next).ok_or(Error::InvalidData)?.report;
+    let original_tip = original.tip.as_deref().ok_or(Error::InvalidData)?;
+    let revision_tip = revision.tip.as_deref().ok_or(Error::InvalidData)?;
+    // checked validates the one-to-one ordered membership and retained prerequisites.
+    let changes = excluded_changes(original)
+        .zip(&revision.batch.changes)
+        .map(|(old, new)| json!({
+            "pr":new.pr,"jobs":new.jobs,"old_head":old.head,"new_head":new.head,"needs":new.needs
+        }))
+        .collect::<Vec<_>>();
+    let (affected, dependency_only) = job_scopes(original);
+    Ok(Ok(json!({
+        "issue":link.issue,"source":LINK_SOURCE,"suite":original.suite,
+        "original":{"id":link.old,"report_sha256":link.old_sha256,"tip":original_tip},
+        "revision":{"id":link.next,"report_sha256":link.next_sha256,"tip":revision_tip},
+        "changes":changes,"diagnosis":original.diagnosis,
+        "affected":affected,"dependency_only":dependency_only
+    })))
+}
+
 pub(in crate::bootstrap) fn query(db: &SqliteLedger, bytes: &[u8]) -> R<Value> {
-    let plan = parse(bytes)?;
-    db.transact(|tx| project(tx, &plan)).map_err(err)?
+    let request = parse(bytes)?;
+    db.transact(|tx| match &request {
+        Request::RepairPlan(plan) => project(tx, plan),
+        Request::VerificationPacket(packet) => project_packet(tx, packet),
+    })
+    .map_err(err)?
 }
 
 #[cfg(test)]
@@ -268,7 +336,21 @@ mod tests {
             &[],
             false,
         );
+        let packet = json!({"area":"integration_query","body":{
+            "op":"verification_packet","id":old.id(),"report_sha256":fingerprint(&old).unwrap(),
+            "issue":request["body"]["issue"],"next":next.id(),"next_sha256":fingerprint(&next).unwrap()
+        }});
+        assert!(read(&db, &packet).is_err());
+        db.transact(|tx| {
+            let mut office = Office::get(tx)?;
+            let issue = packet["body"]["issue"].as_u64().unwrap();
+            let job = office.items.iter_mut().find(|job| job.id == issue).unwrap();
+            job.review = "independent original ticket review".into();
+            office.put(tx)
+        })
+        .unwrap();
         record(&db, &next);
+        assert!(read(&db, &packet).is_err());
         let successful = json!({"area":"integration_query","body":{
             "op":"repair_plan","id":next.id(),"report_sha256":fingerprint(&next).unwrap(),
             "issue":request["body"]["issue"]
@@ -282,6 +364,67 @@ mod tests {
         let mut linked = expected;
         linked["linked"] = json!({"next":next.id(),"source":LINK_SOURCE});
         assert_eq!(read(&db, &request).unwrap(), linked);
+        assert_eq!(
+            read(&db, &packet).unwrap(),
+            json!({
+                "issue":request["body"]["issue"],"source":LINK_SOURCE,"suite":old.suite,
+                "original":{"id":old.id(),"report_sha256":fingerprint(&old).unwrap(),"tip":old.tip},
+                "revision":{"id":next.id(),"report_sha256":fingerprint(&next).unwrap(),"tip":next.tip},
+                "changes":[
+                    {"pr":1,"jobs":[1],"old_head":old.batch.changes[0].head,
+                     "new_head":next.batch.changes[0].head,"needs":[]},
+                    {"pr":2,"jobs":[2],"old_head":old.batch.changes[1].head,
+                     "new_head":next.batch.changes[1].head,"needs":[]},
+                    {"pr":4,"jobs":[1,4],"old_head":old.batch.changes[3].head,
+                     "new_head":next.batch.changes[2].head,"needs":[1]}
+                ],
+                "diagnosis":[[1,2]],"affected":[1,2],"dependency_only":[4]
+            })
+        );
+        for (key, bad) in [
+            ("id", json!(next.id())),
+            ("issue", json!(true)),
+            (
+                "issue",
+                json!(packet["body"]["issue"].as_u64().unwrap() + 1),
+            ),
+            ("op", json!({"verification_packet":null})),
+            ("next", json!(old.id())),
+            ("next", json!("e".repeat(64))),
+            ("next_sha256", json!(fingerprint(&old).unwrap())),
+            ("report_sha256", json!(fingerprint(&next).unwrap())),
+            ("reason", json!("external")),
+        ] {
+            let mut wrong = packet.clone();
+            wrong["body"][key] = bad;
+            assert!(
+                read(&db, &wrong).is_err(),
+                "accepted altered {key}: {wrong}"
+            );
+        }
+        let duplicate = packet.to_string().replacen(
+            r#""op":"verification_packet""#,
+            r#""op":"verification_packet","op":"verification_packet""#,
+            1,
+        );
+        assert_ne!(duplicate, packet.to_string());
+        assert!(
+            parse(duplicate.as_bytes()).is_err(),
+            "accepted duplicate op"
+        );
+        let duplicate = packet.to_string().replacen(
+            r#""next_sha256":"#,
+            &format!(
+                r#""next_sha256":{},"next_sha256":"#,
+                packet["body"]["next_sha256"]
+            ),
+            1,
+        );
+        assert_ne!(duplicate, packet.to_string());
+        assert!(
+            parse(duplicate.as_bytes()).is_err(),
+            "accepted duplicate next_sha256"
+        );
 
         db.transact(|tx| {
             let mut links = read_links(tx)?;
@@ -294,6 +437,7 @@ mod tests {
         })
         .unwrap();
         assert!(read(&db, &request).is_err());
+        assert!(read(&db, &packet).is_err());
     }
 
     #[test]
