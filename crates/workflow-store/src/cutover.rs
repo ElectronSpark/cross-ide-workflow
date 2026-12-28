@@ -31,6 +31,47 @@ pub struct Plan {
     pub reads_through: u32,
     pub change: Change,
 }
+
+impl Plan {
+    fn has_valid_transition(self) -> bool {
+        self.operation != 0
+            && self.candidate != 0
+            && self.candidate != self.source.instance
+            && match self.change {
+                Change::Relocate { manifest } => manifest != [0; 32],
+                _ => true,
+            }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preview {
+    Ready,
+    /// Historical receipt. The target may no longer have write authority.
+    AlreadyCommitted(Authority),
+    Blocked(PreviewBlock),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewBlock {
+    Cancelled,
+    OperationConflict,
+    WatermarkChanged,
+    SourceChanged,
+    FreezeMismatch,
+    InvalidPlan,
+    Stopped,
+    IncompatibleReader,
+    ReplicaNotCurrent,
+    ReplicaContents,
+    GlobalStop,
+    /// The original effects are unresolved or their control records are invalid.
+    ControlUnverified,
+    /// The resource state is unresolved or its records are invalid.
+    ResourcesUnverified,
+    AuthorityExhausted,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct State {
     writer: Authority,
@@ -63,20 +104,50 @@ fn save(tx: &mut dyn Tx, state: &State) -> Result<()> {
         serde_json::to_vec(state).map_err(|_| Error::InvalidData)?,
     )
 }
+fn cancellation(tx: &dyn Tx, operation: u64) -> Result<Option<Plan>> {
+    tx.get("cutover_cancelled", &operation.to_string())?
+        .as_deref()
+        .map(decode)
+        .transpose()
+}
+
 fn cancelled(tx: &dyn Tx, p: Plan) -> Result<bool> {
-    let key = p.operation.to_string();
-    let Some(raw) = tx.get("cutover_cancelled", &key)? else {
+    let Some(old) = cancellation(tx, p.operation)? else {
         return Ok(false);
     };
-    require(decode::<Plan>(&raw)? == p)?;
+    require(old == p)?;
     Ok(true)
 }
-fn saved(tx: &dyn Tx, plan: Plan) -> Result<Option<Receipt>> {
-    require(!cancelled(tx, plan)?)?;
+
+enum Operation {
+    Open,
+    Committed(Authority),
+    Blocked(PreviewBlock),
+}
+
+fn operation(tx: &dyn Tx, plan: Plan) -> Result<Operation> {
+    if let Some(old) = cancellation(tx, plan.operation)? {
+        return Ok(Operation::Blocked(if old == plan {
+            PreviewBlock::Cancelled
+        } else {
+            PreviewBlock::OperationConflict
+        }));
+    }
     let row = tx.get(RECEIPTS, &plan.operation.to_string())?;
     let rec: Option<Receipt> = row.as_deref().map(decode).transpose()?;
-    require(rec.as_ref().is_none_or(|r| r.plan == plan))?;
-    Ok(rec)
+    Ok(match rec {
+        None => Operation::Open,
+        Some(r) if r.plan == plan => Operation::Committed(r.target),
+        Some(_) => Operation::Blocked(PreviewBlock::OperationConflict),
+    })
+}
+
+fn saved(tx: &dyn Tx, plan: Plan) -> Result<Option<Authority>> {
+    match operation(tx, plan)? {
+        Operation::Open => Ok(None),
+        Operation::Committed(target) => Ok(Some(target)),
+        Operation::Blocked(_) => Err(Error::InvalidData),
+    }
 }
 
 /// Materialize a validated journal prefix. A failed conversion leaves the last
@@ -113,6 +184,99 @@ impl Replica {
         self.tip = Some(head);
         Ok(head)
     }
+}
+
+enum Checked {
+    Ready(State),
+    AlreadyCommitted(Authority),
+    Blocked(PreviewBlock),
+}
+
+/// Check the same journal anchor and inputs used by commit. The next authority
+/// is calculated only in memory and is never exposed by a ready preview.
+fn check(tx: &dyn Tx, plan: Plan, replica: &Replica, anchor: Head) -> Result<Checked> {
+    use PreviewBlock as Block;
+    let blocked = |why| Ok(Checked::Blocked(why));
+    match operation(tx, plan)? {
+        Operation::Open => {}
+        Operation::Committed(target) => return Ok(Checked::AlreadyCommitted(target)),
+        Operation::Blocked(why) => return blocked(why),
+    }
+    let mut state = read(tx)?;
+    let source = state.writer;
+    require(
+        source.lineage == tx.lineage()
+            && [
+                source.instance,
+                source.generation,
+                source.term,
+                source.fence,
+            ]
+            .into_iter()
+            .all(|value| value != 0)
+            && state.min_reader != 0
+            && state.min_reader <= state.max_writer,
+    )?;
+    if tx.lineage() != anchor.lineage || tx.revision() != anchor.revision {
+        return blocked(Block::WatermarkChanged);
+    }
+    if source != plan.source {
+        return blocked(Block::SourceChanged);
+    }
+    if state.min_reader > plan.reads_through {
+        return blocked(Block::IncompatibleReader);
+    }
+    if state.barrier != Some(plan) {
+        return blocked(Block::FreezeMismatch);
+    }
+    if !plan.has_valid_transition() {
+        return blocked(Block::InvalidPlan);
+    }
+    if !state.stops.is_empty() {
+        return blocked(Block::Stopped);
+    }
+    if replica.tip != Some(anchor) {
+        return blocked(Block::ReplicaNotCurrent);
+    }
+    // Compare every bucket, including command-only results and pending effects.
+    let mut count = 0;
+    for bucket in tx.buckets()? {
+        for (key, value) in tx.scan(&bucket, None, usize::MAX)? {
+            if replica.view.get(&(bucket.clone(), key)) != Some(&value) {
+                return blocked(Block::ReplicaContents);
+            }
+            count += 1;
+        }
+    }
+    if replica.view.len() != count {
+        return blocked(Block::ReplicaContents);
+    }
+    match workflow_application::control::check_handover(tx) {
+        Ok(()) => {}
+        Err(Error::Stopped) => return blocked(Block::GlobalStop),
+        Err(Error::InvalidData) => return blocked(Block::ControlUnverified),
+        Err(error) => return Err(error),
+    }
+    match workflow_application::resources::check_handover(tx) {
+        Ok(()) => {}
+        Err(Error::InvalidData) => return blocked(Block::ResourcesUnverified),
+        Err(error) => return Err(error),
+    }
+    let (Some(generation), Some(term), Some(fence)) = (
+        source.generation.checked_add(1),
+        source.term.checked_add(1),
+        source.fence.checked_add(1),
+    ) else {
+        return blocked(Block::AuthorityExhausted);
+    };
+    state.writer = Authority {
+        lineage: tx.lineage(),
+        instance: plan.candidate,
+        generation,
+        term,
+        fence,
+    };
+    Ok(Checked::Ready(state))
 }
 
 #[derive(Clone, Copy)]
@@ -225,15 +389,10 @@ impl<'a> Gate<'a> {
             require(
                 s.stops.is_empty()
                     && s.writer == p.source
-                    && p.operation != 0
-                    && p.candidate != 0
-                    && p.candidate != s.writer.instance
+                    && p.has_valid_transition()
                     && p.reads_through >= s.min_reader
                     && saved(tx, p)?.is_none(),
             )?;
-            if let Change::Relocate { manifest } = p.change {
-                require(manifest != [0; 32])?
-            }
             if let Some(old) = s.barrier {
                 return require(old == p);
             }
@@ -261,42 +420,25 @@ impl<'a> Gate<'a> {
         self.0.transact(|tx| cancelled(tx, p))
     }
     pub fn lookup(&self, p: Plan) -> Result<Option<Authority>> {
-        self.0.transact(|tx| Ok(saved(tx, p)?.map(|r| r.target)))
+        self.0.transact(|tx| saved(tx, p))
+    }
+    /// Read-only advice at the inspected watermark. Commit rechecks in its own transaction.
+    pub fn preview(&self, p: Plan, replica: &Replica) -> Result<Preview> {
+        let anchor = self.0.head().map_err(|_| Error::StoreUnavailable)?;
+        self.0.transact(|tx| match check(tx, p, replica, anchor)? {
+            Checked::Ready(_) => Ok(Preview::Ready),
+            Checked::AlreadyCommitted(target) => Ok(Preview::AlreadyCommitted(target)),
+            Checked::Blocked(why) => Ok(Preview::Blocked(why)),
+        })
     }
     pub fn commit(&self, p: Plan, replica: &Replica) -> Result<Authority> {
         let anchor = self.0.head().map_err(|_| Error::StoreUnavailable)?;
         self.0.transact(|tx| {
-            if let Some(r) = saved(tx, p)? {
-                return Ok(r.target);
-            }
-            let mut s = read(tx)?;
-            require(
-                tx.lineage() == anchor.lineage
-                    && tx.revision() == anchor.revision
-                    && replica.tip == Some(anchor)
-                    && s.barrier == Some(p)
-                    && s.writer == p.source
-                    && s.stops.is_empty()
-                    && s.min_reader <= p.reads_through,
-            )?;
-            // Compare every bucket, including command-only results and pending effects.
-            let mut count = 0;
-            for b in tx.buckets()? {
-                for (k, v) in tx.scan(&b, None, usize::MAX)? {
-                    require(replica.view.get(&(b.clone(), k)) == Some(&v))?;
-                    count += 1;
-                }
-            }
-            require(replica.view.len() == count)?;
-            workflow_application::control::check_handover(tx)?;
-            workflow_application::resources::check_handover(tx)?;
-            let inc = |n: u64| n.checked_add(1).ok_or(Error::InvalidData);
-            s.writer = Authority {
-                lineage: tx.lineage(),
-                instance: p.candidate,
-                generation: inc(s.writer.generation)?,
-                term: inc(s.writer.term)?,
-                fence: inc(s.writer.fence)?,
+            let mut s = match check(tx, p, replica, anchor)? {
+                Checked::Ready(state) => state,
+                Checked::AlreadyCommitted(target) => return Ok(target),
+                Checked::Blocked(PreviewBlock::GlobalStop) => return Err(Error::Stopped),
+                Checked::Blocked(_) => return Err(Error::InvalidData),
             };
             s.barrier = None;
             s.max_writer = p.reads_through;
@@ -460,6 +602,317 @@ pub fn exercise() -> std::result::Result<Vec<String>, String> {
 mod tests {
     use super::*;
     use std::process::Command;
+
+    fn preview_plan(gate: &Gate<'_>) -> Plan {
+        Plan {
+            operation: 1,
+            source: gate.status().unwrap().0,
+            candidate: 2,
+            reads_through: 2,
+            change: Change::Restart,
+        }
+    }
+
+    #[test]
+    fn preview_is_read_only_and_replay_keeps_the_historical_authority() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = SqliteLedger::init(&temp.path().join("preview"), "preview").unwrap();
+        let gate = Gate::start(&db, 1, 2).unwrap();
+        let plan = preview_plan(&gate);
+        let mut replica = Replica::default();
+        gate.freeze(plan).unwrap();
+        let original_head = replica.follow(&db).unwrap();
+        let original_journal = db.backup(None).unwrap();
+        for _ in 0..2 {
+            assert_eq!(gate.preview(plan, &replica), Ok(Preview::Ready));
+            assert_eq!(gate.lookup(plan), Ok(None));
+            assert_eq!(gate.status().unwrap().0, plan.source);
+            assert_eq!(db.head().unwrap(), original_head);
+            assert_eq!(db.backup(None).unwrap(), original_journal);
+        }
+        let committed = gate.commit(plan, &replica).unwrap();
+        assert_eq!(committed.generation, plan.source.generation + 1);
+        let later = Plan {
+            operation: 2,
+            source: committed,
+            candidate: 3,
+            ..plan
+        };
+        gate.freeze(later).unwrap();
+        replica.follow(&db).unwrap();
+        let current = gate.commit(later, &replica).unwrap();
+        let head = db.head().unwrap();
+        let stale = Replica::default();
+        assert_eq!(
+            gate.preview(plan, &stale),
+            Ok(Preview::AlreadyCommitted(committed))
+        );
+        assert_eq!(gate.commit(plan, &stale), Ok(committed));
+        let conflict = Plan {
+            change: Change::RollForward,
+            ..plan
+        };
+        assert_eq!(
+            gate.preview(conflict, &stale),
+            Ok(Preview::Blocked(PreviewBlock::OperationConflict))
+        );
+        assert_eq!(gate.commit(conflict, &stale), Err(Error::InvalidData));
+        assert_eq!(gate.lookup(plan), Ok(Some(committed)));
+        assert_eq!(gate.status().unwrap().0, current);
+        assert_eq!(
+            gate.write(committed, 1, |_| Ok(())),
+            Err(Error::InvalidData)
+        );
+        assert_eq!(db.head().unwrap(), head);
+    }
+
+    #[test]
+    fn a_stop_after_ready_blocks_commit_even_with_a_current_replica() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = SqliteLedger::init(&temp.path().join("preview"), "preview").unwrap();
+        let gate = Gate::start(&db, 1, 2).unwrap();
+        let plan = preview_plan(&gate);
+        let mut replica = Replica::default();
+        gate.freeze(plan).unwrap();
+        replica.follow(&db).unwrap();
+        assert_eq!(gate.preview(plan, &replica), Ok(Preview::Ready));
+        let _stop = gate.stop().unwrap();
+        let stopped_head = replica.follow(&db).unwrap();
+        assert_eq!(
+            gate.preview(plan, &replica),
+            Ok(Preview::Blocked(PreviewBlock::Stopped))
+        );
+        assert_eq!(gate.commit(plan, &replica), Err(Error::InvalidData));
+        assert_eq!(gate.lookup(plan), Ok(None));
+        assert_eq!(gate.status(), Ok((plan.source, true, Some(plan))));
+        assert_eq!(db.head().unwrap(), stopped_head);
+    }
+
+    #[test]
+    fn advancing_the_ledger_after_ready_requires_a_fresh_replica() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = SqliteLedger::init(&temp.path().join("preview"), "preview").unwrap();
+        let gate = Gate::start(&db, 1, 2).unwrap();
+        let plan = preview_plan(&gate);
+        let mut replica = Replica::default();
+        gate.freeze(plan).unwrap();
+        let inspected = replica.follow(&db).unwrap();
+        assert_eq!(gate.preview(plan, &replica), Ok(Preview::Ready));
+
+        db.transact(|tx| tx.put("cutover_test", "unrelated", vec![1]))
+            .unwrap();
+        let advanced = db.head().unwrap();
+        assert_eq!(advanced.revision, inspected.revision + 1);
+        assert_eq!(gate.status(), Ok((plan.source, false, Some(plan))));
+        assert!(matches!(
+            db.transact(|tx| check(tx, plan, &replica, inspected)),
+            Ok(Checked::Blocked(PreviewBlock::WatermarkChanged))
+        ));
+        assert_eq!(
+            gate.preview(plan, &replica),
+            Ok(Preview::Blocked(PreviewBlock::ReplicaNotCurrent))
+        );
+        assert_eq!(gate.commit(plan, &replica), Err(Error::InvalidData));
+        assert_eq!(gate.lookup(plan), Ok(None));
+        assert_eq!(db.head().unwrap(), advanced);
+
+        assert_eq!(replica.follow(&db).unwrap(), advanced);
+        assert_eq!(gate.preview(plan, &replica), Ok(Preview::Ready));
+        assert_eq!(
+            gate.commit(plan, &replica).unwrap().instance,
+            plan.candidate
+        );
+    }
+
+    #[test]
+    fn invalid_frozen_plans_cannot_issue_authority() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = SqliteLedger::init(&temp.path().join("preview"), "preview").unwrap();
+        let gate = Gate::start(&db, 1, 2).unwrap();
+        let valid = preview_plan(&gate);
+        let mut replica = Replica::default();
+        for plan in [
+            Plan {
+                operation: 0,
+                ..valid
+            },
+            Plan {
+                candidate: 0,
+                ..valid
+            },
+            Plan {
+                candidate: valid.source.instance,
+                ..valid
+            },
+            Plan {
+                change: Change::Relocate { manifest: [0; 32] },
+                ..valid
+            },
+        ] {
+            assert_eq!(gate.freeze(plan), Err(Error::InvalidData));
+            // Simulate a structurally readable but invalid persisted barrier.
+            db.transact(|tx| {
+                let mut s = read(tx)?;
+                s.barrier = Some(plan);
+                save(tx, &s)
+            })
+            .unwrap();
+            let frozen = replica.follow(&db).unwrap();
+            assert_eq!(
+                gate.preview(plan, &replica),
+                Ok(Preview::Blocked(PreviewBlock::InvalidPlan))
+            );
+            assert_eq!(gate.commit(plan, &replica), Err(Error::InvalidData));
+            assert_eq!(gate.lookup(plan), Ok(None));
+            assert_eq!(gate.status(), Ok((valid.source, false, Some(plan))));
+            assert_eq!(db.head().unwrap(), frozen);
+            db.transact(|tx| {
+                let mut s = read(tx)?;
+                s.barrier = None;
+                save(tx, &s)
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn exhausted_authority_counters_cannot_issue_authority() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = SqliteLedger::init(&temp.path().join("preview"), "preview").unwrap();
+        let gate = Gate::start(&db, 1, 2).unwrap();
+        let valid = preview_plan(&gate);
+        let mut replica = Replica::default();
+        for source in [
+            Authority {
+                generation: u64::MAX,
+                ..valid.source
+            },
+            Authority {
+                term: u64::MAX,
+                ..valid.source
+            },
+            Authority {
+                fence: u64::MAX,
+                ..valid.source
+            },
+        ] {
+            db.transact(|tx| {
+                let mut s = read(tx)?;
+                s.writer = source;
+                s.barrier = None;
+                save(tx, &s)
+            })
+            .unwrap();
+            let plan = Plan { source, ..valid };
+            gate.freeze(plan).unwrap();
+            let frozen = replica.follow(&db).unwrap();
+            assert_eq!(
+                gate.preview(plan, &replica),
+                Ok(Preview::Blocked(PreviewBlock::AuthorityExhausted))
+            );
+            assert_eq!(gate.commit(plan, &replica), Err(Error::InvalidData));
+            assert_eq!(gate.lookup(plan), Ok(None));
+            assert_eq!(gate.status(), Ok((source, false, Some(plan))));
+            assert_eq!(db.head().unwrap(), frozen);
+        }
+    }
+
+    #[test]
+    fn preview_distinguishes_conflicting_numbers_and_replica_failures() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = SqliteLedger::init(&temp.path().join("preview"), "preview").unwrap();
+        let gate = Gate::start(&db, 1, 2).unwrap();
+        let plan = preview_plan(&gate);
+        let mut replica = Replica::default();
+        gate.write(plan.source, 2, |_| Ok(())).unwrap();
+        let old_source = Authority {
+            instance: 3,
+            ..plan.source
+        };
+        for (proposal, reason) in [
+            (plan, PreviewBlock::FreezeMismatch),
+            (
+                Plan {
+                    source: old_source,
+                    ..plan
+                },
+                PreviewBlock::SourceChanged,
+            ),
+            (
+                Plan {
+                    reads_through: 1,
+                    ..plan
+                },
+                PreviewBlock::IncompatibleReader,
+            ),
+        ] {
+            assert_eq!(
+                gate.preview(proposal, &replica),
+                Ok(Preview::Blocked(reason))
+            );
+        }
+        gate.freeze(plan).unwrap();
+        assert_eq!(
+            gate.preview(plan, &replica),
+            Ok(Preview::Blocked(PreviewBlock::ReplicaNotCurrent))
+        );
+        replica.follow(&db).unwrap();
+        replica
+            .view
+            .remove(&(STATE.to_owned(), "live".to_owned()))
+            .unwrap();
+        assert_eq!(
+            gate.preview(plan, &replica),
+            Ok(Preview::Blocked(PreviewBlock::ReplicaContents))
+        );
+        assert_eq!(gate.commit(plan, &replica), Err(Error::InvalidData));
+        gate.cancel(plan).unwrap();
+        let head = db.head().unwrap();
+        assert_eq!(
+            gate.preview(plan, &replica),
+            Ok(Preview::Blocked(PreviewBlock::Cancelled))
+        );
+        let conflict = Plan {
+            candidate: 3,
+            ..plan
+        };
+        assert_eq!(
+            gate.preview(conflict, &replica),
+            Ok(Preview::Blocked(PreviewBlock::OperationConflict))
+        );
+        assert_eq!(gate.commit(conflict, &replica), Err(Error::InvalidData));
+        assert_eq!(gate.lookup(plan), Err(Error::InvalidData));
+        assert_eq!(db.head().unwrap(), head);
+    }
+
+    #[test]
+    fn preview_fails_closed_with_invalid_resources_or_gate_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = SqliteLedger::init(&temp.path().join("preview"), "preview").unwrap();
+        let gate = Gate::start(&db, 1, 2).unwrap();
+        let plan = preview_plan(&gate);
+        let mut replica = Replica::default();
+        gate.write(plan.source, 1, |tx| {
+            tx.put("resources", "arbiter", b"{".to_vec())
+        })
+        .unwrap();
+        gate.freeze(plan).unwrap();
+        let head = replica.follow(&db).unwrap();
+        assert_eq!(
+            gate.preview(plan, &replica),
+            Ok(Preview::Blocked(PreviewBlock::ResourcesUnverified))
+        );
+        assert_eq!(gate.commit(plan, &replica), Err(Error::InvalidData));
+        assert_eq!(db.head().unwrap(), head);
+
+        db.transact(|tx| tx.put(STATE, "live", b"{".to_vec()))
+            .unwrap();
+        let invalid_head = db.head().unwrap();
+        assert_eq!(gate.preview(plan, &replica), Err(Error::InvalidData));
+        assert_eq!(gate.commit(plan, &replica), Err(Error::InvalidData));
+        assert_eq!(db.head().unwrap(), invalid_head);
+    }
+
     #[test]
     fn pending_effect_and_global_stop_prevent_transfer() {
         use workflow_application::{Service, control::StopScope};
@@ -480,7 +933,11 @@ mod tests {
             .unwrap();
         gate.freeze(plan).unwrap();
         copy.follow(&db).unwrap();
-        assert!(gate.commit(plan, &copy).is_err());
+        assert_eq!(
+            gate.preview(plan, &copy),
+            Ok(Preview::Blocked(PreviewBlock::ControlUnverified))
+        );
+        assert_eq!(gate.commit(plan, &copy), Err(Error::InvalidData));
         gate.cancel(plan).unwrap();
         let plan = Plan {
             operation: 2,
@@ -499,7 +956,11 @@ mod tests {
         let db = SqliteLedger::open(&path, "effects").unwrap();
         let gate = Gate::open(&db).unwrap();
         copy.follow(&db).unwrap();
-        assert!(gate.commit(plan, &copy).is_err());
+        assert_eq!(
+            gate.preview(plan, &copy),
+            Ok(Preview::Blocked(PreviewBlock::GlobalStop))
+        );
+        assert_eq!(gate.commit(plan, &copy), Err(Error::Stopped));
         assert!(gate.lookup(plan).unwrap().is_none());
         assert!(SqliteLedger::open(&path, "effects").is_err());
         drop(db);
