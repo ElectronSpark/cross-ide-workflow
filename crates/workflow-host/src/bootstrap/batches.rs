@@ -1,6 +1,8 @@
 //! Integration imports do not approve publication, budgets or delivery.
 use super::*;
 use crate::batch::Report;
+use crate::batch::remote::{Binding, Event};
+pub(super) mod pr_inbox;
 mod repair;
 
 #[derive(Deserialize)]
@@ -17,6 +19,16 @@ enum Command {
         issue: u64,
         reason: String,
     },
+    BindPr {
+        id: String,
+        report_sha256: String,
+        binding: Binding,
+        reason: String,
+    },
+    ObservePr {
+        binding: String,
+        event: Event,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -31,15 +43,31 @@ struct Entry {
 const KEY: &str = "batches_v1";
 pub(super) const REPAIR_KEY: &str = "batch_repairs_v1";
 
-pub(super) fn check_call(bytes: &[u8]) -> R<()> {
+pub(super) fn check_call(bytes: &[u8], body: &Value, pilot: bool) -> R<()> {
     #[derive(Deserialize)]
     struct Request {
-        #[serde(rename = "body")]
-        _body: Command,
+        body: Command,
     }
-    serde_json::from_slice::<Request>(bytes)
-        .map(|_| ())
-        .map_err(|_| "集成操作格式或字段无效".into())
+    let request: Request =
+        serde_json::from_slice(bytes).map_err(|_| "集成操作格式或字段无效".to_string())?;
+    let object = match request.body {
+        Command::BindPr { .. } => Some("binding"),
+        Command::ObservePr { .. } => Some("event"),
+        _ => None,
+    };
+    if let Some(field) = object {
+        if !pilot {
+            return Err("合成 PR 观察仅可在 Pilot 使用".into());
+        }
+        team::filter::strict(bytes)?;
+        if !serde_json::from_slice::<Value>(bytes).is_ok_and(|value| value.is_object())
+            || !body.is_object()
+            || !body[field].is_object()
+        {
+            return Err("合成 PR 观察请求及收件字段必须为对象".into());
+        }
+    }
+    Ok(())
 }
 fn load(tx: &dyn Tx) -> Result<Vec<Entry>, Error> {
     match tx.get("office", KEY)? {
@@ -60,6 +88,7 @@ fn card(entry: &Entry) -> Result<Value, Error> {
 pub(super) fn view(tx: &dyn Tx, s: &Office) -> Result<Value, Error> {
     let entries = load(tx)?;
     let repairs = repair::projections(tx, s, &entries)?;
+    let mut observations = pr_inbox::projections(tx, s, &entries)?;
     let mut seen = std::collections::BTreeSet::new();
     let mut out = vec![];
     for entry in entries.iter().rev() {
@@ -84,6 +113,9 @@ pub(super) fn view(tx: &dyn Tx, s: &Office) -> Result<Value, Error> {
         if let Some(link) = repairs.get(&r.id()) {
             projected["repair"] = link.clone();
         }
+        if let Some(rows) = observations.remove(&r.id()) {
+            projected["pr_observations"] = Value::Array(rows);
+        }
         out.push(projected);
     }
     Ok(Value::Array(out))
@@ -99,6 +131,13 @@ pub(super) fn apply(tx: &mut dyn Tx, s: &mut Office, b: &Value) -> Result<R<Valu
             issue,
             reason,
         } => repair::apply(tx, s, &old, &next, issue, &reason),
+        Command::BindPr {
+            id,
+            report_sha256,
+            binding,
+            reason,
+        } => pr_inbox::bind(tx, s, id, report_sha256, binding, &reason),
+        Command::ObservePr { binding, event } => pr_inbox::observe(tx, s, &binding, event),
     }
 }
 

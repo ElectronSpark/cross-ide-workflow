@@ -538,6 +538,8 @@ fn wakes_scheduler(route: &Route) -> bool {
                         | "workflow"
                 )
             ) || (v["area"] == "command_center" && v["body"]["op"] == "read")
+                || (v["area"] == "integration"
+                    && matches!(v["body"]["op"].as_str(), Some("bind_pr" | "observe_pr")))
         }),
         Route::Seat(bytes) => !matches!(
             serde_json::from_slice(bytes),
@@ -711,6 +713,29 @@ mod tests {
         assert!(wakes_scheduler(&call("ballot")));
         assert!(wakes_scheduler(&call("activate")));
         assert!(wakes_scheduler(&Route::Command(vec![])));
+    }
+
+    #[test]
+    fn only_synthetic_pr_observations_are_passive_in_integration() {
+        let route = |area, op, request| {
+            Route::Team(
+                None,
+                json!({"area":area,"request":request,"expected":1,"body":{"op":op}})
+                    .to_string()
+                    .into_bytes(),
+            )
+        };
+        let first = "00000000-0000-4000-8000-000000000001";
+        let next = "00000000-0000-4000-8000-000000000002";
+        for op in ["bind_pr", "observe_pr"] {
+            for request in [first, next] {
+                assert!(!wakes_scheduler(&route("integration", op, request)));
+            }
+            assert!(wakes_scheduler(&route("board", op, first)));
+        }
+        for op in ["record", "link_repair", "other"] {
+            assert!(wakes_scheduler(&route("integration", op, first)));
+        }
     }
 
     #[test]

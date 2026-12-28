@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-type Entries<'a> = BTreeMap<String, &'a Entry>;
+pub(super) type Entries<'a> = BTreeMap<String, &'a Entry>;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -21,7 +21,7 @@ struct Link {
     next_sha256: String,
 }
 
-fn valid_reason(reason: &str) -> bool {
+pub(super) fn valid_reason(reason: &str) -> bool {
     let folded = reason.to_ascii_lowercase();
     !reason.trim().is_empty()
         && reason.chars().count() <= 300
@@ -45,7 +45,7 @@ fn valid_reason(reason: &str) -> bool {
         })
 }
 
-fn index(entries: &[Entry]) -> Result<Entries<'_>, Error> {
+pub(super) fn index(entries: &[Entry]) -> Result<Entries<'_>, Error> {
     let mut indexed = BTreeMap::new();
     for entry in entries {
         if indexed.insert(entry.report.id(), entry).is_some() {

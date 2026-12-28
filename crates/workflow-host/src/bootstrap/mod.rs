@@ -34,7 +34,7 @@ mod web;
 mod workflow;
 
 const PROJECT: &str = "workflow-35";
-const BUILD: &str = "5.46.0";
+const BUILD: &str = "5.47.0";
 const ORDER_FLOOR: &[u8] = b"1+order";
 // Resource layout 1 with a reader requirement. A 5.25 reader would silently
 // discard a seat withdrawal and could permit an obsolete decision to pass.
@@ -199,6 +199,12 @@ fn reader_features(tx: &dyn Tx, trust: bool, delivery: bool, stages: bool) -> Re
             return Err(Error::InvalidData);
         }
         features.push("batch-repairs-v1");
+    }
+    if let Some(version) = tx.get("office", batches::pr_inbox::KEY)? {
+        if version != b"1" || !features.contains(&"batches-v1") {
+            return Err(Error::InvalidData);
+        }
+        features.push("batch-pr-observations-v1");
     }
     if let Some(version) = tx.get("office", "priority_version")? {
         if version != b"1" {
@@ -476,6 +482,8 @@ fn open(home: &Path) -> R<SqliteLedger> {
         return Err("运行环境绑定已改变，禁止启动".into());
     }
     resource_center::preflight(&db)?;
+    db.transact(|tx| batches::pr_inbox::preflight(tx))
+        .map_err(err)?;
     Ok(db)
 }
 struct FullBackup {

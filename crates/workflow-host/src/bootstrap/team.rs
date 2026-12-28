@@ -789,7 +789,7 @@ fn handle(
     } else if cmd.area == "validation" {
         validation::check_call(bytes)?;
     } else if cmd.area == "integration" {
-        batches::check_call(bytes)?;
+        batches::check_call(bytes, &cmd.body, pilot)?;
     } else if cmd.area == "proposal" {
         validation::proposal::check_call(bytes)?;
     } else if cmd.area == "sprint" {
