@@ -24,9 +24,11 @@ function valid(p) {
 }
 
 function failure(e) {
-  const code=e?.code ?? e?.status
-  if ([402,429,'ACCOUNT_QUOTA_EXCEEDED','QUOTA','RATE_LIMIT'].includes(code)) return fail('quota')
-  if ([401,403,'ACCOUNT_SIGN_IN_REQUIRED','ACCOUNT_TOKEN_INVALID','INVALID_CREDENTIAL'].includes(code))
+  const codes=[e?.code,e?.status,e?.statusCode,e?.response?.status]
+  const has=(...known)=>known.some(code=>codes.includes(code))
+  if (has(402,'402','ACCOUNT_QUOTA_EXCEEDED','INSUFFICIENT_BALANCE')) return fail('account_exhausted')
+  if (has(429,'429','RATE_LIMIT')) return fail('rate_limited')
+  if (has(401,403,'ACCOUNT_SIGN_IN_REQUIRED','ACCOUNT_TOKEN_INVALID','INVALID_CREDENTIAL'))
     return fail('unauthorized')
   return fail('unconfirmed')
 }
@@ -38,8 +40,12 @@ async function generate(llm,p,signal,expired) {
     provider,model,maxTokens,reasoningEffort:'off',signal,
     messages:[{role:'user',content:[{type:'text',text:p.prompt}]}]
   })) {
-    if (expired()) return fail('expired')
     if (request || (usage && e.type!=='finish')) return fail('unconfirmed')
+    if (e.type==='finish' && e.reason?.kind!=='stop') {
+      const fault=failure(e.reason?.failure)
+      return expired() && fault.error!=='account_exhausted'?fail('expired'):fault
+    }
+    if (expired()) return fail('expired')
     switch (e.type) {
       case 'block-start':
         if (e.blockType!=='text') return fail('unconfirmed')
@@ -58,7 +64,6 @@ async function generate(llm,p,signal,expired) {
         usage={inputTokens:e.usage.inputTokens,outputTokens:e.usage.outputTokens}
         break
       case 'finish':
-        if (e.reason?.kind!=='stop') return failure(e.reason?.failure)
         if (!usage || !content(e.requestId)) return fail('unconfirmed')
         request=digest(e.requestId)
         break
@@ -102,7 +107,8 @@ export async function makeCandidate(p,load,now=Date.now) {
     if (!(await ctx.llm.listModels(provider)).some(x=>x.id===model)) return fail('model_unavailable')
     return await generate(ctx.llm,p,signal,expired)
   } catch (e) {
-    return expired()?fail('expired'):failure(e)
+    const fault=failure(e)
+    return expired() && fault.error!=='account_exhausted'?fail('expired'):fault
   } finally {
     for (const f of mounted.reverse()) {
       try { await f.dispose() } catch { /* The child exits after the one receipt. */ }

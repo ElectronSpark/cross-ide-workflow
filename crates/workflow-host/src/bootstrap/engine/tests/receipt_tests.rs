@@ -133,6 +133,206 @@ fn late_paid_outbox_reuses_original_and_failed_preflight_clears_final_slot() {
     assert_eq!(s.items[0].candidate, "candidate-S7-A1");
 }
 
+fn register_paid_fixture(home: &Path, cfg: &Config, db: &SqliteLedger, job: u64) {
+    command(
+        home,
+        cfg,
+        db,
+        &serde_json::to_vec(&json!({
+            "op":"new","request":format!("{job:036}"),"title":format!("pilot {job}"),
+            "detail":format!("paid fixture {job}")
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+fn permit_fixture(s: &mut Office, job: u64) {
+    let gate = s.native.view("test", false, Some(job));
+    s.native
+        .apply(
+            &json!({"op":"codex_budget","version":gate["version"],"limit":3,
+                "until":now()+600,"evidence":"offline fixture","groups":[job]}),
+            "test",
+            now(),
+            &[job],
+        )
+        .unwrap();
+}
+
+fn route_fixture(job: u64) -> deepseek::Route {
+    deepseek::parse(&json!({"job":job,"maker":"deepseek-harness",
+        "review":"codex","model":deepseek::MODEL,"paid_calls":1,"max_tokens":2048,
+        "runtime_sha256":"a".repeat(64),"disconnect_after_save":true}))
+    .unwrap()
+}
+
+fn reserve_paid_fixture(db: &SqliteLedger, idx: usize, job: u64) -> Request {
+    db.transact(|tx| {
+        let mut office = Office::get(tx)?;
+        permit_fixture(&mut office, job);
+        office.native.dual = Some(route_fixture(job));
+        office.put(tx)?;
+        dispatch_checked(tx, idx, Some("test"))
+    })
+    .unwrap()
+}
+
+fn account_view(db: &SqliteLedger) -> Value {
+    db.transact(|tx| Ok(resource_center::view(tx, &Office::get(tx)?, "test")?["models"].clone()))
+        .unwrap()
+}
+
+#[test]
+fn independent_jobs_can_each_reserve_once_until_account_exhaustion() {
+    let (temp, cfg, db) = setup();
+    let home = temp.path().join("pilot");
+    for (idx, job) in (1..=3_u64).enumerate() {
+        register_paid_fixture(&home, &cfg, &db, job);
+        let req = reserve_paid_fixture(&db, idx, job);
+        assert_eq!(account_view(&db)["paid_starts"], job);
+        assert!(
+            db.transact(|tx| dispatch_checked(tx, idx, Some("test")))
+                .is_err()
+        );
+        let dir = simulated_worker(&home, &db, &req);
+        deepseek::run(&cfg, &dir, &req, req.maker.as_ref().unwrap()).unwrap();
+        pump(&home, &cfg, &db).unwrap();
+
+        let check = db
+            .transact(|tx| dispatch_checked(tx, idx, Some("test")))
+            .unwrap();
+        assert!(check.maker.is_none());
+        let thread = session(check.run);
+        finish(&db, idx, &check, "CLEAN", &thread);
+        let review = db
+            .transact(|tx| dispatch_checked(tx, idx, Some("test")))
+            .unwrap();
+        assert!(review.maker.is_none());
+        finish(&db, idx, &review, "PASS\n已核对候选", &thread);
+        send(&db, &cfg, 10 + job, "accept", job, 1).unwrap();
+        let view = account_view(&db);
+        assert_eq!(view["paid_budget"], "account");
+        assert_eq!(view["account_status"], "unknown");
+        assert_eq!(view["paid_starts"], job);
+        assert!(view["account_balance"].is_null());
+    }
+}
+
+#[test]
+fn original_exhaustion_survives_reopen_and_gates_only_paid_production() {
+    let (temp, cfg, db) = setup();
+    let home = temp.path().join("pilot");
+    register_paid_fixture(&home, &cfg, &db, 1);
+    let req = reserve_paid_fixture(&db, 0, 1);
+    let t = req.maker.as_ref().unwrap();
+    let dir = simulated_worker(&home, &db, &req);
+    expire_operation(&db);
+    pump(&home, &cfg, &db).unwrap();
+    pending(&db, req.run);
+    assert_eq!(account_view(&db)["account_status"], "unknown");
+
+    // The same wrapper saves the terminal reply, then loses the result transport.
+    deepseek::save_exhaustion(&dir, t).unwrap();
+    assert!(!dir.join("result.json").exists());
+    pump(&home, &cfg, &db).unwrap();
+    let proof = json!({"job":1,"run":req.run,"operation":json!(t)["operation"]});
+    let events = audit_run(&db, req.run);
+    assert_eq!(events.len(), 4);
+    let receipt = events.last().unwrap();
+    assert_eq!(receipt["event"], "receipt");
+    assert_eq!(receipt["facts"]["source"], "late");
+    assert_eq!(receipt["facts"]["provider"]["account_exhaustion"], proof);
+    assert_eq!(receipt["facts"]["reconnected"], true);
+    assert_eq!(receipt["facts"]["valid"], false);
+    drop(db);
+
+    let db = open(&home).unwrap();
+    let office = Office::snapshot(&db).unwrap();
+    assert_eq!(office.items[0].state, "blocked");
+    assert_eq!(office.items[0].run, req.run);
+    assert_eq!(office.native.pending(), None);
+    assert_eq!(executor_seat(&db).unwrap()["state"], "free");
+    let view = account_view(&db);
+    assert_eq!(view["paid_budget"], "account");
+    assert_eq!(view["account_status"], "exhausted");
+    assert_eq!(view["account_exhaustion"], proof);
+    assert_eq!(view["paid_starts"], 1);
+    assert!(view["account_balance"].is_null());
+
+    register_paid_fixture(&home, &cfg, &db, 2);
+    db.transact(|tx| {
+        let mut office = Office::get(tx)?;
+        permit_fixture(&mut office, 2);
+        let queued = &office.items[1];
+        office.native.dual = Some(route_fixture(2));
+        assert_eq!(
+            resource_center::models::legacy(tx, &office, queued).unwrap_err(),
+            deepseek::ACCOUNT_EXHAUSTED
+        );
+        office.native.dual = None;
+        assert_eq!(resource_center::models::legacy(tx, &office, queued).unwrap().executor, "codex");
+        for (paid_calls, allow_failover) in [(1, false), (1, true), (0, false)] {
+            let grant = resource_center::models::freeze(tx, &office, &json!({"job":2,"version":0,
+                "complexity":"simple","paid_calls":paid_calls,"allow_failover":allow_failover,
+                "allow_revision":false,"runtime_sha256":if paid_calls==1 {"a".repeat(64)} else {String::new()}
+            }), &json!(3)).unwrap();
+            let pick = grant.choose(tx, &office, queued, &cfg);
+            if paid_calls == 1 && !allow_failover {
+                assert_eq!(pick.unwrap_err(), deepseek::ACCOUNT_EXHAUSTED);
+            } else {
+                let pick = pick.unwrap();
+                assert_eq!(pick.executor, "codex");
+                assert_eq!(pick.fallback, allow_failover);
+            }
+        }
+        office.put(tx)
+    })
+    .unwrap();
+    assert_eq!(account_view(&db)["account_exhaustion"], proof);
+    assert_eq!(account_view(&db)["paid_starts"], 1);
+    assert_eq!(audit_run(&db, req.run), events);
+}
+
+#[test]
+fn rate_limit_does_not_exhaust_account_and_unbound_exhaustion_cannot_settle() {
+    for fault in [
+        "DeepSeek 暂时限流，禁止自动重发",
+        deepseek::ACCOUNT_EXHAUSTED,
+    ] {
+        let (temp, cfg, db) = setup();
+        let home = temp.path().join("pilot");
+        register_paid_fixture(&home, &cfg, &db, 1);
+        let req = reserve_paid_fixture(&db, 0, 1);
+        let dir = simulated_worker(&home, &db, &req);
+        save(
+            &dir.join("result.json"),
+            &serde_json::to_vec(&ResultFile {
+                meter: None,
+                run: req.run,
+                thread: String::new(),
+                text: String::new(),
+                fault: fault.into(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        pump(&home, &cfg, &db).unwrap();
+        if fault == deepseek::ACCOUNT_EXHAUSTED {
+            pending(&db, req.run);
+        } else {
+            let office = Office::snapshot(&db).unwrap();
+            assert_eq!(office.items[0].state, "blocked");
+            assert_eq!(office.native.pending(), None);
+            assert_eq!(office.items[0].error, fault);
+        }
+        let view = account_view(&db);
+        assert_eq!(view["account_status"], "unknown");
+        assert_eq!(view["paid_starts"], 1);
+        assert!(view["account_exhaustion"].is_null());
+    }
+}
+
 #[test]
 fn cross_epoch_cannot_substitute_a_same_number_result_or_marker_after_cold_open() {
     let (temp, c, db) = setup();

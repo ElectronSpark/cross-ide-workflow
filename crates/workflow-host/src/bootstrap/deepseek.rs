@@ -5,6 +5,8 @@ use std::process::Stdio;
 const MAKER: &str = include_str!("../../../../ops/deepseek/maker.mjs");
 pub(super) const MODEL: &str = "deepseek-v4-pro";
 pub(super) const UNCONFIRMED: &str = "DeepSeek 计费结果未决，只核对原操作";
+pub(super) const ACCOUNT_EXHAUSTED: &str = "DeepSeek 账户额度已用尽，停止付费制作";
+const EXHAUSTION_OUTBOX: &str = "account-exhausted.json";
 fn sha(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -98,6 +100,9 @@ pub(super) fn selected(
     j: &Job,
     grant: &resource_center::models::Grant,
 ) -> Result<Ticket, Error> {
+    if s.native.deepseek_exhaustion.is_some() {
+        return Err(Error::Pending);
+    }
     let route = Route {
         job: grant.job,
         maker: "deepseek-harness".into(),
@@ -144,7 +149,7 @@ pub(super) fn ticket(s: &Office, j: &Job) -> Result<Option<Ticket>, Error> {
         }
         return Ok(None);
     }
-    if !r.eligible(s) {
+    if s.native.deepseek_exhaustion.is_some() || !r.eligible(s) {
         return Err(Error::Pending);
     }
     Ok(Some(Ticket {
@@ -155,6 +160,55 @@ pub(super) fn ticket(s: &Office, j: &Job) -> Result<Option<Ticket>, Error> {
     }))
 }
 
+// A terminal provider fault carries only the original operation identifiers.
+// Recovery still requires the exact reserved input and the worker start evidence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Exhaustion {
+    job: u64,
+    run: u64,
+    operation: String,
+}
+impl Exhaustion {
+    fn from_ticket(t: &Ticket) -> Self {
+        Self {
+            job: t.route.job,
+            run: t.run,
+            operation: t.operation.clone(),
+        }
+    }
+    fn result(&self) -> codex::ResultFile {
+        codex::ResultFile {
+            meter: None,
+            run: self.run,
+            thread: String::new(),
+            text: String::new(),
+            fault: ACCOUNT_EXHAUSTED.into(),
+        }
+    }
+    pub(super) fn matches_result(&self, f: &codex::ResultFile) -> bool {
+        self.run == f.run
+            && f.fault == ACCOUNT_EXHAUSTED
+            && f.thread.is_empty()
+            && f.text.is_empty()
+            && f.meter.is_none()
+    }
+}
+pub(super) fn save_exhaustion(dir: &Path, t: &Ticket) -> R<codex::ResultFile> {
+    let receipt = Exhaustion::from_ticket(t);
+    save(
+        &dir.join(EXHAUSTION_OUTBOX),
+        &serde_json::to_vec(&receipt).map_err(|_| UNCONFIRMED)?,
+    )
+    .map_err(|_| UNCONFIRMED)?;
+    Ok(receipt.result())
+}
+pub(super) fn read_exhaustion(dir: &Path, req: &codex::Request) -> Option<Exhaustion> {
+    let ticket = req.maker.as_ref()?;
+    let proof: Exhaustion =
+        serde_json::from_slice(&codex::read_regular(&dir.join(EXHAUSTION_OUTBOX), 256)?).ok()?;
+    (proof == Exhaustion::from_ticket(ticket)).then_some(proof)
+}
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Handoff {
@@ -220,6 +274,7 @@ enum Reply {
         output_tokens: u64,
     },
     Fault {
+        ok: bool,
         error: String,
     },
 }
@@ -326,10 +381,13 @@ pub(super) fn run(
                     text_sha256,
                 }
             }
-            Reply::Fault { error } if error == "quota" => {
-                return Err("DeepSeek 额度不足或限流，禁止自动重发".into());
+            Reply::Fault { ok: false, error } if error == "account_exhausted" => {
+                return save_exhaustion(dir, t);
             }
-            Reply::Fault { error }
+            Reply::Fault { ok: false, error } if error == "rate_limited" => {
+                return Err("DeepSeek 暂时限流，禁止自动重发".into());
+            }
+            Reply::Fault { ok: false, error }
                 if matches!(error.as_str(), "sign_in_required" | "unauthorized") =>
             {
                 return Err("请核对 DeepSeek 账户授权".into());
@@ -346,6 +404,11 @@ pub(super) fn run(
     )
     .map_err(|_| UNCONFIRMED)?;
     Ok(h.result(t))
+}
+
+pub(super) fn outbox_present(dir: &Path) -> R<bool> {
+    Ok(dir.join("handoff.json").try_exists().map_err(err)?
+        || dir.join(EXHAUSTION_OUTBOX).try_exists().map_err(err)?)
 }
 
 fn read(dir: &Path, req: &codex::Request, t: &Ticket) -> Option<Handoff> {
@@ -368,16 +431,18 @@ pub(super) fn reconnect(dir: &Path, j: &Job, req: &codex::Request) -> R<bool> {
         return Ok(false);
     }
     regular_root(dir)?;
-    let Some(h) = read(dir, req, t) else {
-        return Ok(false);
-    };
     if !t.drill() && now().saturating_sub(j.updated) < 10 {
         return Ok(false);
     }
+    let (result, reconnected) = match (read(dir, req, t), read_exhaustion(dir, req)) {
+        (Some(h), None) => (h.result(t), sha(h.text.as_bytes())),
+        (None, Some(exhaustion)) => (exhaustion.result(), sha(ACCOUNT_EXHAUSTED.as_bytes())),
+        _ => return Ok(false),
+    };
     let path = dir.join("result.json");
     if !path.try_exists().map_err(err)? {
-        save(&path, &serde_json::to_vec(&h.result(t)).map_err(err)?)?;
-        save(&dir.join("reconnected"), sha(h.text.as_bytes()).as_bytes())?;
+        save(&path, &serde_json::to_vec(&result).map_err(err)?)?;
+        save(&dir.join("reconnected"), reconnected.as_bytes())?;
     }
     Ok(true)
 }

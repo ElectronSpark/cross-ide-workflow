@@ -430,6 +430,11 @@ fn receive_classified(
     // A consumed preflight cannot leave a review-only slot eligible for a second check.
     let clean =
         (s.native.dual.is_none() && s.native.models.is_none()) || j.phase != "check" || fresh;
+    if let Some(exhaustion) = proof["provider"].get("account_exhaustion") {
+        let exhaustion: deepseek::Exhaustion =
+            serde_json::from_value(exhaustion.clone()).map_err(|_| Error::InvalidData)?;
+        s.native.deepseek_exhaustion.get_or_insert(exhaustion);
+    }
     s.native.settle(j.run, valid && clean)?;
     let app = contexts::for_job(tx, &s, j.id)?;
     j.error.clear();
@@ -717,12 +722,7 @@ fn result_present(home: &Path, j: &Job) -> R<bool> {
     if j.phase == "work"
         && let Some(t) = &j.maker
         && (t.drill() || now().saturating_sub(j.updated) >= 10)
-        && home
-            .join("runs")
-            .join(j.run.to_string())
-            .join("handoff.json")
-            .try_exists()
-            .map_err(err)?
+        && deepseek::outbox_present(&home.join("runs").join(j.run.to_string()))?
     {
         // This is only a wake-up hint. Reconcile checks the original reservation first.
         return Ok(true);

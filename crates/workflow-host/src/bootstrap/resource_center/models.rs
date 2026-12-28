@@ -78,7 +78,9 @@ impl Settings {
         Ok(
             json!({"catalog":policy::catalog(),"version":self.version,"layers":self.layers,
             "jobs":rows,"grant":s.native.models,"seat":SEAT,"pending":s.native.pending(),
-            "paid_starts":s.native.deepseek_used,"account_balance":null}),
+            "paid_budget":"account","paid_starts":s.native.deepseek_used,"account_balance":null,
+            "account_status":if s.native.deepseek_exhaustion.is_some(){"exhausted"}else{"unknown"},
+            "account_exhaustion":s.native.deepseek_exhaustion}),
         )
     }
     pub(super) fn update(&mut self, tx: &dyn Tx, s: &Office, epoch: &str, edit: Edit) -> R<Value> {
@@ -206,6 +208,9 @@ pub(in crate::bootstrap) fn legacy(tx: &dyn Tx, s: &Office, j: &Job) -> R<Pick> 
         .as_ref()
         .is_some_and(|route| route.job == j.id && j.phase == "work");
     if paid {
+        if s.native.deepseek_exhaustion.is_some() {
+            return Err(deepseek::ACCOUNT_EXHAUSTED.into());
+        }
         if role != Role::Make || complexity != Complexity::Simple {
             return Err("原制作许可不覆盖当前设计或复杂任务".into());
         }
@@ -411,6 +416,13 @@ impl Approved {
         let first = self.pick(role, codex, true)?;
         if first.executor != "deepseek-harness" {
             return Ok(first);
+        }
+        if s.native.deepseek_exhaustion.is_some() {
+            let mut pick = self
+                .pick(role, codex, false)
+                .map_err(|_| deepseek::ACCOUNT_EXHAUSTED.to_string())?;
+            pick.reason = "DeepSeek 账户额度已用尽，按原授权使用 Codex，未发出付费请求".into();
+            return Ok(pick);
         }
         let available = if cfg.mode == "pilot" {
             self.grant.runtime_sha256 == "a".repeat(64)

@@ -190,6 +190,19 @@ fn inspect(home: &Path, tx: &dyn Tx, s: &Office, j: &Job) -> E<Observation> {
         })
         .filter(|f| {
             let Some(req) = &req else { return false };
+            let exhaustion = deepseek::read_exhaustion(&dir, req);
+            if exhaustion.is_some() || f.fault == deepseek::ACCOUNT_EXHAUSTED {
+                let Some(exhaustion) = exhaustion.filter(|proof| proof.matches_result(f)) else {
+                    return false;
+                };
+                facts["provider"] = json!({"model":deepseek::MODEL,"provider":"deepseek-account",
+                    "account_exhaustion":exhaustion});
+                facts["reconnected"] = json!(
+                    read(&dir.join("reconnected"), 64)
+                        .is_some_and(|v| v == digest(f.fault.as_bytes()).as_bytes())
+                );
+                return true;
+            }
             if req.maker.is_none() || !f.fault.is_empty() {
                 return true;
             }
@@ -319,7 +332,7 @@ pub(super) fn collect(home: &Path, db: &SqliteLedger, idx: usize, epoch: &str) -
         }
         if let Some(f) = seen.file
             && matched
-            && valid(&j, &f)
+            && (valid(&j, &f) || seen.facts["provider"]["account_exhaustion"].is_object())
             && recovery_action(
                 !s.native.stale(epoch),
                 seat::owns(tx, &s, j.run)?,

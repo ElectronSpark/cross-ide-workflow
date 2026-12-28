@@ -49,6 +49,8 @@ pub(super) struct Budget {
     pub(super) models: Option<resource_center::models::Approved>,
     #[serde(default)]
     pub(super) deepseek_used: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) deepseek_exhaustion: Option<deepseek::Exhaustion>,
     version: u64,
     epoch: String,
     remaining: Option<u64>,

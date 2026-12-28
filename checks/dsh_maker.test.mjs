@@ -122,7 +122,6 @@ test('provider exceptions, quota failures and late replies are redacted without 
     [()=>{throw largeError},'unconfirmed'],
     [async function*(){yield delta;throw largeError},'unconfirmed'],
     [async function*(){yield delta;yield usage;yield finish;throw largeError},'unconfirmed'],
-    [[delta,{type:'finish',reason:{kind:'error',failure:{code:'ACCOUNT_QUOTA_EXCEEDED',message:prompt}}}],'quota'],
     [()=>{throw Object.assign(Error(prompt),{status:403})},'unauthorized']
   ]) {
     const f=fake(events)
@@ -138,6 +137,27 @@ test('provider exceptions, quota failures and late replies are redacted without 
   })
   assert.deepEqual(await f.run(),{ok:false,error:'expired'})
   assert.equal(f.calls.length,1)
+})
+
+test('confirmed account exhaustion and temporary rate limiting have distinct redacted receipts',async()=>{
+  for (const [failure,error] of [
+    [{status:402},'account_exhausted'],
+    [{code:'ACCOUNT_QUOTA_EXCEEDED',status:429},'account_exhausted'],
+    [{code:'INSUFFICIENT_BALANCE'},'account_exhausted'],
+    [{code:'QUOTA',response:{status:429}},'rate_limited'],
+    [{status:429},'rate_limited'],
+    [{code:'RATE_LIMIT'},'rate_limited'],
+    [{code:'QUOTA'},'unconfirmed']
+  ]) {
+    const providerError={...failure,message:prompt}
+    for (const response of [()=>{throw providerError},
+      [delta,{type:'finish',reason:{kind:'error',failure:providerError}}]]) {
+      const f=fake(response)
+      assert.deepEqual(await f.run(),{ok:false,error})
+      assert.equal(f.calls.length,1)
+      assert.deepEqual(f.disposed,[...plugins].reverse())
+    }
+  }
 })
 
 test('permit deadline aborts a waiting stream even before a new chunk is received',async()=>{
