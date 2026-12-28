@@ -149,6 +149,7 @@ async function pause(page, other, inspect) {
   await page.locator('#commandTab').click();
   await page.locator('#commandQuery').fill('#1');
   await draft(page, '停派前的未提交草稿');
+  await other.locator('nav [data-page="work"]').click();
   await other.locator('#togglePause').click();
   await submit(other, 'pause');
   await page.locator('#commandHold').filter({hasText:'暂停'}).waitFor();

@@ -68,6 +68,8 @@ async function client(browser, origin, call, width, log) {
   const code = await page.locator('#pairCode').textContent();
   assert(/^[a-f0-9]{20}$/.test(code));
   await call('approve-browser', {code});
+  await page.locator('nav [data-page="overview"]').waitFor();
+  await page.locator('nav [data-page="work"]').click();
   await page.locator('#planningOpen').waitFor();
   return page;
 }

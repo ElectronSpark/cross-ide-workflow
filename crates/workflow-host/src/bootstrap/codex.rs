@@ -114,8 +114,10 @@ pub(super) fn launch(home: &Path, cfg: &Config, req: &Request) -> R<u32> {
         .spawn()
         .map_err(err)?;
     let pid = child.id();
+    let observed = super::agents::watch(cfg.port, req.run);
     std::thread::spawn(move || {
         let _ = child.wait();
+        drop(observed);
     });
     Ok(pid)
 }

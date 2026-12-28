@@ -181,6 +181,8 @@ enum Route {
     Page,
     Health,
     Status,
+    Agents,
+    Observe(Vec<u8>),
     Pair(String),
     Approve(String),
     Command(Vec<u8>),
@@ -236,13 +238,14 @@ fn route(req: &mut Request, access: &Access) -> Result<Route, u16> {
     match (req.method(), req.url()) {
         (&Method::Get, "/") => return Ok(Route::Page),
         (&Method::Get, "/health") => return Ok(Route::Health),
-        (&Method::Get, "/api/status")
+        (&Method::Get, "/api/status" | "/api/agents")
         | (
             &Method::Post,
             "/api/command"
             | "/api/command/receipt"
             | "/api/pair"
             | "/api/approve-browser"
+            | "/api/agents"
             | "/api/seat"
             | "/api/team",
         ) => {}
@@ -251,6 +254,7 @@ fn route(req: &mut Request, access: &Access) -> Result<Route, u16> {
             "/"
             | "/health"
             | "/api/status"
+            | "/api/agents"
             | "/api/command"
             | "/api/command/receipt"
             | "/api/pair"
@@ -283,7 +287,15 @@ fn route(req: &mut Request, access: &Access) -> Result<Route, u16> {
         return Err(403);
     }
     if req.method() == &Method::Get {
-        return Ok(Route::Status);
+        return Ok(if req.url() == "/api/agents" {
+            Route::Agents
+        } else {
+            Route::Status
+        });
+    }
+    // Only the local controller may relay observations. No paired browser or seat can write.
+    if req.url() == "/api/agents" && key != access.key {
+        return Err(403);
     }
     if !pair && seat.is_none() && one(req, "X-Workflow-Token")? != Some(access.token.as_str()) {
         return Err(403);
@@ -302,7 +314,7 @@ fn route(req: &mut Request, access: &Access) -> Result<Route, u16> {
         return Err(415);
     }
     let size = req.body_length().ok_or(411u16)?;
-    if (pair || approve) && size > 256 {
+    if ((pair || approve) && size > 256) || (req.url() == "/api/agents" && size > 1024) {
         return Err(413);
     }
     if size == 0 {
@@ -336,6 +348,7 @@ fn route(req: &mut Request, access: &Access) -> Result<Route, u16> {
     }
     match req.url() {
         "/api/command/receipt" => Ok(Route::CommandReceipt(data)),
+        "/api/agents" => Ok(Route::Observe(data)),
         "/api/seat" => Ok(Route::Seat(data)),
         "/api/team" => Ok(Route::Team(seat, data)),
         _ => Ok(Route::Command(data)),
@@ -446,6 +459,7 @@ impl Runtime {
             !self.issue.is_empty(),
         )?;
         super::command_center::project_notices(&state, &mut value);
+        value["agents"] = super::agents::project(db, &value, cfg.port, &hash(token)[..24], now());
         Ok(value)
     }
 }
@@ -646,6 +660,14 @@ pub(super) fn serve(home: &Path, cfg: Config, db: SqliteLedger) -> R<bool> {
                     Err(e) => reject(409, &e),
                 },
             },
+            Route::Observe(bytes) => match super::agents::write(&db, &bytes, epoch, now()) {
+                Ok(reply) => json_reply(200, reply),
+                Err(_) => reject(409, "登记条件不符，请核对原会话、状态与版本"),
+            },
+            Route::Agents => match runtime.status(&cfg, &db, &access.token) {
+                Ok(mut snapshot) => json_reply(200, snapshot["agents"].take()),
+                Err(_) => reject(503, "会话投影暂不可用"),
+            },
             Route::Status => match runtime.status(&cfg, &db, &access.token) {
                 Ok(mut snapshot) => {
                     link.render(&mut snapshot);
@@ -696,6 +718,11 @@ mod tests {
     use super::*;
     use tiny_http::TestRequest;
 
+    #[test]
+    fn agent_observations_are_not_dispatch_requests() {
+        assert!(!wakes_scheduler(&Route::Observe(vec![])));
+        assert!(!wakes_scheduler(&Route::Agents));
+    }
     #[test]
     fn reading_notices_does_not_wake_dispatch() {
         let call = |op| {

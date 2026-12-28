@@ -4,6 +4,8 @@ const {chromium}=require('playwright');
 
 const scenarios={
   trace:require('./s710_trace_ui.cjs'),
+  overview:require('./overview_ui.cjs'),
+  overview_pages:require('./overview_pages_ui.cjs'),
   batch:async({page,ui,submit})=>{
     let raw='';
     for await(const chunk of process.stdin)raw+=chunk;
@@ -174,6 +176,7 @@ const scenarios={
   },
 
   async implementation({ui,submit}) {
+    await ui('nav [data-page="work"]').click();
     await ui('#implementationQueue summary').click();
     assert.match(await ui('#implementationQueue').innerText(),/待核准实施 4/);
     await ui('#implementationQueue button').first().click();
@@ -304,6 +307,7 @@ async function main(){
       acceptDownloads:false,serviceWorkers:'block',reducedMotion:'reduce'});
     const ui=selector=>page.locator(selector), errors=[];
     let expected=null,count=0;
+    const overviewRequests=[];
     page.on('pageerror',e=>errors.push(e.message));
     page.setDefaultTimeout(['registration','notices','views'].includes(scenario)?45000:15000);
     await page.route('**/*',route=>{
@@ -311,7 +315,7 @@ async function main(){
       if(url.origin===origin){
         if(req.method()==='GET'&&['/','/api/status','/favicon.ico'].includes(url.pathname))return route.continue();
         if(req.method()==='POST'&&url.pathname==='/api/pair')return route.continue();
-        if(req.method()==='POST'&&url.pathname==='/api/team'){
+        if(scenario!=='overview'&&req.method()==='POST'&&url.pathname==='/api/team'){
           const data=req.postDataJSON();
           if(['filter','view_query','relations','waits','workflow_query','validation_query','proposal_query','defect_query','retrieval_query'].includes(data.area)&&!data.request&&!data.expected)return route.continue();
         }
@@ -324,12 +328,20 @@ async function main(){
           }
         }
       }
+      if(['overview','overview_pages'].includes(scenario))overviewRequests.push(req.method()+' '+url.pathname);
       return route.abort();
     });
     await page.goto(origin);
+    if(scenario==='overview'){
+      await ui('#pairStart').waitFor();
+      assert.equal(await ui('nav [data-page="work"][aria-current="page"]').count(),1);
+      assert(await ui('nav [data-page="overview"]').isHidden());
+      assert(await ui('#overview').isHidden());
+    }
     const [pair]=await Promise.all([page.waitForResponse(origin+'/api/pair'),ui('#pairStart').click()]);
     assert.equal(pair.status(),202);
     console.log(await ui('#pairCode').textContent());
+    await ui('nav [data-page="overview"]').waitFor();
     const submit=async(area,op,want=200)=>{
       expected={area,op};
       const [response]=await Promise.all([page.waitForResponse(r=>r.url()===origin+'/api/team'&&r.request().postDataJSON().area===area),ui('#teamSubmit').click()]);
@@ -339,6 +351,7 @@ async function main(){
     };
     await scenarios[scenario]({page,ui,submit});
     assert.deepEqual(errors,[]);
+    assert.deepEqual(overviewRequests,[]);
     assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
     console.log(JSON.stringify({passed:scenario,count}));
   }finally{await browser.close()}

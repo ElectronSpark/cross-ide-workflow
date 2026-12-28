@@ -10,7 +10,7 @@ const html = fs.readFileSync(path.join(__dirname, '../crates/workflow-host/src/o
 if (process.argv[2]) assert(fs.readFileSync(process.argv[2]).includes(html), 'office.html differs from test binary');
 
 const pages = [
-  'work', 'commandCenter', 'board', 'finder', 'relations', 'inbox', 'retrieval',
+  'overview', 'agents', 'work', 'commandCenter', 'board', 'finder', 'relations', 'inbox', 'retrieval',
   'decisions', 'design', 'sprints', 'workflows', 'validation', 'defects',
   'resources', 'gateway', 'plan', 'ops', 'feedback'
 ];
@@ -36,7 +36,8 @@ async function exercise(browser, width) {
     assert.deepEqual(await links.evaluateAll(buttons => buttons.map(button => button.dataset.page).sort()),
       [...pages].sort());
     assert.deepEqual(await visiblePages(), ['feedback', 'ops', 'plan', 'work']);
-    assert.equal(await nav.locator('button[data-page][hidden]').count(), 14);
+    assert.equal(await nav.locator('button[data-page][hidden]').count(), 16);
+    assert.equal(await nav.locator('#nav-work button[data-page]').first().getAttribute('data-page'), 'overview');
 
     // Isolate navigation from the host while retaining the original button visibility mechanism.
     await tab.evaluate(() => {
@@ -133,7 +134,13 @@ async function exercise(browser, width) {
 
     for (const name of pages) {
       const button = link(name);
+      // The session view rechecks eligibility on entry, even in the offline navigation fixture.
+      if (name === 'agents') await tab.evaluate(() => {
+        access = 'synthetic-nav';
+        state = {team:{},items:[]};
+      });
       await button.click();
+      if (name === 'agents') await tab.evaluate(() => { access = ''; state = null; });
       await current(name);
       assert(await tab.evaluate(() => document.documentElement.scrollWidth <=
         document.documentElement.clientWidth + 1), width + 'px: ' + name + ' overflows the page');
@@ -221,6 +228,7 @@ async function exerciseHistory(browser) {
     tab.setDefaultTimeout(5000);
     tab.on('pageerror', error => faults.push(error.message));
     const link = name => tab.locator('nav button[data-page="'+name+'"]');
+    const navCurrent = name => tab.locator('nav [aria-current="page"][data-page="'+name+'"]');
     const selected = () => tab.locator('nav [aria-current="page"]').getAttribute('data-page');
     const saved = () => tab.evaluate(() => history.state);
     const resourceSummary = tab.locator('#resourceGateSummary');
@@ -236,10 +244,13 @@ async function exerciseHistory(browser) {
     await tab.reload();
     assert.equal(await selected(), 'work');
     assert.equal(await link('resources').isVisible(), false);
+    assert.equal(await link('overview').isVisible(), false);
     assert.deepEqual(await saved(), {page:'work'});
 
     await tab.goto(origin+'/?fixture=1#connect='+access);
+    await navCurrent('overview').waitFor();
     await link('resources').waitFor();
+    await link('work').click();
     await planToggle.click();
     await resourceToggle.click();
     await tab.locator('#workSearch').fill('合成工单 91');
@@ -273,8 +284,8 @@ async function exerciseHistory(browser) {
     assert.equal(await tab.locator('#resourceQueue [data-rank-job]').count(), 3);
     const fresh = await context.newPage();
     await fresh.goto(origin+'/');
-    await fresh.locator('nav button[data-page="resources"]').waitFor();
-    assert.equal(await fresh.locator('nav [aria-current="page"]').getAttribute('data-page'), 'work');
+    await fresh.locator('nav [aria-current="page"][data-page="overview"]').waitFor();
+    assert(await fresh.locator('#overview').isVisible());
     await fresh.close();
 
     await tab.goBack();
@@ -303,6 +314,7 @@ async function exerciseHistory(browser) {
     await tab.waitForFunction(() => document.getElementById('connectionText').textContent==='访问失效');
     assert.equal(await selected(), 'work');
     assert.equal(await link('resources').isVisible(), false);
+    assert.equal(await link('overview').isVisible(), false);
     assert.deepEqual(await saved(), {page:'work'});
     assert.deepEqual(faults, []);
   } finally {

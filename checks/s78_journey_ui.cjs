@@ -156,6 +156,8 @@ async function journey(browser, origin, call, work) {
   const code = await ui('#pairCode').textContent();
   assert(/^[a-f0-9]{20}$/.test(code));
   await call('approve-browser', { code });
+  await ui('#connectionText').filter({hasText:'已连接'}).waitFor();
+  await click('nav [data-page="work"]');
   await click('#work [data-op="new"]');
   await ui('#title').fill('两项合成验收');
   await ui('#detail').fill('- S7-A1\n- S7-A2');
@@ -199,7 +201,12 @@ async function journey(browser, origin, call, work) {
   const hint = original.next[1].text;
   assert.match(hint, /未领取.*待我批准.*下一步/);
   assert(original.next[1].owner && hint.includes(original.next[1].owner));
+  await ui('#workSearch').fill('#1');
+  await ui('#workDetail').filter({hasText:hint}).waitFor();
+  assert(await ui('#dispatchHint').isHidden());
+  await ui('#workSearch').fill('#2');
   await ui('#dispatchReason').filter({hasText:hint}).waitFor();
+  await ui('#workSearch').fill('');
   await ui('#workDetail').filter({hasText:hint}).waitFor();
   await fit(360);
   await ui('#workApprovals button').filter({hasText:/待我批准\s*1/}).click();
@@ -265,6 +272,12 @@ async function journey(browser, origin, call, work) {
     if (id === 1) assert.equal(ready.items[1].run, 0);
     else assert.equal(ready.items[0].state, 'done');
     await click('#refresh');
+    if (used === 6) {
+      await click('[data-page="overview"]');
+      await ui('#overviewAction button').filter({hasText:'待验收 1 张'}).click();
+      assert.equal(await ui('#workSearch').inputValue(),'#' + id);
+      await ui('#workSearch').fill('');
+    }
     await ui('#workList button').filter({hasText:'#' + id}).filter({hasText:'待验收'}).click();
     await ui('#workDetail').filter({hasText:'candidate-S7-A' + id}).waitFor();
     await fit(used === 6 ? 1280 : 360);
@@ -286,6 +299,18 @@ async function journey(browser, origin, call, work) {
   assert.deepEqual(goal.covered, [1, 2]);
   verifyRuns(signed, work);
   await fit(1280);
+  await click('[data-page="board"]');
+  await ui('#boardQuery').fill('#999');
+  assert.equal(await ui('#plan-target-board-1').count(),0);
+  await click('[data-page="overview"]');
+  await ui('#overviewAction button').filter({hasText:/待关目标\s*1/}).click();
+  await ui('#plan-target-board-1').waitFor();
+  await page.goBack();
+  await ui('#overview').waitFor();
+  await page.goBack();
+  await ui('#board').waitFor();
+  assert.equal(await ui('#boardQuery').inputValue(),'#999');
+  await click('[data-page="work"]');
   await ui('#workApprovals button').filter({hasText:/待关目标\s*1/}).click();
   const row = ui('#plan-target-board-1');
   await row.getByRole('button', {name:'关闭目标', exact:true}).click();
@@ -294,6 +319,8 @@ async function journey(browser, origin, call, work) {
   await row.filter({hasText:'已关闭'}).waitFor();
   const closed = await status();
   assert(closed.team.board.goals[0].closed);
+  await click('[data-page="overview"]');
+  assert.doesNotMatch(await ui('#overviewAction').innerText(), /待关目标/);
   verifyRuns(closed, work);
   assert.deepEqual(faults, []);
 }

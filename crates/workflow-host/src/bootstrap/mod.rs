@@ -11,6 +11,7 @@ use std::{
 };
 use workflow_application::{Error, Ledger, Tx};
 use workflow_store::{Head, SqliteLedger};
+mod agents;
 mod antigravity;
 mod batches;
 mod codex;

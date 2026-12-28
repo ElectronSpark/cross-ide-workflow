@@ -5,6 +5,7 @@ const assert=require('node:assert/strict');
 module.exports=async({page,ui,submit})=>{
   const width=page.viewportSize().width;
   assert([1280,360].includes(width));
+  await ui('nav [data-page="work"]').click();
   await ui('#inspectTrace').click();
   await ui('#traceCheckList [data-check=goals]').getByText('有缺口').waitFor();
   const audit=ui('#traceAudit'), detail=ui('#planDetail');

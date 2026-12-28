@@ -52,7 +52,7 @@ button.danger{color:var(--red);border-color:#eac7c7}
 button.danger:hover:not(:disabled){background:#fff4f3;border-color:#b2473c}
 button.flat{border-color:transparent;background:transparent;color:var(--secondary);padding:7px}
 button:disabled{opacity:.5;cursor:default}
-button,select{touch-action:manipulation}
+button,select,summary{touch-action:manipulation}
 :focus-visible{outline:3px solid #c77713;outline-offset:3px}
 svg{flex-shrink:0}button svg,.icon{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .wrap{width:min(1200px,93%);margin-inline:auto}
@@ -431,6 +431,255 @@ body:has(dialog[open]){overflow:hidden}
   #queue .filters{grid-template-columns:minmax(0,1fr) minmax(100px,32%);align-items:center}
   #queue .filters .search,#workMatches{grid-column:1/-1}
 }
+/* Desktop console: quiet navigation, one clear work area, readable rows. */
+:root{
+  --canvas:#f3f6f8;--ink:#162f3a;--secondary:#4f6473;--line:#dce4e9;
+  --accent:#00695e;--tint:#e1f3ef;--shadow:0 1px 2px #142f4206;
+}
+button{transition:background-color .12s,border-color .12s}
+button:not(:disabled):focus-visible,summary:focus-visible{outline:3px solid #d0851f;outline-offset:2px}
+main>section>.heading :is(h1,h2){font-size:24px;line-height:1.4;letter-spacing:-.45px}
+main>section>.heading p{font-size:13px;max-width:80ch}
+main>section>.heading .row{gap:7px}
+main>section>.heading button:not(.primary){font-size:13px}
+main .panel{border-radius:12px}
+.panel>h2,.panel>.between h2,.panel>.team-head h2{font-size:16px}
+.panel h3{font-size:14px}
+main summary{cursor:pointer}
+main summary:hover{color:var(--accent)}
+.facts dd,.gateway-stats dd,.tag,.ov-stat{font-variant-numeric:tabular-nums}
+.revision:not([open]){background:#f8fafb}
+.revision:not([open]) summary{color:var(--secondary)}
+@media screen and (min-width:1024px){
+  body{--sidebar-width:196px;--mast-height:54px;--content-inset:clamp(16px,1.6vw,32px)}
+  .mast{min-height:var(--mast-height)}
+  .brand{font-size:16px;letter-spacing:-.4px}
+  .project{margin-left:5px}
+  .tabs.wrap{background:#122c38;color:#d9e4e8;border:0;padding:6px 10px 14px;scrollbar-color:#56737e transparent}
+  .tabs.wrap button{color:inherit;font-weight:500}
+  .tabs.wrap button svg{color:#9fb9c4}
+  .tabs.wrap .nav-toggle{font-size:12px;font-weight:600;color:#9eb8c4;min-height:28px}
+  .tabs.wrap button[aria-current="page"]{background:#204b52;color:#fff;box-shadow:inset 3px 0 #62d6bd;font-weight:650}
+  .tabs.wrap button[aria-current="page"] svg{color:#79dfc9}
+  .tabs.wrap button:hover:not(:disabled){background:#244654;color:white}
+  .tabs.wrap .nav-group:has([data-page]:not([hidden]))~.nav-group{border-color:#29434e}
+  .tabs.wrap button:focus-visible{outline-offset:-2px}
+  .nav-group{padding:5px 0 7px}
+  .tabs.wrap [data-page]{min-height:33px;gap:10px}
+  .tabs.wrap .nav-toggle svg{width:12px}
+  main>section:not(#work)>.heading{margin-block:2px 18px}
+  .panel>h2,.team-head h2,.panel .between h2{letter-spacing:-.15px}
+  .detail>h2{font-size:19px}
+  main .facts{line-height:1.55;gap:7px 16px}
+  .facts dt{font-size:13px;align-self:start}
+  .stack>.fragment{padding-top:12px}
+  .list button[aria-pressed=true]{box-shadow:inset 3px 0 var(--accent);background:#eef8f5}
+  .list button:hover:not(:disabled){background:#edf5f6}
+  #workList button{padding:10px 13px;gap:3px 8px}
+  #workList button strong{font-size:14px;font-weight:600}
+  #workList button small{font-size:12px;color:var(--muted)}
+  #workList .mono{font-size:12px}
+  #workApprovals{margin:0 0 4px}
+  #workApprovals button,#workApprovals .tag{background:transparent;border:1px solid var(--line);font-size:12px;min-height:28px}
+  #workApprovals button{background:white;color:var(--accent)}
+  #workApprovals button:hover{background:var(--tint)}
+  #work #planningPanel,#work #scheduler{font-size:13px;padding:10px 14px}
+  #queue{margin-top:4px;grid-template-columns:minmax(300px,33fr) minmax(0,67fr)}
+  #workDetail .prose{font-size:14px;line-height:1.8}
+  #workDetail h3{margin-bottom:2px}
+  .team-lane{background:#e9eff2}
+  #columns .team-card{box-shadow:0 1px 3px #18394a08}
+  .team-lane>h3{padding-block:4px;color:var(--secondary)}
+  main .list,#sprintLines,#coverage,#links,#resourceQueue,#commandTurns,#history,.ov-list{scrollbar-width:thin;scrollbar-color:#bfcdd3 transparent}
+  #coverage,#links,#resourceQueue,#commandTurns,#history{max-height:65vh;overflow:auto;padding:3px 8px 4px 3px}
+  #sprintLines .row small{width:100%;line-height:1.5}
+  #resourceTotals>div,.gateway-stats>div{background:#f3f7f8}
+  #history .record{display:grid;grid-template-columns:146px 1fr;font-size:13px}
+  #history .record time{color:var(--secondary)}
+  #commandCenter>.heading .row button{padding:4px 9px;min-height:32px}
+  #commandDesk .fragment p,#commandDesk .field label{font-size:12px}
+  #commandDesk .fragment{padding-top:8px}
+  #commandDesk aside{gap:9px}
+  #commandActions{gap:9px}
+  #commandActions button{justify-self:start}
+  #noticePanel .team-record,#resourceQueue .team-record{padding-block:10px}
+  #gatewayEpoch{max-width:300px}
+  #feedback .panel{max-width:850px}
+  #feedback textarea{min-height:176px}
+}
+@media screen and (min-width:1420px){
+  body{--sidebar-width:212px}
+  .tabs.wrap [data-page]{font-size:14px}
+  main .panel.padded{padding:18px 20px}
+  main .split{gap:18px}
+}
+@media screen and (min-width:1024px) and (max-width:1239px){
+  .team-columns{grid-template-columns:repeat(3,minmax(0,1fr))}
+  #history .record{grid-template-columns:1fr;gap:3px}
+}
+@media screen and (min-width:1024px) and (max-height:830px){
+  .tabs.wrap [data-page]{min-height:28px;padding-block:3px}
+  .tabs.wrap .nav-toggle{min-height:24px;padding-block:2px}
+  .tabs.wrap .nav-group{padding:3px 0}
+  .nav-links{gap:1px}
+}
+#agents .heading {margin-bottom:12px}
+#agentMetrics {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:12px 0}
+#agentMetrics .ov-stat {border:1px solid var(--line);background:var(--paper);padding:10px 14px;border-radius:8px}
+#agentMetrics strong {font-size:20px}
+#agentFilters {margin:12px 0}
+#agentSearch {width:min(31rem,100%)}
+.agent-columns {display:grid;grid-template-columns:minmax(265px,1fr) minmax(0,2fr);gap:14px;align-items:start}
+.agent-columns .overview-block {min-width:0}
+#agentTree ul {list-style:none;padding-left:16px;margin:0}
+#agentTree > ul {padding-left:0}
+#agentTree li {padding-top:4px}
+#agentTree details {margin:0}
+#agentTree summary {cursor:pointer;color:var(--secondary);font-size:12px;padding:3px 5px}
+.agent-select {display:flex;justify-content:space-between;gap:8px;width:100%;text-align:left;min-height:32px;overflow-wrap:anywhere}
+.agent-select[aria-pressed="true"] {color:var(--accent);border-color:var(--accent);background:#eef6f6}
+.agent-select span:last-child {font-size:12px;color:var(--secondary)}
+.agent-facts {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 18px;margin:10px 0}
+.agent-facts div {display:grid;grid-template-columns:minmax(90px,max-content) minmax(0,1fr);gap:8px;padding:7px 0;border-bottom:1px solid var(--line)}
+.agent-facts dd {margin:0;overflow-wrap:anywhere}
+.agent-facts dt {color:var(--secondary)}
+#overview{--ov-gap:clamp(12px,1.25vw,22px);font-variant-numeric:tabular-nums}
+.overview-heading h1{font-size:25px}
+#overviewAll{color:#fff;background:var(--accent);border-color:var(--accent);font-size:13px}
+#overviewAll:hover:not(:disabled){background:#005649}
+.health-line{display:flex;align-items:center;gap:10px;flex-wrap:wrap;border-radius:9px;padding:10px 15px;margin:14px 0}
+.health-line strong{font-size:14px}
+.health-note{flex:1 1 240px;font-size:13px}
+#overview .ov-link{border:none;color:var(--accent);background:transparent;font-size:13px;padding:3px 0;gap:3px;min-height:26px;text-align:left}
+#overview .ov-link:after{content:"";width:6px;height:6px;border:solid currentColor;border-width:1.5px 1.5px 0 0;transform:rotate(45deg);margin:0 4px 0 2px}
+#overview .ov-link:hover{text-decoration:underline;text-underline-offset:3px}
+#overview .health-line .ov-link{color:inherit}
+#overviewMetrics{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));margin-bottom:var(--ov-gap);
+ background:var(--paper);border:1px solid var(--line);border-radius:12px;padding:10px 0;box-shadow:var(--shadow)}
+.ov-metric{position:relative;border:0;flex-direction:column;align-items:flex-start;justify-content:space-between;gap:5px;padding:4px clamp(12px,1.6vw,26px);border-radius:0;background:transparent}
+.ov-metric+.ov-metric{border-left:1px solid var(--line)}
+.ov-metric.total:has(small){display:grid;grid-template-columns:auto minmax(0,1fr);column-gap:10px;align-items:center}
+.ov-metric.total span{grid-column:1/-1}
+.ov-metric.total small{grid-area:2/2;font-size:12px;text-align:left;line-height:1.45;font-weight:500;color:#765214;overflow-wrap:anywhere}
+.ov-metric.total strong{grid-area:2/1}
+.ov-metric.total:has(small):after{display:none}
+@media(max-width:780px){.ov-metric.total:has(small){grid-template-columns:minmax(0,1fr)}.ov-metric.total small{grid-area:3/1}}
+.ov-metric span{display:flex;align-items:center;gap:7px;font-size:13px;color:var(--secondary);font-weight:500}
+.ov-metric span:before{content:"";width:8px;height:8px;border-radius:2px;background:var(--status,#49606b)}
+.ov-metric.running{--status:#3377bd}.ov-metric.queued{--status:#8d9eac}.ov-metric.exceptions{--status:#d48629}.ov-metric.accepted{--status:#179881}
+.ov-metric strong{font-size:clamp(24px,2.2vw,34px);letter-spacing:-1px;line-height:1.2}
+.ov-metric:after{content:"";position:absolute;right:18px;bottom:10px;width:6px;height:6px;border:solid #91a4ae;border-width:1.5px 1.5px 0 0;transform:rotate(45deg)}
+.overview-grid{display:grid;grid-template-columns:minmax(0,1.85fr) minmax(290px,1fr);gap:var(--ov-gap);align-items:start}
+.overview-column{display:grid;gap:var(--ov-gap)}
+.overview-block{padding:16px clamp(15px,1.4vw,22px);border-radius:12px;border:1px solid var(--line);background:var(--paper);box-shadow:var(--shadow)}
+.overview-block h2{font-size:16px;font-weight:660}
+.overview-block>h2,.overview-block>.between{margin-bottom:10px}
+#overview :is(.ov-ticket,.ov-group){border:0;border-top:1px solid #e6edef;border-radius:0}
+.ov-ticket{width:100%;display:grid;grid-template-columns:max-content minmax(0,1fr) max-content;gap:13px;align-items:center;text-align:left;padding:11px 3px;font-weight:400}
+.ov-ticket .mono{color:var(--accent);font-weight:600}
+.ov-copy{display:grid;gap:2px}
+.ov-copy strong{font-size:14px;font-weight:610}
+.ov-copy small{font-size:13px;font-weight:400}
+.ov-ticket .ov-copy strong{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#overviewFocus .ov-copy strong,#overviewFocus .ov-copy small,.ov-group>summary small{white-space:normal;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;overflow-wrap:anywhere}
+#overviewFlow{font-size:13px;color:var(--secondary)}
+#overviewFlow.current{color:var(--accent);font-weight:600}
+.ov-actions{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin-top:14px}
+.ov-actions h3{font-size:14px}
+#overviewAction{display:flex;flex-wrap:wrap;gap:6px 13px;align-items:center;flex:1 1 225px}
+#overview .ov-actions .ov-link{font-weight:600}
+#overviewAction small{font-size:13px}
+#overview .ov-actions .ov-link:focus-visible{outline-offset:2px}
+#overviewHead:empty{display:none}
+#overviewFocus .ov-ticket{background:#f2f7f8;padding:13px;border-radius:9px;border:0}
+#overviewFocus .ov-ticket:hover{background:#e6f2f2}
+#overviewFocus .ov-ticket+.ov-ticket{margin-top:8px}
+.ov-group>summary{display:grid;grid-template-columns:14px 1fr auto;align-items:center;gap:10px;padding:10px 3px;list-style:none}
+.ov-group>summary:before{content:"";display:inline-block;width:6px;height:6px;border:solid var(--secondary);border-width:0 1.5px 1.5px 0;transform:rotate(-45deg)}
+.ov-group[open]>summary:before{transform:rotate(45deg)}
+.ov-group[open]>summary{color:var(--accent)}
+.ov-list{max-height:330px;overflow:auto;background:#f6f9fa;padding:0 12px}
+.ov-empty{font-size:13px;color:var(--secondary);padding:10px 0}
+.ov-stat{display:flex;align-items:baseline;justify-content:space-between;gap:10px;font-size:13px;padding:5px 0}
+.ov-stat>span{color:var(--secondary)}
+.ov-stat strong{text-align:right}
+#overviewSprint,#overviewCapacity,#overviewCosts{display:grid;gap:3px}
+#overviewSprint progress{border-radius:5px;accent-color:var(--accent);width:100%;height:8px;margin:2px 0 10px}
+:is(#overviewSprint,.sprint-progress) progress{appearance:none;border:0;border-radius:6px;background:#e6edef;overflow:hidden}
+:is(#overviewSprint,.sprint-progress) progress::-webkit-progress-bar{background:#e6edef}
+:is(#overviewSprint,.sprint-progress) progress::-webkit-progress-value{background:var(--accent);border-radius:6px}
+:is(#overviewSprint,.sprint-progress) progress::-moz-progress-bar{background:var(--accent);border-radius:6px}
+#resourcePools>small:only-child,#resourcePools>p:only-child{display:block;padding:2px 15px 16px}
+@media(forced-colors:active){:is(#overviewSprint,.sprint-progress) progress{appearance:auto}}
+#overviewSprint small,#overviewCosts small,#overviewCapacity small{font-size:12px;line-height:1.6}
+#overviewCapacity small,#overviewCosts small{padding-top:8px;margin-top:4px;border-top:1px solid var(--line)}
+#overview .overview-column:last-child .ov-link{justify-self:start;margin-top:4px}
+@media(max-width:790px){
+ .overview-grid{grid-template-columns:1fr}
+ #overviewMetrics{grid-template-columns:repeat(3,minmax(0,1fr));row-gap:12px}
+ .ov-metric{padding-inline:9px}.ov-metric:after{display:none}
+ .ov-metric span{font-size:12px;gap:4px}
+ .ov-metric:nth-child(4){border-left:0}
+ .ov-ticket{gap:7px}.ov-ticket .mono{font-size:12px}
+ .ov-ticket .tag{font-size:11px;padding:3px 5px}
+ .overview-block{padding:14px}
+}
+.section-links{display:flex;flex-wrap:wrap;gap:6px 18px;align-items:center;margin:-4px 0 16px;border-bottom:1px solid var(--line)}
+.section-links button{font-size:13px;min-height:34px;line-height:1.5;padding:5px 0 9px;background:none;color:var(--secondary);border:none;border-radius:0}
+.section-links button:hover:not(:disabled),.section-links button:focus-visible{color:var(--accent);background:transparent;box-shadow:inset 0 -2px currentColor}
+main :is(.panel,summary,[tabindex="-1"]){scroll-margin-block:14px}
+#workDetail .action{border-left:3px solid #329482;border-radius:0 8px 8px 0}
+#workDetail .copy h3{font-size:15px}
+#workRegistration{display:flex;flex-wrap:wrap;align-items:center;gap:5px 12px}
+#workRegistration :is(strong,p,small){font-size:12px}
+#workPriority .tag{font-size:12px}
+#workPriority>.row{gap:6px}
+#workPriority small{font-size:12px}
+#workApprovals .revision{font-size:12px;padding:4px 8px}
+.team-card .revision{padding:5px 7px;font-size:12px;border-color:transparent}
+#columns .team-card .revision .fragment{margin-top:5px;padding-top:6px}
+#columns .team-card .team-link{font-weight:620}
+#sprintDetail .sprint-progress{display:grid;grid-template-columns:auto minmax(80px,1fr);align-items:center;gap:16px;background:#edf6f4;color:var(--accent);padding:10px 14px;border-radius:8px}
+.sprint-progress progress{width:100%;height:8px;accent-color:var(--accent)}
+#planActions .revision .team-tools{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));max-height:18rem;overflow:auto}
+#planActions .revision .team-tools button{justify-content:flex-start;text-align:left}
+#inbox #roleList .team-record,#inbox #messages .team-record{border-color:var(--line)}
+#ops .disruptive h3{color:var(--amber)}
+#defects #fieldFailures{max-height:310px;overflow:auto}
+#defects #fieldFailures h3{position:sticky;top:-1px;background:var(--paper);padding-block:5px}
+#gateway .gateway-stats dd{font-size:22px}
+#ops #hostFacts dd,#gateway #gatewayEpoch{font-size:13px}
+@media screen and (min-width:1024px){
+  #commandCenter .command-links{gap:6px}
+  #commandCenter .command-links button.primary{font-size:13px;min-height:34px}
+  #approvalActive .team-record,#noticePanel .team-record{padding:12px 14px}
+  #approvalActive .team-record p{max-width:80ch}
+  #commandDesk article{align-self:stretch;grid-template-rows:auto 1fr}
+  #commandTurns:has(>.empty:only-child){align-content:center}
+  #commandTurns>.empty:only-child{padding-block:38px}
+  #decisionList,#knowledgeList,#messages,#roleList,#retrievalCatalog,#archiveRows{max-height:67vh;overflow:auto;scrollbar-width:thin;padding:4px}
+  #decisionList .team-record,#knowledgeList .team-record,#messages .team-record{border-left:3px solid #b2cfcd}
+  #relationPath{padding:8px;border-radius:8px;background:#eff5f6}
+  #relationPath button{border-color:transparent;background:transparent;color:var(--accent)}
+  #retrievalForm{padding:14px;border-radius:10px;background:#f3f7f8}
+  #retrievalForm :is(input,select){background:var(--paper)}
+  #retrievalForm button.primary{justify-self:start}
+  #designBody .prose{max-width:80ch}
+  #wfSimple,#wfBranch,#wfParallel,#wfDynamic{color:var(--accent);border-color:#b1d3cc}
+  #sprintActions button:last-child{background:var(--accent);border-color:var(--accent);color:white}
+  #sprintActions button:last-child:hover:not(:disabled){background:#00544a}
+  #plan>.split{margin-top:12px}
+  #planActions{padding:10px 14px}
+  #feedback .panel{margin-top:8px;padding:20px 24px}
+  #feedback .field label{font-size:14px;color:var(--ink)}
+  #gateway .split.pair{align-items:start}
+  #gateway .split.pair .facts dd{font-size:13px}
+  #resources #resourceQueue{max-height:70vh}
+  #workflows .stack>.revision:not([open]){padding-block:10px}
+  #workflows .stack>.revision:not([open]) summary{font-size:13px}
+  #validation #batchList,#validation #valApprovals,#validation #valRuns{max-height:55vh;overflow:auto;scrollbar-width:thin}
+  #validation .panel h3,#defects .panel h3{font-size:16px}
+}
 </style>
 </head>
 <body>
@@ -468,6 +717,12 @@ body:has(dialog[open]){overflow:hidden}
       <span>工作台</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
     </button>
     <div class="nav-links" id="nav-work">
+      <button data-page="overview" id="overviewTab" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="10" rx="1.5"/><rect x="14" y="3" width="7" height="6" rx="1.5"/><rect x="3" y="17" width="7" height="4" rx="1.5"/><rect x="14" y="13" width="7" height="8" rx="1.5"/></svg>总览
+      </button>
+      <button data-page="agents" id="agentsTab" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="m7 9 3 2-3 2m6 0h4m-9 7h8"/></svg>Agent 会话中心
+      </button>
       <button data-page="work" aria-current="page">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 14h5l2 3h4l2-3h5M3 14l3-9h12l3 9v6H3z"/></svg>工单中心
       </button>
@@ -580,6 +835,68 @@ body:has(dialog[open]){overflow:hidden}
     <p class="notice warn" id="pauseNotice" hidden></p>
     <div class="notice between" id="result" hidden><span role="status" id="resultText"></span><button id="dismiss">知道了</button></div>
   </div>
+  <section id="overview" aria-labelledby="overviewTitle" hidden>
+    <div class="between overview-heading">
+      <h1 id="overviewTitle">项目总览</h1>
+      <div class="row"><small id="overviewVersion"></small><button id="overviewAll">查看全部工单</button></div>
+    </div>
+    <div id="overviewHealth" class="health-line" role="status"></div>
+    <div id="overviewMetrics" aria-label="工单状态" role="group"></div>
+    <div class="overview-grid">
+      <div class="overview-column">
+        <section class="overview-block" aria-labelledby="focusTitle">
+          <div class="between"><div class="row"><h2 id="focusTitle">当前进展</h2><span id="overviewFlow"></span></div><div id="overviewHead"></div></div>
+          <div id="overviewFocus"></div>
+          <div class="ov-actions"><h3 id="actionTitle">需要你处理</h3><div id="overviewAction" role="group" aria-labelledby="actionTitle"></div></div>
+        </section>
+        <section class="overview-block" aria-labelledby="waitTitle">
+          <div class="between"><h2 id="waitTitle">等待原因与下一步</h2><small id="overviewWaiting"></small></div>
+          <div id="overviewWait"></div>
+        </section>
+        <section class="overview-block" aria-labelledby="recentTitle">
+          <div class="between"><h2 id="recentTitle">最近结果</h2><small>按工单更新时间</small></div>
+          <div id="overviewRecent"></div>
+        </section>
+      </div>
+      <div class="overview-column">
+        <section class="overview-block" aria-labelledby="ovSprintTitle">
+          <h2 id="ovSprintTitle">Sprint 进度</h2>
+          <div id="overviewSprint"></div>
+        </section>
+        <section class="overview-block" aria-labelledby="ovCapacityTitle">
+          <h2 id="ovCapacityTitle">资源与执行席</h2>
+          <div id="overviewCapacity"></div>
+        </section>
+        <section class="overview-block" aria-labelledby="ovCostsTitle">
+          <h2 id="ovCostsTitle">操作与费用</h2>
+          <div id="overviewCosts"></div>
+        </section>
+      </div>
+    </div>
+  </section>
+  <section id="agents" aria-labelledby="agentsTitle" hidden>
+    <div class="heading between">
+      <h1 id="agentsTitle">Agent 会话中心</h1>
+      <div class="row"><small id="agentSnapshot" role="status"></small>
+        <button id="agentDispatch" type="button">项目派发控制</button></div>
+    </div>
+    <div id="agentMetrics" role="group" aria-label="会话指标"></div>
+    <div class="row" id="agentFilters">
+      <label for="agentSearch">筛选会话</label>
+      <input id="agentSearch" type="search" placeholder="名称、会话编号、工单号或模型">
+      <label class="row"><input id="agentOnlyAlerts" type="checkbox">仅异常</label>
+    </div>
+    <div class="agent-columns">
+      <section class="overview-block" aria-labelledby="agentTreeTitle">
+        <div class="between"><h2 id="agentTreeTitle">会话树</h2><small id="agentMatches" aria-live="polite"></small></div>
+        <div id="agentTree"></div>
+      </section>
+      <section class="overview-block" aria-labelledby="agentDetailTitle">
+        <h2 id="agentDetailTitle">会话详情</h2>
+        <div id="agentDetail"></div>
+      </section>
+    </div>
+  </section>
   <section id="work" aria-labelledby="workTitle">
     <div class="heading between">
       <div><h1 id="workTitle">正在读取工单</h1><p id="counts">连接本机服务后显示进度</p></div>
@@ -663,13 +980,13 @@ body:has(dialog[open]){overflow:hidden}
   <section id="commandCenter" aria-labelledby="commandTitle" hidden>
     <div class="heading">
       <div class="between"><h1 id="commandTitle">指挥与审批</h1>
-        <div class="row">
+        <div class="row command-links">
           <button id="jumpApproval">当前申请</button><button id="jumpPermit">派发授权</button>
           <button id="jumpEscalations" hidden>升级中心</button>
           <button id="jumpNotices">通知</button><button id="auditOpen" hidden>按原号查审计</button>
         </div>
       </div>
-      <p>选定原工单，按当前记录提问或追问。提交分析或任务前，先核对同一事项是否已有在办单。</p>
+      <p>先选原单再提问或下达指令。答复申请后，仍需单独启用派发。</p>
       <div id="auditWarning" class="notice bad" role="alert" hidden>审计校验未通过。请立即停止派发，保留原件并核对操作、预扣和回件。请勿补派。</div>
     </div>
     <div class="stack">
@@ -760,7 +1077,7 @@ body:has(dialog[open]){overflow:hidden}
   </section>
   <section id="finder" aria-labelledby="finderTitle" hidden>
     <div class="heading between">
-      <div><h2 id="finderTitle">筛选与报表</h2><p>只查询当前可见的原件。分页与导出核对同一批结果。</p></div>
+      <div><h2 id="finderTitle">筛选与报表</h2><p>选择查询对象和条件，核对结果后导出。原件筛选单独查询。</p></div>
       <button id="findClear">恢复默认条件</button>
     </div>
     <div class="stack">
@@ -857,7 +1174,7 @@ body:has(dialog[open]){overflow:hidden}
   </section>
   <section id="inbox" aria-labelledby="inboxTitle" hidden>
     <div class="heading between">
-      <div><h1 id="inboxTitle">协作收件</h1><p>主控岗 1 管理名册与收件要求。各岗位用自己的临时密钥取件。</p></div>
+      <div><h1 id="inboxTitle">协作收件</h1><p>先查收件进度，再核对岗位名册。各岗位凭自己的临时密钥取件。</p></div>
       <div class="row">
         <button id="seatManage" data-team>岗位密钥</button>
         <button id="addRole" data-team>登记岗位</button>
@@ -932,7 +1249,7 @@ body:has(dialog[open]){overflow:hidden}
   </section>
   <section id="design" aria-labelledby="designTitle" hidden>
     <div class="heading between">
-      <div><h1 id="designTitle">设计中心</h1><p>按来源编号查重。已有需求请沿原号修订，保留逐版记录。</p></div>
+      <div><h1 id="designTitle">设计中心</h1><p>先查需求来源，再登记或修订。签认设计后仍需单独核准实施。</p></div>
       <button id="designCreate" class="primary" data-team>登记需求</button>
     </div>
     <div class="split">
@@ -956,7 +1273,7 @@ body:has(dialog[open]){overflow:hidden}
   </section>
   <section id="sprints" aria-labelledby="sprintTitle" hidden>
     <div class="heading between">
-      <div><h2 id="sprintTitle">Sprint 与连续线</h2><p>按原单核对范围和消耗。开始 Sprint 仍需另行核准派发。</p></div>
+      <div><h2 id="sprintTitle">Sprint 与连续线</h2><p>先选期次，核对未交工单、目标边界和消耗。开始 Sprint 后仍需单独核准派发。</p></div>
       <div id="sprintActions" class="row"></div>
     </div>
     <div class="split">
@@ -983,12 +1300,12 @@ body:has(dialog[open]){overflow:hidden}
     <div id="fieldFailures" class="panel padded stack"></div>
     <div id="defectNotice" class="notice warn" role="alert" hidden></div>
     <section class="panel padded stack tight">
-      <h3>可登记的修前失败</h3>
+      <h3 id="beforeFixTitle">可登记的修前失败</h3>
       <div id="defectFailures" class="stack tight"></div>
     </section>
     <div class="stack">
       <section class="panel padded stack tight">
-        <h3>历史缺陷</h3>
+        <h3 id="pastDefectTitle">历史缺陷</h3>
         <label>查找原件<input id="defectSearch" type="search" placeholder="缺陷号、工单号、症状、原因或用例"></label>
         <small>相似症状只供比对。认定复发、异因或无关须另记判断依据。</small>
         <div class="row" id="defectList"></div>
@@ -998,7 +1315,7 @@ body:has(dialog[open]){overflow:hidden}
   </section>
   <section id="validation" aria-labelledby="valTitle" hidden>
     <div class="heading between">
-      <div><h2 id="valTitle">隔离验证</h2><p>限定一次原单交付、一个已核准的提交和一套固定检查。</p></div>
+      <div><h2 id="valTitle">隔离验证</h2><p>先核对原单与受测版本，再查运行结果。试合并通过仅代表候选验证成功。</p></div>
       <button id="valRefresh">刷新验证记录</button>
     </div>
     <div class="stack">
@@ -1033,7 +1350,7 @@ body:has(dialog[open]){overflow:hidden}
         <div id="extraHistory" class="stack"></div>
       </section>
       <section class="panel padded stack">
-        <h3>受测版本</h3>
+        <h3 id="valVersionTitle">受测版本</h3>
         <div id="valTrust" class="stack tight"></div>
         <div class="row">
           <label>原工单号<input type="number" min="1" step="1" id="valJob"></label>
@@ -1044,16 +1361,16 @@ body:has(dialog[open]){overflow:hidden}
         <div id="valProof" class="stack tight" aria-live="polite"></div>
       </section>
       <section class="panel padded stack">
-        <h3>批准记录</h3>
+        <h3 id="valApprovalTitle">批准记录</h3>
         <div id="valApprovals" class="stack"></div>
-        <h3>运行与回收</h3>
+        <h3 id="valRunTitle">运行与回收</h3>
         <div id="valRuns" class="stack" aria-live="polite"></div>
       </section>
     </div>
   </section>
   <section id="workflows" aria-labelledby="workflowTitle" hidden>
     <div class="heading between">
-      <div><h2 id="workflowTitle">工作流</h2><p>对比草案和已冻结版本。原单按绑定版本执行。</p></div>
+      <div><h2 id="workflowTitle">工作流</h2><p>先选模板或打开样例，预演后再冻结。原单按绑定版本执行。</p></div>
       <button id="wfRefresh">刷新版本与实例</button>
     </div>
     <div class="stack">
@@ -1089,13 +1406,13 @@ body:has(dialog[open]){overflow:hidden}
           <button id="wfCheck">核对绑定</button></div>
         <div id="wfBinding" class="stack tight"></div>
         <div id="wfApprovals" class="stack tight"></div>
-        <h3>实例与检查点</h3><div id="wfInstances" class="stack tight"></div>
+        <h3 id="wfInstanceTitle">实例与检查点</h3><div id="wfInstances" class="stack tight"></div>
       </section>
     </div>
   </section>
   <section id="resources" aria-labelledby="resourceTitle" hidden>
     <div class="heading between">
-      <div><h1 id="resourceTitle">资源管理中心</h1><p>按池查占用与授权，按工单核对各阶段的需求和等待条件。</p></div>
+      <div><h1 id="resourceTitle">资源管理中心</h1><p>先查池容量与占用，再按工单核对依赖、使用许可和调度条件。</p></div>
       <div id="resourceCreate" class="team-tools"></div>
     </div>
     <div class="stack">
@@ -1123,7 +1440,7 @@ body:has(dialog[open]){overflow:hidden}
         <div id="resourceQueue" class="stack"></div>
       </section>
       <section class="panel padded stack" aria-label="发现与事件">
-        <h2>发现与事件</h2>
+        <h2 id="resourceEventsTitle">发现与事件</h2>
         <div id="resourceProposals" class="stack"></div>
         <div id="resourceEvents" class="stack tight resource-history"></div>
       </section>
@@ -1131,40 +1448,10 @@ body:has(dialog[open]){overflow:hidden}
   </section>
   <section id="gateway" aria-labelledby="gatewayTitle" hidden>
     <div class="heading between">
-      <div><h1 id="gatewayTitle">入口与通道</h1><p>管理 Antigravity 本机接入、岗位协议和已绑定的 Codex 派发。不会自动改用其他供应商。</p></div>
+      <div><h1 id="gatewayTitle">入口与通道</h1><p>先看通道额度与适用目标，再核实本机入口。不会自动切换供应商。</p></div>
       <span id="gatewayEpoch" class="tag mono"></span>
     </div>
     <div class="stack">
-      <section id="agPanel" class="panel padded stack" aria-labelledby="agTitle" hidden>
-        <div class="between">
-          <div class="row"><h2 id="agTitle">Antigravity 一句话接入</h2><span id="agStatus" class="tag"></span></div>
-          <div class="row">
-            <button id="agEnable" class="primary" data-team>启用 Antigravity</button>
-            <button id="agDisable" class="danger" data-team hidden>撤销接入</button>
-          </div>
-        </div>
-        <div id="agRoleHint" class="notice warn between" hidden>
-          <span>请主控先在「协作收件」登记或启用岗位 40004，所属组留空。</span>
-          <button data-go="inbox">前往协作收件</button>
-        </div>
-        <p id="agFault" class="notice bad" hidden></p>
-        <div class="stack tight">
-          <p>启用后，在 Antigravity 中打开「运行维护」所示的工程根目录。核对 <code>GEMINI.md</code>，只信任已确认的工程目录。无需手动配置密钥。</p>
-          <div id="agPromptBox">
-            <p id="agPrompt">请按根目录 GEMINI.md 接入协作工作台，核验本岗全部接口并报告状态，暂不领取任务。</p>
-            <button id="agCopy">复制提示词</button>
-          </div>
-          <small id="agCopyStatus" role="status"></small>
-        </div>
-        <div class="stack tight fragment">
-          <div class="row" id="agCheck">
-            <span>保留岗位 #40004</span>
-            <span>最近核验成功　<time id="agLastSeen"></time></span>
-            <span>接入方式　<span id="agTransport"></span></span>
-          </div>
-          <small>核验成功仅说明本机接口在当时可用，无法据此确认模型在线。重新启用或宿主冷启动后，原连接须重新调用 <code>workflow_connect</code>。</small>
-        </div>
-      </section>
       <div class="split pair">
         <section class="panel padded stack" aria-labelledby="codexTitle">
           <div class="between"><h2 id="codexTitle">Codex 派发授权</h2><span id="codexState" class="tag"></span></div>
@@ -1201,6 +1488,36 @@ body:has(dialog[open]){overflow:hidden}
           </div>
         </section>
       </div>
+      <section id="agPanel" class="panel padded stack" aria-labelledby="agTitle" hidden>
+        <div class="between">
+          <div class="row"><h2 id="agTitle">Antigravity 一句话接入</h2><span id="agStatus" class="tag"></span></div>
+          <div class="row">
+            <button id="agEnable" class="primary" data-team>启用 Antigravity</button>
+            <button id="agDisable" class="danger" data-team hidden>撤销接入</button>
+          </div>
+        </div>
+        <div id="agRoleHint" class="notice warn between" hidden>
+          <span>请主控先在「协作收件」登记或启用岗位 40004，所属组留空。</span>
+          <button data-go="inbox">前往协作收件</button>
+        </div>
+        <p id="agFault" class="notice bad" hidden></p>
+        <div class="stack tight">
+          <p>启用后，在 Antigravity 中打开「运行维护」所示的工程根目录。核对 <code>GEMINI.md</code>，只信任已确认的工程目录。无需手动配置密钥。</p>
+          <div id="agPromptBox">
+            <p id="agPrompt">请按根目录 GEMINI.md 接入协作工作台，核验本岗全部接口并报告状态，暂不领取任务。</p>
+            <button id="agCopy">复制提示词</button>
+          </div>
+          <small id="agCopyStatus" role="status"></small>
+        </div>
+        <div class="stack tight fragment">
+          <div class="row" id="agCheck">
+            <span>保留岗位 #40004</span>
+            <span>最近核验成功　<time id="agLastSeen"></time></span>
+            <span>接入方式　<span id="agTransport"></span></span>
+          </div>
+          <small>核验成功仅说明本机接口在当时可用，无法据此确认模型在线。重新启用或宿主冷启动后，原连接须重新调用 <code>workflow_connect</code>。</small>
+        </div>
+      </section>
       <details class="panel padded">
         <summary>模拟通道与验收判据 · 只读</summary>
         <div class="stack" id="simulated">
@@ -1283,21 +1600,21 @@ body:has(dialog[open]){overflow:hidden}
           <small>从私有运行目录的“打开工作台.html”进入，浏览器可保留长期访问权，直到清除站点数据或更换凭据。临时配对仅限本标签页，关闭标签页或服务重启后需重新配对。</small>
         </div>
         <div class="panel padded stack">
-          <h2>服务操作</h2>
+          <h2 id="serviceOpsTitle">服务操作</h2>
           <div>
             <div class="operation"><div><h3 id="pauseTitle">暂停派发</h3><p id="pauseHelp">保留工单和在途记录。</p></div><button id="opsToggle" data-op="pause" disabled>暂停</button></div>
             <div class="operation"><div><h3>创建备份</h3><p>备份本机项目的当前记录。</p></div><button data-op="backup" disabled>备份</button></div>
-            <div class="operation"><div><h3>重启服务</h3><p>本页会尝试重连。临时配对将失效，请保留本页重新配对。</p></div><button data-op="restart" disabled>重启</button></div>
-            <div class="operation"><div><h3>安全停止</h3><p>停止后须从原启动入口重新启动。</p></div><button data-op="stop" class="danger" disabled>安全停止</button></div>
+            <div class="operation disruptive"><div><h3>重启服务</h3><p>本页会尝试重连。临时配对将失效，请保留本页重新配对。</p></div><button data-op="restart" disabled>重启</button></div>
+            <div class="operation disruptive"><div><h3>安全停止</h3><p>停止后须从原启动入口重新启动。</p></div><button data-op="stop" class="danger" disabled>安全停止</button></div>
             <p class="notice warn" id="busyNotice" hidden>有操作在途或待核。请等当前步骤结束并核清结果，再重启或停止。</p>
           </div>
         </div>
       </div>
-      <article class="panel padded stack"><h2>最近记录</h2><div id="history"></div></article>
+      <article class="panel padded stack"><h2 id="opsHistoryTitle">最近记录</h2><div id="history"></div></article>
     </div>
   </section>
   <section id="feedback" aria-labelledby="feedbackTitle" hidden>
-    <div class="heading"><h1 id="feedbackTitle">使用反馈</h1><p>默认带入刚才浏览的页面，也可另选主题。切换页面或主题会保留意见，刷新或关闭标签页前请导出到本机。</p></div>
+    <div class="heading"><h1 id="feedbackTitle">使用反馈</h1><p>已选上次浏览的页面，可切换主题分别填写。意见仅保留在本页，刷新或关闭前请先导出。</p></div>
     <div class="panel padded stack">
       <div class="split pair">
         <div class="field"><label for="topic">反馈主题</label><select id="topic"></select></div>
@@ -1565,6 +1882,46 @@ function commandFor(item,focus) {
     if(focus) $(focus)?.scrollIntoView({block:"start"});
   });
 }
+// Shortcuts stay within the current page. Only reveal an existing, permitted
+// section. Do not invoke a submit button or persist the user's choice.
+const sectionLinks = {
+  board:[["columns","工作队列"],["coverage","目标覆盖"],["links","工单关系"]],
+  finder:[["findKind","设置条件"],["proofFilters","查集成与验证原件"],["findSummary","查询结果"]],
+  plan:[["traceAudit","查看对账"],["planSearch","查清单条目"],["planDetail","阅读当前条目"]],
+  workflows:[["wfTemplates","模板与版本"],["wfJob","绑定范围"],["wfInstanceTitle","实例与检查点"]],
+  validation:[["batchTitle","试合并"],["extraChecksTitle","验证提案"],["valVersionTitle","受测版本"],["valApprovalTitle","批准记录"],["valRunTitle","运行与回收"]],
+  defects:[["fieldFailures","宿主与集成"],["beforeFixTitle","修前失败"],["defectSearch","查历史缺陷"]],
+  resources:[["resourceQuery","查资源池"],["resourceQueueTitle","查看等待条件"],["resourceEventsTitle","发现与事件"]],
+  ops:[["hostFacts","运行状态"],["recoverHelp","备份与恢复指引"],["serviceOpsTitle","服务操作"],["opsHistoryTitle","最近记录"]]
+};
+function prepareSectionLinks(name) {
+  const links=sectionLinks[name];
+  if(!links) return;
+  const section=$(name);
+  let bar=section.querySelector(".section-links");
+  if(!bar) {
+    bar=group("section-links");
+    bar.setAttribute("role","group");
+    bar.setAttribute("aria-label","本页定位");
+    for(const [id,label] of links) {
+      const target=$(id);
+      const button=viewButton(label,()=>{
+        if(target.closest("[hidden]")) return;
+        if(target.tagName==="DETAILS") target.open=true;
+        const point=target.tagName==="DETAILS"?target.querySelector("summary"):target;
+        if(!point.matches("button,input,select,summary"))point.tabIndex=-1;
+        point.focus({preventScroll:true});
+        (target.closest(".panel") || target).scrollIntoView({block:"start"});
+        point.scrollIntoView({block:"nearest"});
+      });
+      button.setAttribute("aria-controls",id);
+      bar.append(button);
+    }
+    section.querySelector(".heading").after(bar);
+  }
+  for(const button of bar.children)
+    button.hidden=!!$(button.getAttribute("aria-controls")).closest("[hidden]");
+}
 function page(name,feedbackTopic) {
   if (!availablePage(name)) return;
   if (name === "feedback") selectFeedback(feedbackTopic ?? document.querySelector("[data-page][aria-current=page]")?.dataset.page);
@@ -1575,6 +1932,9 @@ function page(name,feedbackTopic) {
     show(button.dataset.page,active);
   }
   updateNavigation();
+  prepareSectionLinks(name);
+  if(name==="overview" && state) renderOverview();
+  if(name==="agents") renderAgents();
   if(name==="workflows")loadWorkflow();
   if(name==="validation")loadValidation();else clearValidation();
   if(name==="defects")loadDefects();else clearDefects();
@@ -1750,7 +2110,8 @@ function renderWorkDetail(item) {
   const position = siblings.indexOf(item);
   const nextHelp = live(item) && item.state === "queued" && position > 0 && !finished(siblings[position-1])
     ? "等待前一项 #"+siblings[position-1].id+" 通过验收。" : help;
-  const copy = group("copy",el("h3",hint?.stage || title),el("p",hint?.text || nextHelp));
+  const stage=hint?.stage && hint.text?.startsWith(hint.stage) ? "下一步" : hint?.stage || title;
+  const copy = group("copy",el("h3",stage),el("p",hint?.text || nextHelp));
   for(const r of merges){
     const refs=r.batch.changes.filter(c=>c.jobs.includes(item.id)).map(c=>"本地 PR "+c.pr+" · "+batchState(r,c.pr));
     copy.append(el("p",(refs.join("、")||"集成故障")+" · 候选 "+r.tip.slice(0,12)+(r.issue?" · 故障 #"+r.issue:"")));
@@ -1761,8 +2122,7 @@ function renderWorkDetail(item) {
   if (hint?.kind==="approval" || hint?.kind==="activate") {
     const r=state.team.command_center.requests.find(r=>r.active&&r.id===hint.request);
     if(r) copy.append(viewButton(hint.kind==="approval"?"核对申请 #"+r.id:"查看待启用范围",()=>focusApproval(r,hint.kind==="activate")));
-  } else if(hint?.kind==="close") copy.append(viewButton("到看板关闭目标",()=>navigate("board",
-    ()=>$("plan-target-board-"+item.group)?.scrollIntoView({block:"center"}))));
+  } else if(hint?.kind==="close") copy.append(viewButton("到看板关闭目标",()=>jumpToGoal(item.group)));
   if(verification){
     if(item.state==="acceptance"&&!verification.ready){
       copy.replaceChildren(el("h3",verification.step?"正在验证 · "+valStep[verification.step]:verification.pending?"等待隔离验证":"签收前需要核查验证证据"));
@@ -1797,8 +2157,8 @@ function renderWorkDetail(item) {
   detail.append(next);
   const needs=jobRequirements(item,hint);
   if(needs)detail.append(needs);
-  if(receipt) detail.append(registrationReceipt(receipt));
-  if(rank.base||rank.suggested)detail.append(priorityView(rank));
+  // Keep current blockers and evidence ahead of registration history.
+  if(rank.blocked||rank.diff) detail.append(priorityView(rank));
   const related=toolsRow();
   if(state.team?.command_center) {
     const button=viewButton("就此单提问与审批",()=>commandFor(item));
@@ -1813,9 +2173,7 @@ function renderWorkDetail(item) {
   if (item.error) detail.append(el("p",item.error,"notice bad"));
   if (item.reason) detail.append(evidence("处理意见",item.reason));
   const revising = item.phase === "work" && item.prior?.length;
-  detail.append(fieldList(["来源",item.origin],[item.plan?.held?"领取状态":"当前负责人",item.plan?.held?"主动挂起，未派发":workOwner(item)],["执行次数",item.attempt ? String(item.attempt) : "未领取"],
-    ["最近操作号",item.run ? String(item.run) : ""],["执行方",revising ? "" : item.author],
-    ["独验方",revising ? "" : item.reviewer]),evidence("任务要求与验收标准",item.detail));
+  detail.append(evidence("任务要求与验收标准",item.detail));
   if(item.plan?.brief) detail.append(evidence("本次候选范围",item.plan.brief));
   if (revising) {
     detail.append(el("small","尚无新候选。上次退回的候选和意见保存在历史记录中。"));
@@ -1824,6 +2182,14 @@ function renderWorkDetail(item) {
     if (item.review) detail.append(evidence("独验意见",item.review,true));
     if (!item.candidate && !item.review) detail.append(el("small","尚无候选或独验证据。"));
   }
+  if(receipt) detail.append(registrationReceipt(receipt));
+  if((rank.base||rank.suggested)&&!rank.blocked&&!rank.diff)detail.append(priorityView(rank));
+  const attribution=expand("来源与执行记录"+(item.run?" · 操作 #"+item.run:""),
+    fieldList(["来源",item.origin],[item.plan?.held?"领取状态":"当前负责人",item.plan?.held?"主动挂起，未派发":workOwner(item)],
+      ["执行次数",item.attempt ? String(item.attempt) : "未领取"],["最近操作号",item.run ? String(item.run) : ""],
+      ["执行方",revising ? "" : item.author],["独验方",revising ? "" : item.reviewer]));
+  attribution.open=item.state==="uncertain";
+  detail.append(attribution);
   if (item.prior?.length) detail.append(group("fragment stack tight",el("h3","历史记录"),...item.prior.map(revision)));
 }
 // Sort projections only. Persisted ticket IDs and the order within a group never change.
@@ -1980,26 +2346,39 @@ function implementationSummary(box) {
     detail.append(viewButton(name+" · 需求 #"+q.id+" · "+q.card.id,()=>openImplementation(q)));
   }
   if(queue.length) box.append(detail);
-  else box.append(badge("待核准实施 0"));
 }
 function workSummary(model) {
   const box=$("workApprovals");
   box.hidden=!model || !state.items.length;
   if(box.hidden) return;
   const {active,approve,activate}=actionCounts(model);
-  const closed=state.team?.board?.goals.filter(g=>g.closable&&!g.closed)||[];
-  const button=(label,entries,action)=>entries.length ? viewButton(label+" "+entries.length,()=>action(entries[0])) : badge(label+" 0");
-  box.replaceChildren(
-    el("small","派发申请"),button("待我批准",approve,r=>focusApproval(r)),
+  const goals=state.team?.board?.goals||[];
+  const closed=goals.filter(g=>g.closable&&!g.closed&&!g.conflict);
+  const button=(label,entries,action)=>entries.length ? viewButton(label+" "+entries.length,()=>action(entries[0])) : null;
+  box.replaceChildren(...[
+    el("small","快捷办理"),button("待我批准",approve,r=>focusApproval(r)),
     button("已批准待启用",activate,r=>focusApproval(r,true)),
-    button("在途",state.items.filter(j=>["running","reviewing","uncertain"].includes(j.state)),jumpToOrder),
+    button("在途",state.items.filter(j=>["running","reviewing"].includes(j.state)),jumpToOrder),
+    ...(state.items.some(j=>j.state==="uncertain")?[button("原操作待核",state.items.filter(j=>j.state==="uncertain"),jumpToOrder)]:[]),
     button("待验收",state.items.filter(j=>j.state==="acceptance"),jumpToOrder),
-    button("待关目标",closed,g=>navigate("board",()=>$("plan-target-board-"+g.group)?.scrollIntoView({block:"center"}))));
+    button("交付冲突",goals.filter(g=>g.conflict),g=>jumpToGoal(g.group)),
+    button("待关目标",closed,g=>jumpToGoal(g.group))].filter(Boolean));
   implementationSummary(box);
   const gaps=model.resource_actions||[];
   if(gaps.length) box.append(button("资源缺口",gaps,a=>jumpToOrder(state.items.find(i=>i.id===a.job))));
   const others=active.filter(r=>!["approval","activate"].includes(r.approval));
   if(others.length) box.append(button("其他申请",others,r=>focusApproval(r)));
+  if(box.childElementCount===1) box.hidden=true;
+}
+// The same next step may be projected by the scheduler, the channel and the order.
+// Collapse it only if the selected order offers that exact active request.
+function workDispatchHint() {
+  const data=state?.team?.gateway?.codex;
+  const request=data && $("dispatchHint").dataset.alsoOn;
+  const enabled=data && !data.enabled && !state.paused && data.pending==null &&
+    state.items.some(row=>row.state==="queued" && live(row));
+  show("dispatchHint",!!enabled && (!request || request!==String(selected) || !!state.scheduler?.alarm));
+  show("schedulerAction",!request || !!state?.scheduler?.alarm || (!enabled && request!==String(selected)));
 }
 function renderQueue() {
   if(state) workSummary(state.team?.command_center);
@@ -2012,7 +2391,9 @@ function renderQueue() {
   const pendingJobs=new Set(approve.flatMap(r=>[r.job,...(r.affected||[])]));
   const checking = items.filter(item => item.state === "reviewing" && item.phase === "check").length;
   text("counts",items.length ? "共 "+items.length+" 项 · 排队 "+items.filter(queued).length+" · 执行 "+count("running")+
-    " · 自检 "+checking+" · 独验 "+(count("reviewing")-checking)+" · 主动挂起 "+items.filter(j=>j.plan?.held).length+" · 已接受 "+count("done") : "当前项目还没有工单");
+    " · 自检 "+checking+" · 独验 "+(count("reviewing")-checking)+" · 主动挂起 "+items.filter(j=>j.plan?.held).length+
+    " · 验收与异常 "+items.filter(mine).length+" · 已接受 "+count("done")+
+    (items.some(j=>j.plan?.cancelled)?" · 已取消 "+items.filter(j=>j.plan?.cancelled).length:"") : "当前项目还没有工单");
   show("welcome",!items.length);
   show("queue",items.length);
   if (!items.length) return;
@@ -2035,6 +2416,7 @@ function renderQueue() {
       () => { selected = row.id; renderQueue(); showDetail("work"); });
   }),"没有符合条件的工单");
   renderWorkDetail(item);
+  workDispatchHint();
 }
 function setFilter(name) {
   filter = name;
@@ -2269,8 +2651,12 @@ function renderPlan(resetPhases=false) {
     for (const m of inbox.messages.filter(m=>!m.archived && m.mode!=="notice" &&
         (m.mode==="race" ? m.phase!=="started" : m.recipients.filter(r=>r.taken&&r.eligible).length<m.required)))
       jump("收件 #"+m.id+(m.expired?" 过期待核":" 待处理"),"inbox",m.id);
+    const openList=$("planActions").querySelector("details")?.open;
+    const listing=actions.length ? toolsRow(...actions) : el("p","没有待处理的工单、关单、决定或收件。","small");
+    const summary=actions.length>4?expand("待办与关单事项 · "+actions.length,listing):listing;
+    if(openList && actions.length>4)summary.open=true;
     $("planActions").replaceChildren(group("between",el("h2","当前待办"),badge(portfolio.unfinished+" 张未结工单","info")),
-      actions.length ? toolsRow(...actions) : el("p","没有待处理的工单、关单、决定或收件。","small"),
+      summary,
       el("small",(audit?"":"未关联清单的目标　"+ids(portfolio.unlinked)+"　·　")+"历史收件 "+inbox.messages.filter(m=>m.archived).length+" 条"));
   }
   const phase = $("phase");
@@ -2395,9 +2781,9 @@ function dispatchStatus(state) {
     operation = "记录冲突";
   } else if (uncertain) {
     operation = "待核";
-  } else if (state.busy || seat === "held" || seat === "legacy") {
+  } else if (state.items?.some(j=>["running","reviewing"].includes(j.state))) {
     operation = "有任务在途";
-  } else if (pending) {
+  } else if (pending || state.busy || state.executor_seat?.occupied || seat === "held" || seat === "legacy") {
     operation = "待核";
   } else {
     operation = "空闲";
@@ -2405,6 +2791,476 @@ function dispatchStatus(state) {
 
   return dispatch + " · " + operation;
 }
+// Project overview. Read the existing status snapshot only. All links open an
+// existing read view; no approval or dispatch action lives on this page.
+const agentLabels = {
+  role:{coordinator:"协调",worker:"执行",reviewer:"审查",tester:"验证",maintenance:"维护",check:"宿主检查"},
+  source:{registered:"登记会话自报",host:"宿主操作记录"},
+  provider:{codex:"Codex","deepseek-harness":"DeepSeek Harness",antigravity:"Antigravity","claude-code":"Claude Code",other:"其他"},
+  activity:{running:"执行中",waiting:"等待",blocked:"阻塞",idle:"空闲",ended:"已结束",uncertain:"待核",failed:"失败"},
+  liveness:{fresh:"近期有心跳",stale:"心跳过期",unknown:"未采集",ended:"已结束"},
+  alerts:{offline:"失联",stalled:"进展停滞",duplicate:"疑似重复",uncertain:"待核",blocked:"阻塞",failed:"失败"}
+};
+let agentSelection = null;
+const foldedAgents = new Set();
+const agentUnknown = "未采集";
+const agentLabel = (field,value) => Object.hasOwn(agentLabels[field],value) ? agentLabels[field][value] : agentUnknown;
+const agentId = value => Number.isSafeInteger(value) && value > 0;
+const agentString = value => typeof value === "string" && value.trim() ? value.trim() : agentUnknown;
+const agentTimestamp = value => agentId(value) && value <= 8640000000000 ? new Date(value * 1000).toLocaleString("zh-CN",{hour12:false}) : agentUnknown;
+const agentAlerts = row => Array.isArray(row.alerts) ? row.alerts : [];
+const agentAbnormal = row => agentAlerts(row).length > 0 || row.liveness==="stale" ||
+  ["blocked","uncertain","failed"].includes(row.activity);
+
+function resetAgentView() {
+  agentSelection = null;
+  foldedAgents.clear();
+  $("agentSearch").value = "";
+  $("agentOnlyAlerts").checked = false;
+  renderAgents();
+}
+function agentLiveness(row) {
+  if (row.source==="host" && row.liveness==="fresh") return "本机包装进程持有";
+  if (row.source==="host" && row.liveness==="ended") return "原操作已终结";
+  return agentLabel("liveness",row.liveness);
+}
+
+function agentDetails(row) {
+  const detail = $("agentDetail");
+  detail.replaceChildren();
+  if (!row) {
+    detail.append(el("p","选择会话后查看当前记录。","empty"));
+    return;
+  }
+  detail.append(el("h3",row.id+" · "+agentLabel("role",row.role)));
+  const activityLabel = agentLabel("activity",row.activity);
+  const recordedActivity = row.source==="registered" && row.liveness==="stale" && activityLabel!==agentUnknown ?
+    "上次自报："+activityLabel : activityLabel;
+  const facts = [
+    ["数据来源",agentLabel("source",row.source)],["更新时间",agentTimestamp(row.updated)],
+    ["存活",agentLiveness(row)],["最近心跳",agentTimestamp(row.heartbeat)],
+    ["执行",recordedActivity],["最近进展",agentTimestamp(row.progress)],
+    ["告警",agentAlerts(row).map(alert=>agentLabel("alerts",alert)).join("、") || (Array.isArray(row.alerts) ? "无" : agentUnknown)],
+    ["开始时间",agentTimestamp(row.started)],
+    ["供应商",agentLabel("provider",row.provider)],["模型",agentString(row.model)],
+    ["推理档",agentString(row.effort)],["速度",agentString(row.tier)],
+    ["累计用量",Number.isSafeInteger(row.usage) && row.usage>=0 ? row.usage.toLocaleString("zh-CN")+" tokens" : agentUnknown],
+    ["工单",agentId(row.job) ? "#"+row.job : agentUnknown],
+    ["操作号",agentId(row.run) ? "#"+row.run : agentUnknown],
+    ["Sprint",agentId(row.sprint) ? "#"+row.sprint : agentUnknown],
+    ["分支",agentString(row.branch)],["工作树",agentString(row.worktree)],
+    ["资源",agentString(row.resource)]
+  ];
+  const list = el("dl",null,"agent-facts");
+  for (const [label,value] of facts) list.append(group(null,el("dt",label),el("dd",value)));
+  const sourceNote = row.source==="host" ?
+    "宿主按原操作汇总。本机包装进程持有是本机观测，远端模型心跳未采集。" : "登记会话的状态由会话自报。";
+  detail.append(list,el("p",sourceNote+" 派发授权、操作和上报以各自原记录为准。","muted"));
+  const links = group("row");
+  const item = state.items.find(item=>item.id===row.job);
+  if (item && availablePage("work")) links.append(viewButton("原工单 #"+item.id,()=>jumpToOrder(item)));
+  if (item && availablePage("resources")) links.append(resourceJobLink(item,false));
+  if (availablePage("commandCenter")) {
+    if (item) links.append(viewButton("指挥与审批",()=>commandFor(item)));
+    if (agentId(row.run) && state.team.command_center?.audit) links.append(auditLink("run",row.run));
+    if (Array.isArray(state.team.escalations?.cases)) links.append(viewButton("升级上报与接续",()=>openEscalations()));
+  }
+  if (links.childElementCount) detail.append(links);
+}
+function agentTreeNode(row,children,visible,visited,filtering,matchedAlerts) {
+  visited.add(row.id);
+  const item = el("li");
+  const button = viewButton(null,()=>{
+    agentSelection = row.id;
+    for (const entry of $("agentTree").querySelectorAll("[data-agent-id]"))
+      entry.setAttribute("aria-pressed",String(entry===button));
+    agentDetails(row);
+  });
+  button.className = "agent-select";
+  button.dataset.agentId = row.id;
+  button.disabled = matchedAlerts !== null && !matchedAlerts.has(row.id);
+  button.setAttribute("aria-pressed",String(row.id===agentSelection));
+  button.append(el("span",row.id+" · "+agentLabel("role",row.role)),
+    el("span",[row.liveness==="stale" ? "心跳过期" : agentLabel("activity",row.activity),agentId(row.job) ? "#"+row.job : "",agentAbnormal(row) ? "异常" : ""].filter(Boolean).join(" · ")));
+  item.append(button);
+  const descendants = children.get(row.id)?.filter(child=>visible.has(child.id) && !visited.has(child.id)) || [];
+  if (descendants.length) {
+    const fold = el("details");
+    fold.dataset.agentBranch = row.id;
+    fold.open = filtering || !foldedAgents.has(row.id);
+    fold.append(el("summary","子会话"),el("ul"));
+    for (const child of descendants) {
+      if (!visited.has(child.id)) fold.lastElementChild.append(agentTreeNode(child,children,visible,visited,filtering,matchedAlerts));
+    }
+    // Record user interaction, not the toggle event fired by initial render.
+    fold.firstElementChild.onclick = () => {
+      if (fold.open) foldedAgents.add(row.id);
+      else foldedAgents.delete(row.id);
+    };
+    item.append(fold);
+  }
+  return item;
+}
+function renderAgents() {
+  const eligible = Boolean(access && !denied && state?.team);
+  show("agentsTab",eligible);
+  $("agentDispatch").disabled = !eligible || !online;
+  const projection = eligible && online ? state.agents : null;
+  const ready = Array.isArray(projection?.rows);
+  const message = online && eligible ? "当前宿主未提供会话投影。" : "连接不可用，会话状态已清除。";
+  const tree = $("agentTree");
+  const active = document.activeElement;
+  const focusedId = tree.contains(active) ? active.dataset.agentId || active.parentElement?.dataset.agentBranch : null;
+  const focusGetter = active?.tagName === "SUMMARY" ? "[data-agent-branch] > summary" : "[data-agent-id]";
+  const focusedDetail = $("agentDetail").contains(active) ? active.textContent : null;
+  tree.replaceChildren();
+  $("agentMetrics").replaceChildren();
+  if (!ready) {
+    text("agentSnapshot",message);
+    text("agentMatches","");
+    tree.append(el("p",message,"empty"));
+    agentDetails(null);
+    return;
+  }
+  const rows = new Map();
+  for (const row of projection.rows) {
+    if (typeof row?.id==="string" && /^(?:A|R)[1-9][0-9]*$/.test(row.id) && !rows.has(row.id)) rows.set(row.id,row);
+  }
+  const allRows = [...rows.values()];
+  const metrics = [
+    ["所示记录",allRows.length],["有当前存活证据",allRows.filter(row=>row.liveness==="fresh").length],
+    ["执行中",allRows.filter(row=>row.activity==="running" && row.liveness==="fresh").length],["异常",allRows.filter(agentAbnormal).length]
+  ];
+  $("agentMetrics").append(...metrics.map(([label,count])=>overviewStat(label,count)));
+  const hostShown = allRows.filter(row=>row.source==="host").length;
+  const omitted = Number.isSafeInteger(projection.total_host) && projection.total_host>hostShown;
+  const coverage = omitted ? " · 宿主操作显示 "+hostShown+" / "+projection.total_host : "";
+  const projectionHealth = projection.ok===false ? "来源核查异常 · 以下仅为可确认记录" : "本次投影";
+  text("agentSnapshot",projectionHealth+" · "+agentTimestamp(projection.at)+coverage);
+  const query = $("agentSearch").value.trim().toLowerCase();
+  const problems = $("agentOnlyAlerts").checked;
+  const matches = allRows.filter(row=>(!problems || agentAbnormal(row)) &&
+    [row.id,agentLabel("role",row.role),row.model,agentId(row.job) ? "#"+row.job : ""]
+      .some(value=>typeof value==="string" && value.toLowerCase().includes(query)));
+  text("agentMatches",matches.length+" / "+rows.size);
+  const visible = new Set();
+  const children = new Map();
+  for (const row of allRows) {
+    if (rows.has(row.parent) && row.parent!==row.id) {
+      if (!children.has(row.parent)) children.set(row.parent,[]);
+      children.get(row.parent).push(row);
+    }
+  }
+  for (const match of matches) {
+    let row = match;
+    while (row && !visible.has(row.id)) {
+      visible.add(row.id);
+      row = rows.get(row.parent);
+    }
+  }
+  const matchIds = new Set(matches.map(row=>row.id));
+  if (!matchIds.has(agentSelection)) agentSelection = matches[0]?.id ?? null;
+  const list = el("ul");
+  const visited = new Set();
+  // Use roots first, then show any remaining records with inconsistent ancestry.
+  for (const row of [...allRows.filter(row=>!rows.has(row.parent)),...allRows]) {
+    if (visible.has(row.id) && !visited.has(row.id)) list.append(agentTreeNode(row,children,visible,visited,Boolean(query || problems),problems ? matchIds : null));
+  }
+  tree.append(matches.length ? list : el("p",rows.size ? "没有符合筛选条件的会话。" : projection.ok===false ? "来源核查异常，当前没有可确认的会话记录。" : "暂无会话。","empty"));
+  agentDetails(rows.get(agentSelection));
+  if (focusedId) {
+    const target = [...tree.querySelectorAll(focusGetter)].find(node=>
+      node.dataset.agentId===focusedId || node.parentElement?.dataset.agentBranch===focusedId);
+    (target && !target.disabled ? target : $("agentSearch")).focus({preventScroll:true});
+  }
+  if (focusedDetail != null) {
+    const target = [...$("agentDetail").querySelectorAll("button")].find(button=>button.textContent===focusedDetail);
+    (target || $("agentSearch")).focus({preventScroll:true});
+  }
+}
+$("agentSearch").oninput = renderAgents;
+$("agentOnlyAlerts").onchange = renderAgents;
+$("agentDispatch").onclick = () => navigate("ops",()=>{
+  $("opsToggle").focus({preventScroll:true});
+  $("opsToggle").scrollIntoView({block:"center"});
+});
+
+function overviewOrders(filterName="all") {
+  navigate("work",()=>{
+    $("workSearch").value="";
+    $("rankFilter").value="";
+    selected=null;
+    setFilter(filterName);
+  });
+}
+$("overviewAll").onclick=()=>overviewOrders();
+function overviewLink(label,action) {
+  const button=viewButton(label,action);
+  button.className="ov-link";
+  return button;
+}
+function overviewStat(label,value) {
+  return group("ov-stat",el("span",label),el("strong",String(value)));
+}
+function overviewTicket(item,note) {
+  const [status,color]=statusOf(item);
+  const title=el("strong",item.title);
+  title.title=item.title;
+  const link=viewButton(null,()=>jumpToOrder(item));
+  link.className="ov-ticket";
+  link.disabled=!online;
+  link.append(el("span","#"+item.id,"mono"),group("ov-copy",title,el("small",note)),badge(status,color));
+  return link;
+}
+function overviewGroup(title,items,detail) {
+  const record=el("details",null,"ov-group");
+  const summary=el("summary");
+  summary.append(group("ov-copy",el("strong",title),el("small",detail)),badge(items.length+" 张"));
+  record.append(summary);
+  const list=el("div",null,"ov-list");
+  const fill=()=>{
+    if(record.open && !list.childElementCount)
+      list.replaceChildren(...items.map(j=>overviewTicket(j,state.team?.command_center?.next?.[j.id]?.text||queueGuidance(j)||statusOf(j)[3])));
+  };
+  record.append(list);
+  record.ontoggle=fill;
+  record.dataset.reason=title;
+  return record;
+}
+
+function overviewHealth(snapshot,active,waiting,uncertain,feeCount) {
+  const {scheduler,paused,issue,team,executor_seat:seat}=snapshot;
+  const audit=team?.command_center?.audit;
+  const reconcile=team?.portfolio?.reconcile;
+  const codex=team?.gateway?.codex;
+  if(!online) return ["warn","连接中断","下方为上次读取的快照，请重连后核对。"];
+  if(audit && !audit.ok) return ["bad","审计异常","暂停派发，核实原操作和回件。","commandCenter"];
+  if(seat?.state==="conflict" || issue) return ["bad","需要核查",issue||"执行席记录冲突，请核对运行记录。","ops"];
+  if(uncertain.length || seat?.state==="uncertain" ||
+      (!active.length && (snapshot.busy || seat?.occupied || ["legacy","held"].includes(seat?.state))) ||
+      (codex?.pending!=null && !active.some(j=>j.run===codex.pending)))
+    return ["bad","原操作待核","保留原号，先查回件。不要补发或改投。","ops"];
+  if(scheduler?.alarm) return ["warn",scheduler.label,scheduler.action,"ops"];
+  if(team?.board?.goals?.some(g=>g.conflict)) return ["bad","交付证据冲突","核对原目标的条款、交付记录与关闭依据。","board"];
+  if(paused) return ["warn","已暂停派发",active.length?"仍有操作在途，等待原号回件。":"检查停令和待办后再决定是否恢复。","ops"];
+  if(reconcile?.conflicts?.length || reconcile?.pending?.length || reconcile?.checks?.some(c=>["missing","conflict"].includes(c.state)))
+    return ["warn","对账需核查","请核对项目清单中的漏登、冲突或待确认追溯。","plan"];
+  if(active.length) return ["good","执行中","已有工单领取，等待当前阶段回件。","work"];
+  if(waiting.length) return ["warn","等待处理","当前没有业务在途，请查看等待原因和下一步。","work"];
+  if(team?.board?.goals?.some(g=>g.closable&&!g.closed)) return ["warn","目标待关闭","工单已签收，请核对目标覆盖和关闭条件。","board"];
+  if(team?.command_center?.requests?.some(r=>r.active) || team?.escalations?.cases?.some(c=>c.state!=="closed"))
+    return ["warn","办理事项待核","请核对原申请或升级记录。"];
+  if(feeCount) return ["warn","费用待核","核对原操作的费用记录，勿据此重发。","commandCenter"];
+  if(!snapshot.items.length) return ["info","等待首项工作","查看清单或前往工单中心登记第一项工作。","plan"];
+  if(!audit) return ["info","状态可见范围有限","本页未取得审计信息。","ops"];
+  return ["good","空闲","当前没有正在执行或等待处理的工单。","ops"];
+}
+
+function overviewActions(waiting,charges) {
+  const panel=$("overviewAction");
+  const center=state.team?.command_center;
+  panel.replaceChildren();
+  if(!online) {
+    panel.append(el("small","重连后再核对待办。"));
+    return;
+  }
+  if(availablePage("board")) {
+    const goals=state.team?.board?.goals||[];
+    const conflicts=goals.filter(g=>g.conflict);
+    const closable=goals.filter(g=>g.closable&&!g.closed&&!g.conflict);
+    if(conflicts.length) panel.append(overviewLink("交付冲突 "+conflicts.length+" 项",()=>jumpToGoal(conflicts[0].group)));
+    if(closable.length) panel.append(overviewLink("待关目标 "+closable.length+" 项",()=>jumpToGoal(closable[0].group)));
+  }
+  const concerns=waiting.filter(mine);
+  const acceptance=concerns.filter(j=>j.state==="acceptance");
+  const exceptions=concerns.filter(j=>j.state!=="acceptance");
+  for(const [title,jobs] of [["异常待核",exceptions],["待验收",acceptance]]) {
+    if(jobs.length) panel.append(overviewLink(title+" "+jobs.length+" 张",()=>
+      jobs.length===1?jumpToOrder(jobs[0]):overviewOrders("mine")));
+  }
+  if(center && availablePage("commandCenter")) {
+    const {active,approve,activate}=actionCounts(center);
+    const decisions=()=>navigate("commandCenter",()=>revealCommand("approvalActive"));
+    if(approve.length) panel.append(overviewLink("待批 "+approve.length+" 份",decisions));
+    if(activate.length) panel.append(overviewLink("待启用 "+activate.length+" 份",decisions));
+    const other=active.length-approve.length-activate.length;
+    if(other) panel.append(overviewLink("其他申请 "+other+" 份",decisions));
+    const count=state.team.escalations?.cases?.filter(row=>row.state!=="closed").length;
+    if(count) panel.append(overviewLink("升级 "+count+" 件",()=>openEscalations()));
+    if(charges?.length) panel.append(overviewLink("费用待核 "+charges.length+" 次",()=>navigate("commandCenter",()=>auditSelect("run",charges[0].run))));
+  }
+  if(!panel.childElementCount && hasPendingWork() && !state.items.some(j=>["running","reviewing"].includes(j.state)))
+    panel.append(overviewLink("核对原操作",()=>navigate("ops")));
+  if(!panel.childElementCount) panel.append(el("small",!center?.audit?.ok?"请先核实审计和办理权限。":"当前未见待批、待验收或异常工单。"));
+}
+function overviewWork(items,active,waiting,uncertain,accepted,plannedHead) {
+  const metrics=$("overviewMetrics");
+  const metric=(label,count,filterName,tone)=>{
+    const node=viewButton(null,()=>overviewOrders(filterName));
+    node.className="ov-metric "+tone;
+    node.append(el("span",label),el("strong",String(count)));
+    return node;
+  };
+  const queued=waiting.filter(j=>j.state==="queued"&&live(j));
+  const others=waiting.filter(j=>!mine(j)&&!(j.state==="queued"&&live(j)));
+  const held=others.filter(j=>j.plan?.held&&!j.plan.cancelled).length;
+  const cancelled=others.filter(j=>j.plan?.cancelled).length;
+  const unknown=others.length-held-cancelled;
+  const remainder=[held&&"挂起 "+held,cancelled&&"取消 "+cancelled,unknown&&"其他 "+unknown].filter(Boolean).join(" · ");
+  const total=metric("全部工单",items.length,"all","total");
+  if(remainder) total.lastElementChild.before(el("small",remainder));
+  metrics.replaceChildren(total,
+    metric("业务在途",active.length,"live","running"),
+    metric("排队中",queued.length,"queued","queued"),
+    metric("验收与异常",waiting.filter(mine).length,"mine","exceptions"),
+    metric("已接受",accepted.length,"done","accepted"));
+  const center=state.team?.command_center;
+  const schedule=state.scheduler;
+  const scheduled=items.find(j=>j.id===schedule?.item);
+  const focus=$("overviewFocus"),right=$("overviewHead");
+  const flow=$("overviewFlow");
+  flow.classList.toggle("current",online && active.length>0);
+  flow.textContent=!online?"上次快照":active.length?"正在推进 · "+active.length+" 张在途":
+    uncertain.length?"等待核对原操作":waiting.length?"暂未执行":"暂无在途";
+  const head=scheduled||plannedHead;
+  right.replaceChildren(...(head?[overviewLink((scheduled?"调度选中 #":"排程首项 #")+head.id,()=>jumpToOrder(head))]:[]));
+  const visible=active.length?active:[uncertain[0]||scheduled||head].filter(Boolean);
+  focus.replaceChildren(...visible.slice(0,4).map(job=>{
+    const hint=center?.next?.[job.id];
+    const note=job===scheduled?[schedule.role,schedule.action].filter(Boolean).join(" · "):"";
+    return overviewTicket(job,note||hint?.text||queueGuidance(job)||statusOf(job)[3]);
+  }));
+  if(!visible.length) focus.append(el("p",items.length?"当前没有在途工单。":"暂无工单，请从工单中心开始。","ov-empty"));
+  if(visible.length>4) focus.append(overviewLink("查看执行与复核",()=>overviewOrders("live")));
+  const list=$("overviewWait");
+  const opened=new Set([...list.querySelectorAll("details[open]")].map(node=>node.dataset.reason));
+  const reasons=new Map(),queue=new Map((state.team?.resource_center?.queue||[]).map(row=>[row.job,row]));
+  for(const j of waiting) {
+    const row=queue.get(j.id),hint=center?.next?.[j.id];
+    const entry=statusOf(j);
+    const reason=j.plan?.held||j.plan?.cancelled||j.state!=="queued"?entry[0]:row?.reason||hint?.label||entry[0];
+    const next=j.plan?.held?"保留挂起，待负责人确认恢复。":j.plan?.cancelled?"保留取消记录，核对交付缺口。":
+      j.state==="queued"?(row?.next||hint?.text||entry[3]):entry[3];
+    if(!reasons.has(reason)) reasons.set(reason,{items:[],next});
+    const bucket=reasons.get(reason);
+    if(bucket.next!==next) bucket.next="展开后逐单核对办理条件。";
+    bucket.items.push(j);
+  }
+  const rows=[...reasons].map(([reason,bucket])=>{
+    const detail=overviewGroup(reason,bucket.items,bucket.next);
+    detail.open=opened.has(reason);
+    return detail;
+  });
+  list.replaceChildren(...(rows.length?rows:[el("p","暂无待处理工单。","ov-empty")]));
+  text("overviewWaiting",waiting.length?"共 "+waiting.length+" 张"+(remainder?" · "+remainder:""):"");
+  const results=items.filter(j=>["done","acceptance","returned","blocked"].includes(j.state))
+    .sort((a,b)=>b.updated-a.updated||b.id-a.id).slice(0,4);
+  $("overviewRecent").replaceChildren(...(results.length?results.map(j=>overviewTicket(j,format(j.updated))):
+    [el("p","暂无交回或签收记录。","ov-empty")]));
+}
+
+function overviewSprint(model) {
+  const box=$("overviewSprint");
+  box.replaceChildren();
+  if(!model || !availablePage("sprints")) {
+    box.append(el("p","当前会话未提供 Sprint 数据。","ov-empty"));
+    return;
+  }
+  const row=model.rows.find(r=>r.state==="active")||model.rows.findLast(r=>r.state!=="closed")||model.rows.at(-1);
+  if(row) {
+    const meter=el("progress");
+    meter.max=row.total||1;
+    meter.value=row.covered;
+    meter.setAttribute("aria-label","条款已核验 "+row.covered+" / "+row.total);
+    box.append(group("between",el("strong","第 "+row.id+" 期 · "+row.name),badge(sprintStates[row.state]||"待核")),
+      overviewStat("已核验条款",row.covered+" / "+row.total),meter,
+      el("small","消耗 "+row.used+" 次 · 已结束执行 "+row.settled+" · 预扣未结 "+row.pending));
+    if(row.cost_pending) box.append(el("small","已结束执行中，费用待核 "+row.cost_pending+" 次。"));
+  } else box.append(el("p","暂无 Sprint，可按连续线推进。","ov-empty"));
+  box.append(overviewLink("查看 Sprint",()=>navigate("sprints",()=>{
+    sprintId=row?.id;
+    renderSprints(state.team.sprint);
+  })));
+}
+const resourceBandNames = {free:"空闲",shared:"部分占用",full:"已满",offline:"离线",invalid:"容量异常"};
+function overviewCapacity(snapshot,active,uncertain,charges) {
+  const seat=snapshot.executor_seat;
+  const center=snapshot.team?.resource_center;
+  const codex=snapshot.team?.gateway?.codex;
+  const box=$("overviewCapacity");
+  box.replaceChildren();
+  const states={free:"空闲",held:"使用中",uncertain:"原号待核",legacy:"旧版记录",conflict:"记录冲突"};
+  box.append(overviewStat("逻辑执行席",seat?(states[seat.state]||"待核")+" · 已占 "+seat.occupied+" / "+seat.capacity:"不可见"));
+  if(center && availablePage("resources")) {
+    const t=center.totals;
+    box.append(overviewStat("在线资源池",t.online+" / "+t.pools),overviewStat("占用中租约",t.held));
+    for(const pool of center.pools.slice(0,2)) {
+      box.append(overviewStat(pool.name+" · "+(resourceBandNames[pool.band]||"待核"),"已占 "+pool.held+" / "+pool.capacity+" "+pool.unit));
+    }
+    box.append(el("small","综合受阻 "+t.blocked+" 张 · 受 Sprint 限制 "+center.queue.filter(r=>r.sprint_blocked).length+" 张"),
+      overviewLink("查看资源",()=>navigate("resources",()=>{$("resourceQuery").value="";renderResources()})));
+  } else box.append(el("small","当前会话未提供资源池数据。"));
+  if(codex && availablePage("gateway")) {
+    box.append(overviewLink("通道 · "+(codex.enabled?"已启用":codex.reason||"未核准"),()=>navigate("gateway")));
+  }
+  const costs=$("overviewCosts"),audit=snapshot.team?.command_center?.audit;
+
+  costs.replaceChildren(overviewStat("执行与复核",active.length+" 张"),overviewStat("原操作待核",uncertain.length+" 张"),
+    overviewStat("费用待核",charges?charges.length+" 次":"未核实"));
+  if(!charges) costs.append(el("small",audit?"审计异常，暂停派发并核查原件。":"当前会话未提供费用审计。"));
+  else {
+    costs.append(el("small",charges.length?"上述待核操作已释放执行席，实际费用请查原账单。":"未见待核费用记录。账单结清情况以供应商为准。"));
+    if(charges.length) {
+      const links=group("row",...charges.slice(0,3).map(op=>auditLink("run",op.run)));
+      costs.append(links);
+      if(charges.length>3) costs.append(overviewLink("查看原件审计",()=>navigate("commandCenter",()=>revealCommand("auditPanel"))));
+    }
+  }
+}
+function overviewCharges(audit) {
+  if(!audit?.ok || !Array.isArray(audit.operations)) return null;
+  return [...new Map(audit.operations.filter(op=>op.event==="cost_pending").map(op=>[op.run,op])).values()].reverse();
+}
+let overviewKey="";
+function renderOverview() {
+  if($("overview").hidden || !state) return;
+  const {items,team,scheduler,executor_seat}=state;
+  // Stable polls should never invalidate keyboard focus or expanded reasons.
+  const key=JSON.stringify([online,state.project,state.revision,state.version,state.build,state.paused,state.issue,state.busy,
+    items.map(j=>[j.id,j.state,j.phase,j.updated,j.run,j.plan?.held,j.plan?.cancelled]),
+    scheduler,executor_seat,team?.version,team?.gateway?.codex,team?.resource_center?.totals,
+    team?.command_center?.audit?.ok,team?.command_center?.audit?.head,
+    team?.board?.goals?.map(g=>[g.group,g.conflict,g.closable,g.closed]),
+    team?.portfolio?.reconcile?.pending?.length,team?.portfolio?.reconcile?.conflicts?.length,
+    team?.portfolio?.reconcile?.checks?.map(c=>c.state)]);
+  if(key===overviewKey) return;
+  const active=items.filter(j=>["running","reviewing"].includes(j.state));
+  const uncertain=items.filter(j=>j.state==="uncertain");
+  const accepted=items.filter(finished);
+  const planned=byPlan(j=>j.group);
+  const waiting=items.filter(j=>!finished(j)&&!["running","reviewing"].includes(j.state))
+    .sort((a,b)=>Number(mine(b))-Number(mine(a))||planned(a,b));
+  const head=unfinishedGroups().values().next().value?.[0];
+  const charges=overviewCharges(team?.command_center?.audit);
+  const [tone,status,reason,target]=overviewHealth(state,active,waiting,uncertain,charges?.length);
+  const health=$("overviewHealth");
+  health.className="health-line "+tone;
+  health.replaceChildren(el("span",null,"dot"),el("strong",status),el("span",reason,"health-note"));
+  if(target==="board" && availablePage(target)) {
+    const goals=team.board.goals;
+    const focus=goals.find(g=>g.conflict)||goals.find(g=>g.closable&&!g.closed);
+    health.append(overviewLink("查看目标",()=>jumpToGoal(focus.group)));
+  } else if(target && availablePage(target)) health.append(overviewLink(({plan:"查看清单",work:"查看工单",commandCenter:"查看审计",ops:"运行维护"})[target],
+    ()=>target==="work"?overviewOrders():navigate(target,target==="commandCenter"?()=>revealCommand("auditPanel"):null)));
+  text("overviewVersion",mode(state.mode)+" · "+state.version+" · 记录 "+state.revision);
+  overviewWork(items,active,waiting,uncertain,accepted,head);
+  overviewActions(waiting,charges);
+  overviewSprint(team?.sprint);
+  overviewCapacity(state,active,uncertain,charges);
+  for(const button of all("#overview button")) button.disabled=!online;
+  overviewKey=key;
+}
+
 function renderHost() {
   text("project","本机单项目 · "+state.project);
   $("project").title = state.project;
@@ -2438,11 +3294,12 @@ function renderHost() {
   }
   const seat = state.executor_seat;
   if (seat) {
-    const disposition = {free:"空闲",held:"在途",uncertain:"原号待核",legacy:"旧版在途",conflict:"记录冲突，暂停操作"};
-    if (seat.state === "legacy" && state.items?.some(row => row.state === "uncertain")) {
+    const disposition = {free:"空闲",held:"占用",uncertain:"原号待核",legacy:"旧版占用",conflict:"记录冲突，暂停操作"};
+    if (!state.items?.some(row => ["running","reviewing"].includes(row.state)) || state.items.some(row => row.state === "uncertain")) {
       disposition.legacy = "旧版原号待核";
+      disposition.held = "占用待核";
     }
-    const label = (disposition[seat.state] || "待核") + " · " + seat.occupied + " / " + seat.capacity;
+    const label = (disposition[seat.state] || "待核") + " · 已占 " + seat.occupied + " / " + seat.capacity;
     info.append(...fieldList(["Codex 逻辑席",label],["操作号",seat.run ?? "无"],
       ["最近票号",seat.fence ?? "尚未签发"]).children);
   }
@@ -2450,6 +3307,12 @@ function renderHost() {
   const legacy = state.registration?.legacy || {};
   const logs = state.history.map(entry => group("record",el("time",format(entry.time)),
     el("p",Object.hasOwn(legacy,entry.message) ? legacy[entry.message] : entry.message)));
+  const older=$("history").querySelector("details")?.open;
+  if(logs.length>6) {
+    const rest=expand("更早记录 · "+(logs.length-6),...logs.splice(6));
+    rest.open=!!older;
+    logs.push(rest);
+  }
   $("history").replaceChildren(...(logs.length ? logs : [el("p","暂无操作记录","small")]));
 }
 function hasPendingWork() {
@@ -2457,10 +3320,11 @@ function hasPendingWork() {
     state?.team?.gateway?.codex?.pending != null || state?.items.some(row => row.state === "uncertain");
 }
 function connection() {
+  const occupied=hasPendingWork() && !state?.items?.some(j=>["running","reviewing"].includes(j.state));
   const label = stopped ? "已停止" : pairing ? "配对中" : denied ? "访问失效" : restarting ? "重启中" :
     !online ? (access ? "未连接" : "待配对") :
-    state.paused ? "已暂停" : state.busy ? "执行中" : "已连接";
-  $("connection").className = "tag " + (!online || state.paused ? "warn" : "good");
+    state.paused ? "已暂停" : occupied ? "原操作待核" : state.busy ? "执行中" : "已连接";
+  $("connection").className = "tag " + (!online || state.paused || occupied ? "warn" : "good");
   text("connectionText",label);
   text("refreshText",online ? "刷新" : "重连");
   const busy = hasPendingWork();
@@ -2488,6 +3352,15 @@ function connection() {
   $("reconnect").disabled = sending || Boolean(pairing);
   show("pairing",!access || denied);
   show("pairDraft",denied);
+  if (state) renderOverview();
+  if (!online || !state?.team) resetAgentView();
+  else if (currentPage()==="agents") renderAgents();
+  else show("agentsTab",Boolean(access && !denied));
+  if (currentPage()==="agents" && !availablePage("agents")) {
+    const fallback = availablePage("overview") ? "overview" : "work";
+    page(fallback);
+    history.replaceState({page:fallback},"");
+  }
   text("pairStart",denied ? "重新配对此浏览器" : "配对此浏览器");
 }
 function update(snapshot) {
@@ -2512,7 +3385,8 @@ function update(snapshot) {
   valSnapshot(data);
   if(!data.team)resetRetrieval(true);
   else if(retrievalActive()&&before?.team?.version!==data.team.version)loadRetrieval();
-  if (changed || !!before?.team?.resource_center !== !!data.team?.resource_center ||
+  if (changed || (filter==="approval" && before?.team?.version!==data.team?.version) ||
+      !!before?.team?.resource_center !== !!data.team?.resource_center ||
       JSON.stringify(before?.team?.planning) !== JSON.stringify(data.team?.planning)) renderQueue();
   else {
     // Answering a ballot or closing a goal changes no job fields.
@@ -2522,13 +3396,25 @@ function update(snapshot) {
   if (changed || JSON.stringify(before?.team) !== JSON.stringify(data.team)) renderTeam();
   if (before?.mode !== data.mode || before?.version !== data.version || JSON.stringify(before?.backlog) !== JSON.stringify(data.backlog)) renderPlan(true);
   else if (changed || JSON.stringify(before?.team) !== JSON.stringify(data.team)) renderPlan();
-  if (JSON.stringify(before) !== JSON.stringify(data)) renderHost();
+  // The agent projection advances on its own clock. Keep unrelated host buttons
+  // mounted when only that projection refreshes.
+  const {agents:previousAgents,...previousHost} = before ?? {};
+  const {agents:currentAgents,...currentHost} = data;
+  if (JSON.stringify(previousHost) !== JSON.stringify(currentHost)) {
+    renderHost();
+    workDispatchHint();
+  }
   if(finderOnline() && (before?.team?.version!==state.team.version || !$("savedFilter").childElementCount)) {
     if(filterResult() && filterResult().version!==state.team.version)
       invalidateFind("数据版本已变，请重新查询。");
     refreshSavedFilter();
   }
   connection();
+  show("overviewTab",true);
+  if (currentPage()==="plan") prepareSectionLinks("plan");
+  if (!before && history.state?.page === undefined) {
+    history.replaceState({page:"overview"},"");
+  }
   if (!before) restorePage(history.state);
   else if (history.state?.page !== undefined && !availablePage(history.state.page))
     history.replaceState({page:currentPage()},"");
@@ -2609,6 +3495,7 @@ function disconnected(reason) {
   clearSavedFilter();
   clearRelations("连接失效，重连后请重新查询。",true);
   online = false;
+  if (state) delete state.agents;
   if(findPage||findId)invalidateFind("连接失效，重连后请重新查询");
   if (denied && ($("modal").open || $("teamDialog").open))
     reason += " 请先复制表单内容，取消后在本页重新配对。";
@@ -4112,6 +4999,8 @@ function renderCommandCenter(model) {
   const counts=actionCounts(model);
   text("jumpApproval","当前申请 "+counts.active.length+" · 待我批准 "+counts.approve.length);
   text("jumpPermit","派发授权 · 待启用 "+counts.activate.length);
+  $("jumpApproval").classList.toggle("primary",!!counts.approve.length);
+  $("jumpPermit").classList.toggle("primary",!counts.approve.length&&!!counts.activate.length);
   text("jumpNotices","未读 "+(model?.unread||0));
   for(const id of ["jumpApproval","jumpPermit","jumpNotices"]) show(id,!!model&&state.items.length>0);
   renderNotices(model);
@@ -4188,6 +5077,18 @@ let dragging = null;
 function cardCommand(card,op) {
   return {op,id:card.id,version:card.version};
 }
+function jumpToGoal(id) {
+  navigate("board",()=>{
+    const item=state.items.find(j=>j.group===id);
+    $("iteration").value="";
+    $("boardQuery").value=item?"#"+item.id:"";
+    renderBoard();
+    const row=$("plan-target-board-"+id)||$("coverage");
+    row.tabIndex=-1;
+    row.focus({preventScroll:true});
+    row.scrollIntoView({block:"center"});
+  });
+}
 function jumpToOrder(item) {
   navigate("work",()=>{
   $("rankFilter").value="";
@@ -4258,18 +5159,19 @@ function boardCard(card,item) {
     };
     tools.append(teamButton("移动",() => move(card)));
   }
+  const secondary=toolsRow();
   if (free && card.column !== "cancelled") {
-    tools.append(teamButton("跨迭代",() => teamForm("board","跨迭代带出 #"+card.id,
+    secondary.append(teamButton("跨迭代",() => teamForm("board","跨迭代带出 #"+card.id,
       "保留原工单、条款和验收缺口。当前为迭代 "+card.iteration+"。",cardCommand(card,"carry"),
       [field("iteration","新迭代编号","number",{min:card.iteration+1,value:card.iteration+1})],"确认带出")));
-    tools.append(teamButton("工作线",() => teamForm("board","调整工作线 #"+card.id,
+    secondary.append(teamButton("工作线",() => teamForm("board","调整工作线 #"+card.id,
       "保留原工单及前置关系。",cardCommand(card,"lane"),
       [field("lane","工作线名称","text",{value:card.lane,limit:500,wide:true})],"保存工作线")));
   }
   if (free) {
     const restore = card.column === "cancelled";
     const label = restore ? "恢复工单" : "取消工单";
-    tools.append(teamButton(label,() => teamForm("board",label+" #"+card.id,
+    secondary.append(teamButton(label,() => teamForm("board",label+" #"+card.id,
       restore ? "恢复后工单保持挂起。移至待办后再按条件执行。" :
         "只有尚未领取的排队项可以取消。取消后仍保留条款缺口，恢复前目标无法完成。",
       cardCommand(card,restore ? "restore" : "cancel"),[],label),restore ? "" : "danger"));
@@ -4277,6 +5179,7 @@ function boardCard(card,item) {
   const enter = el("button",card.column === "acceptance" ? "进入验收" : "查看原单",card.column === "acceptance" ? "primary" : "flat");
   enter.onclick = title.onclick;
   tools.append(enter);
+  if(secondary.childElementCount) node.append(expand(card.column==="cancelled"?"恢复操作":"调整与取消",secondary));
   if (card.moves?.length) {
     const labels = {move:"移动",lane:"调整工作线",carry:"跨迭代",cancel:"取消",restore:"恢复"};
     node.append(expand("变动记录 · "+card.moves.length,...card.moves.map(event =>
@@ -5083,8 +5986,8 @@ function renderDesignDetail(item,empty) {
   body.replaceChildren(
     group("row",badge("需求 #"+item.id),badge("第 "+version.revision+" 版"+(latest ? " · 最新" : " · 历史只读"),latest ? "good" : "info")),
     el("h2",version.title),
-    fieldList(["来源编号",item.source],["记录时间",format(version.time)],["版本摘要",version.digest]),
     evidence("需求",version.need),evidence("排除项",version.exclude),
+    Object.assign(expand("来源与版本 · "+item.source,fieldList(["来源编号",item.source],["记录时间",format(version.time)],["版本摘要",version.digest])),{id:"designMetadata"}),
     group("fragment stack tight",el("h3","可测验收条款"),criteria)
   );
   const linked=(state.team.portfolio?.rows || []).filter(r=>r.source_ids?.includes(item.id));
@@ -5549,7 +6452,7 @@ function jobResourceActions(container,job) {
 function resourceIndex(model) {
   const entries = new Map();
   const names = new Map();
-  const bands = {free:"空闲",shared:"部分占用",full:"已满",offline:"离线",invalid:"容量异常"};
+  const bands = resourceBandNames;
   function add(name,pool,refs) {
     const entry = {name,pool,refs,jobs:new Set(refs.map(r=>r.job)),leases:[],grants:[],incidents:[],
       label:pool ? bands[pool.band] || "待核" : "待登记"};
@@ -5737,14 +6640,14 @@ function renderGateway({epoch,codex,surfaces,routes,antigravity}) {
   text("codexUntil",codex.until ? format(codex.until) : "未设定");
   text("codexVersion","v"+codex.version);
   notice("codexReason",(codex.reason || "")+(cooling ? " · 冷却至 "+format(codex.cooldown) : ""));
-  const queued = state.items.some(row => row.state === "queued" && live(row));
-  show("dispatchHint",queued && !codex.enabled && !state.paused && pendingRun == null);
   const center=state.team?.command_center;
   const {active,approve,activate}=actionCounts(center);
   const front=state.items.find(j=>j.id===state.scheduler?.item) || unfinishedGroups().values().next().value?.[0];
   const hint=center?.next?.[front?.id];
   const r=active.find(r=>r.job===front?.id&&r.group===front?.group&&r.id===hint?.request);
   const enable=r?.approval==="activate";
+  $("dispatchHint").dataset.alsoOn=r && hint.text && front.state==="queued" && ["approval","activate"].includes(hint.kind) ? String(front.id) : "";
+  workDispatchHint();
   text("dispatchReason",hint?.text || "Codex 派发受限。"+(codex.reason || "请核对本机通道。"));
   const target=$("dispatchNext");
   target.textContent=hint?.kind==="resource"?"核对阶段需求":r ? (enable?"核对待启用范围":"核对当前申请 #"+r.id) : "核对通道";
@@ -7123,7 +8026,7 @@ function renderSprints(model){
   if(!model){sprintId=null;if(!$("sprints").hidden)page("work");return}
   $("sprintActions").append(sprintButton("classify"),sprintButton("draft"));
   sprintMapping();
-  const active=model.rows.find(r=>r.id===sprintId)||model.rows.at(-1);
+  const active=model.rows.find(r=>r.id===sprintId)||model.rows.find(r=>r.state==="active")||model.rows.at(-1);
   sprintId=active?.id;
   entries("sprintList",model.rows.slice().reverse().map(row=>{
     const b=viewButton("第 "+row.id+" 期 · "+row.name,()=>{sprintId=row.id;renderSprints(model)});
@@ -7147,10 +8050,17 @@ function renderSprints(model){
   if(reasons)detail.append(el("p","停止新领 · "+reasons+(r.missing.length?"。仍有未交工单 "+ids(r.missing)+"。":""),"notice warn"));
   if(r.pending)detail.append(el("p",r.pending+" 次预扣尚未结算，须沿原号核对在途。","notice info"));
   else if(unresolved&&r.state==="stopped")detail.append(el("p","仍有原操作在途、待核或待签收，核清后方可封存。","notice info"));
+  if (r.total) {
+    const progress=el("progress");
+    progress.max=r.total;
+    progress.value=r.covered;
+    progress.setAttribute("aria-label","本期已核验 "+r.covered+" / "+r.total);
+    detail.append(group("sprint-progress",el("strong","本期已核验 "+count(r.covered,r.total)),progress));
+  }
   detail.append(fieldList(["负责人",r.owner],["截止",r.deadline?at(r.deadline):"未设时间边界"],
     ["目标边界",r.target?"本期全部必需条款核验后停止新领":"未启用"],
     ["派发预算",r.budget==null?"未设预算边界":r.budget+" 次 · 余 "+r.remaining+" 次"],
-    ["实际消耗",r.used+" 次 · 已结束执行 "+r.settled+" · 在途预扣 "+r.pending+(r.cost_pending?" · 其中费用待核 "+r.cost_pending:"")],
+    ["实际消耗",r.used+" 次 · 已结束执行 "+r.settled+(r.cost_pending?"（其中已释放、费用待核 "+r.cost_pending+"）":"")+" · 在途预扣 "+r.pending],
     ["起始范围",ids(r.initial)],["起始条款",count(r.initial_covered,r.initial_total)],
     ["当前范围",ids(r.jobs)],["当前条款",count(r.covered,r.total)],
     ["未交原号",ids(r.missing)],["只读引用",ids(r.references)]));
@@ -7162,10 +8072,11 @@ function renderSprints(model){
     clauses.append(group("row",badge(c.covered?"已核验":"待核验",c.covered?"good":"warn"),el("span",c.key),
       job?viewButton("#"+c.job,()=>jumpToOrder(job)):el("small","原件待核对")));
   }
-  detail.append(clauses,el("h3","执行复盘"),
+  detail.append(clauses,expand("执行复盘",
     fieldList(["开始",at(r.started_at)],["停止新领",at(r.stopped_at)],["封存",at(r.closed_at)],
       ["阻塞",r.blocked_seconds+" 秒"],["人工接力",r.handoffs+" 次"],["重试",r.retries+" 次"],["后到回件",r.late+" 次"],
-      ["退回积压池",ids(r.backlog)],["提议结转",ids(r.carry)]));
+      ["退回积压池",ids(r.backlog)],["提议结转",ids(r.carry)])));
+  const recap=detail.lastElementChild;
   const opsLog=el("details",null,"revision"),events=el("details",null,"revision");
   opsLog.append(el("summary","操作明细 · "+r.operations.length));
   for(const item of r.operations)opsLog.append(record(group("row",el("strong","操作 #"+item.run+" · 工单 #"+item.job),
@@ -7176,7 +8087,7 @@ function renderSprints(model){
     el("strong","#"+e.id+" · "+(sprintActions[e.op]||e.op)+" · 岗位 "+e.actor),
     el("small",at(e.at)+(e.reason?" · "+e.reason:"")),el("p","增加 "+ids(e.add)+" · 移除 "+ids(e.remove))));
   detail.append(opsLog,events);
-  for(const [i,section] of [clauses,opsLog,events].entries()){
+  for(const [i,section] of [clauses,opsLog,events,recap].entries()){
     section.dataset.section=String(i);section.open=same&&expanded.has(String(i));
   }
 }

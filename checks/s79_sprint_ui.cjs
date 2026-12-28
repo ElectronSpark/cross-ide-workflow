@@ -43,7 +43,7 @@ module.exports=async({ui,page,submit})=>{
   const summary=await detail.innerText();
   assert.match(summary,/起始范围\s*#1/);
   assert.match(summary,/当前范围\s*#2/);
-  assert.match(summary,/已结 0 · 预扣 0/);
+  assert.match(summary,/已结束执行 0 · 在途预扣 0/);
   await detail.getByRole('button',{name:'核对本期成员'}).click();
   await ui('#findRows [data-result="2"]').waitFor();
   assert.equal(await ui('#findRows [data-result]').count(),1);
@@ -62,6 +62,7 @@ module.exports=async({ui,page,submit})=>{
   await fill('backlog','');
   await send('close',8);
   assert.match(await detail.innerText(),/已封存/);
+  await detail.getByText('执行复盘',{exact:true}).click();
   assert.match(await detail.innerText(),/提议结转\s*#2/);
   assert.equal(await detail.locator('[data-sprint-action]').count(),0);
   await ui('#sprintSearch').fill('#2');
