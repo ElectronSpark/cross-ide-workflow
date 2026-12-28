@@ -269,7 +269,7 @@
 .workbench pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px}
 /* S7.9 离线评审 */
 @media(min-width:741px){.steps.short.plan79{grid-template-columns:repeat(4,minmax(0,1fr))}}
-@media(min-width:1101px){.zone{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:0 4px}.zone button{padding:6px 3px}}
+@media(min-width:1101px){.zone{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:0 4px}.zone button{padding:6px 3px}}
 .s79{display:grid;gap:16px;min-width:0;overflow-wrap:anywhere}
 .s79 :where(section,div,select,label,details,button){min-width:0}
 .s79 .b79,.s79 .box79,.s79 .canvas79{border-radius:12px;border:1px solid var(--line);padding:16px}
@@ -308,7 +308,7 @@
 </style>
 </head>
 <body>
-<header><div class="wrap bar"><div class="brand"><svg viewBox="0 0 36 36" fill="none" aria-hidden="true"><path d="M3 10 18 2l15 8-15 8z" fill="#95EBD3"/><path d="m3 18 15 8 15-8M3 26l15 8 15-8" stroke="#95EBD3" stroke-width="3.2" stroke-linejoin="round"/></svg>KMOrchestrator <span class="meta">第四版 · S7.9 设计</span></div><div class="row"><span class="badge">仅离线演示</span><button class="export" id="export">导出反馈 <span id="count">0</span> ↓</button></div></div><nav id="zones" class="zone wrap" aria-label="设计分区"></nav></header>
+<header><div class="wrap bar"><div class="brand"><svg viewBox="0 0 36 36" fill="none" aria-hidden="true"><path d="M3 10 18 2l15 8-15 8z" fill="#95EBD3"/><path d="m3 18 15 8 15-8M3 26l15 8 15-8" stroke="#95EBD3" stroke-width="3.2" stroke-linejoin="round"/></svg>KMOrchestrator <span class="meta">第四版 · S7.11 设计</span></div><div class="row"><span class="badge">仅离线演示</span><button class="export" id="export">导出反馈 <span id="count">0</span> ↓</button></div></div><nav id="zones" class="zone wrap" aria-label="设计分区"></nav></header>
 <main class="wrap">
 <div class="between lede"><div><h1 id="headline">KMOrchestrator</h1><p id="standfirst">离线设计预览</p></div><div class="cover" id="cover"></div></div>
 <nav class="steps" aria-label="选择设计场景" id="nav"></nav>
@@ -928,7 +928,16 @@ const suiteSteps=[
 pages.push(...suiteSteps.map(([name,sub,title,intro,topic],i)=>[name,sub,title,intro,i===6?'s79-recovery':'s79',['S7.9 · '+topic,'验收方案']]));
 zones.push(['流程与规划','S7.9',suiteSteps.map((_,i)=>suitePage+i)]);
 zoneTitles.push(['流程与规划 · S7.9','设计评审　/　#47–76 为登记时的原单，演练使用合成情景。所有修改只留在本页。']);
-const zoneOrder=[suiteZone,bootZone,designZone,commandZone,resourceZone,wbZone,runZone,runZone+1,0,1,5,4,2,3];
+const modelPage=pages.length,modelZone=zones.length;
+const modelSteps=[
+ ['选择预演','阶段、授权与断路','这一步交给谁？','切换任务或原操作状态，查看选择理由。下方的资源与策略跟随本次预演。'],
+ ['五层策略','继承与权限收窄','哪一层限制了选择？','试将工程限制为仅 Codex，再把工单偏好改为 DeepSeek。查看最终允许的执行端。'],
+ ['模型资源','能力、档位与占用','有权限就有空席吗？','改变一端的可用性，比较席位占满、状态未知和已证实未发出的处理。']
+];
+pages.push(...modelSteps.map(([name,sub,title,intro])=>[name,sub,title,intro,'s711',['S7.11 · '+name,'验收方案']]));
+zones.push(['模型选择','S7.11',modelSteps.map((_,i)=>modelPage+i)]);
+zoneTitles.push(['模型资源与选择策略 · S7.11','离线原型　/　全部为合成样例。仅在本页预览，不发网络请求，不授权、不扣费、不派发。']);
+const zoneOrder=[modelZone,suiteZone,bootZone,designZone,commandZone,resourceZone,wbZone,runZone,runZone+1,0,1,5,4,2,3];
 const runButton=(key,label,main=false,disabled=false)=>'<button data-run="'+key+'" '+(main?'class="primary" ':'')+(disabled?'disabled':'')+'>'+label+'</button>';
 const runTicket=(label,state,kind,owner,next,actions='')=>'<section class="ticket '+(kind==='good'?'ready':kind==='plain'?'wait':'')+'"><div class="between"><strong>'+label+'</strong>'+pill(state,kind)+'</div><p>'+owner+'</p><small>'+next+'</small>'+actions+'</section>';
 function runFrame(heading,inner,keys){
@@ -1973,8 +1982,8 @@ function showPage(){
  $('nav').hidden=zones[zone][2].length===1;
  $('nav').classList.toggle('short',zone>=runZone);
  $('nav').classList.toggle('plan79',zone===suiteZone);
- if(zone===suiteZone){
-  for(const name of suiteSteps.map((_,i)=>pages[suitePage+i][5][0])){
+ if(zone===suiteZone||zone===modelZone){
+  for(const name of zones[zone][2].map(i=>pages[i][5][0])){
    if(!topics.includes(name)){topics.push(name);notes[name]={vote:'未评议',note:''};}
   }
  }
@@ -2000,6 +2009,7 @@ function showPage(){
  if(zone===resourceZone)resourceLab.screen();
  if(zone===wbZone)workbench.screen();
  if(zone===suiteZone){studio79.screen();saveNote();}
+ if(zone===modelZone){modelLab.screen();saveNote();}
  if(page===1){
  $('demo').innerHTML=split(pick('p','申请者基准优先级',['P0 未核准','P0 已核准','P1','P2','P3','P4'])+pick('mode','资源管理方式',['逻辑预约','只读观测','受控分配'])+pick('condition','当前条件',['安全点已核实','提交临界区','外部效果未知','独立复核中','信号或回读缺失'])+'<label class="check"><input type="checkbox" data-field="stop" '+(choices.stop?'checked':'')+'>存在有效停令</label>');
  schedule();
@@ -2576,8 +2586,118 @@ const studio79=(()=>{
  demo.addEventListener('dragend',()=>{drag=null;});
  return {screen};
 })();
-if(location.hash==='#s79')page=suitePage;
-window.addEventListener('hashchange',()=>{if(location.hash==='#s79'){page=suitePage;showPage();}});
+// S7.11 仅比较合成条件。切换页面保留样例，不连接执行端或读取用户配置。
+const modelLab=(()=>{
+ const levels=['全局','工程','流程','Sprint','工单'];
+ const stages={simple:'简单制作',complex:'复杂制作',revise:'修订',check:'自检',review:'独立复核'};
+ const permissions={both:'两端均获批',local:'仅本机 Codex 获批',none:'尚未获批',stop:'有效停令'};
+ const attempts={new:'尚未尝试',open:'断路 · 已证实未发出',pending:'付费未决 · 可能已发出',received:'制作回件已入账'};
+ const seats={ready:'可用 · 占用 0/1',busy:'已占满 · 占用 1/1',unknown:'状态过期 · 占用未知'};
+ const maker={auto:'自动选择',deep:'指定 DeepSeek',codex:'指定 Codex'};
+ const limits={inherit:'沿用上限',local:'仅 Codex',standard:'禁用快速档',both:'仅 Codex 标准档'};
+ const models={'gpt-6.3-astra':'gpt-6.3-astra','gpt-6.2-sol':'gpt-6.2-sol'};
+ const efforts={low:'低 · low',medium:'中 · medium',high:'高 · high'};
+ const tiers={standard:'标准 · standard',fast:'快速 · fast'};
+ const defaults=()=>({stage:'simple',grant:'both',attempt:'new',exercise:'yes',deep:'ready',codex:'ready',
+  pref0:'auto',model:'gpt-6.3-astra',effort:'medium',tier:'standard'});
+ let a=defaults();
+ function policy(){
+  let source=0,allowed=a.grant,by='本次授权',tier=a.tier,fast=true;
+  const rows=levels.map((name,i)=>{
+   if(a['pref'+i] && a['pref'+i]!=='inherit')source=i;
+   const cap=a['limit'+i];
+   if((cap==='local'||cap==='both')&&allowed==='both'){
+    allowed='local';by=name;
+   }
+   if(cap==='standard'||cap==='both'){tier='standard';fast=false;}
+   return {name,source,prefer:a['pref'+source],allowed,by,tier,fast};
+  });
+  return rows;
+ }
+ function choose(p){
+  const hold=why=>detail('暂停 · 核对原单',why,true);
+  const routeTo=(key,label,why)=>a[key]==='ready'
+   ?detail('建议 · '+label,why)
+   :hold(label+' '+seats[a[key]]+'。等待资源或刷新凭据，不能据此换端。');
+  const codex=why=>routeTo('codex','Codex CLI',why+' 请求 '+a.model+' · '+efforts[a.effort]+' · '+tiers[p.tier]+'。');
+  if(a.attempt==='pending')return hold('保留原操作号和付费预扣，核对启动标记、回件和账单。未决期间不补发、不切换、不重复扣费。');
+  if(a.attempt==='received'&&['simple','complex'].includes(a.stage))return hold('原制作已有回件。按原号核验并冻结候选，禁止重复制作。');
+  if(p.allowed==='stop'||p.allowed==='none')return hold(p.allowed==='stop'?'停令生效，仅核对原件。':p.by+'未允许派发。偏好与空席都不能代替授权。');
+  if(a.codex!=='ready')return hold('Codex '+seats[a.codex]+'。无法保证独立复核，付费制作也须等待。');
+  if(a.stage!=='simple'&&(a.stage!=='complex'||p.prefer!=='deep'))return codex({
+   complex:'复杂制作需要本机绑定的 Codex，付费端只处理简单首稿。',
+   revise:'沿原单和退回依据修订，另核本次授权。禁止再次付费制作。',
+   check:'独立新会话先做无材料自检，另占一次额度。',
+   review:'沿自检通过的复核会话核对冻结候选，另占一次额度。制作人不能自验。'
+  }[a.stage]);
+  if(p.allowed==='local'&&p.prefer==='deep')return hold(p.by+'仅允许本机 Codex。下级指定 DeepSeek 无效，请改回自动选择。');
+  if(p.allowed==='local')return codex(p.by+'仅允许本机 Codex。工单偏好不能扩大权限。');
+  if(p.prefer==='codex')return codex('按'+levels[p.source]+'的制作偏好选择 Codex。');
+  if(a.attempt==='open')return a.exercise==='yes'
+   ?codex('受控演练中已证实 DeepSeek 请求未发出，且 Codex 备用制作已单独获批。按原单切换，仍须复核额度。')
+   :hold('DeepSeek 已断路。即使确认未发出，缺少受控演练与备用制作许可也不能切换。');
+  return routeTo('deep','DeepSeek V4 Pro',(p.prefer==='deep'?levels[p.source]+'指定制作端':'简单首稿优先')+'，两端均获批。仅返回文本，最多付费 1 次，输出上限 2048 token，推理关闭。自检与独立复核另用 Codex。');
+ }
+ const field=(key,label,options)=>'<label class="field79">'+label+'<select data-v711="'+key+'">'+
+  Object.entries(options).map(([id,title])=>'<option value="'+id+'"'+(a[key]===id?' selected':'')+'>'+title+'</option>').join('')+'</select></label>';
+ const box=(heading,body)=>'<section class="box79"><h3>'+heading+'</h3>'+body+'</section>';
+ const group=body=>'<div class="group79">'+body+'</div>';
+ const scope=p=>p.allowed==='both'?'双端':p.allowed==='local'?'仅 Codex':'禁止派发';
+ function layers(rows){
+  return box('制作偏好与权限上限','<p>偏好取最近一次指定。每层权限只可收窄，选择“沿用上限”会保留上层限制。全局默认值仅限本实例。</p>'+
+   rows.map((p,i)=>group(field('pref'+i,p.name+' · 偏好',i?{inherit:'继承偏好',...maker}:maker)+
+    field('limit'+i,p.name+' · 权限',limits)+'<div class="field79"><b>'+maker[p.prefer]+' · '+levels[p.source]+'指定</b>'+
+    '<span>有效范围　'+scope(p)+' · 来自'+p.by+(p.fast?'':' · 禁用快速档')+'</span></div>')).join(''));
+ }
+ function resources(){
+  return '<div class="pair79">'+box('DeepSeek Harness · 付费制作',
+   '<b>DeepSeek V4 Pro</b><small>deepseek-v4-pro · 推理强度关闭（off）</small><p>账户与服务档位　deepseek-account · 标准档（standard）</p>'+
+   '<p>登录账户按量付费。仅制作首稿，每单最多 1 次，输出不超过 2048 token。禁止工具和自动重试。</p>'+
+   field('deep','DeepSeek 可用性与席位占用',seats))+
+   box('Codex CLI · 本机入口',
+   '<b>本机 CLI 登录账户 · 当前订阅</b><small>全局请求参数样例，实际模型与费用按回执和账单核对。</small>'+
+   group(field('model','模型',models)+field('effort','推理强度',efforts)+field('tier','服务档位',tiers))+
+   '<p>制作、修订、自检、复核分别计次。仅本机入口获批仍需核对联网条件。</p>'+
+   field('codex','Codex 可用性与席位占用',seats))+'</div>'+
+   '<small>占用为合成逻辑席位，未查询供应商余额。新操作还需核对账号、绑定版本、能力、材料范围、时限、通道与资源许可。</small>';
+ }
+ function screen(){
+  const i=page-modelPage,rows=policy(),p=rows.at(-1);
+  $('demo').innerHTML='<div class="s79"><div class="b79"><b>S7.11　/　0'+(i+1)+'</b><span>本页预览 · 三个场景共用同一组样例条件</span><button data-p711="reset">重置样例</button></div>'+
+   group(field('stage','当前步骤',stages)+field('grant','本次授权',permissions)+field('attempt','原制作操作',attempts)+
+    field('exercise','受控演练与 Codex 备用制作',{yes:'均已获批',no:'未获批'}))+
+   '<div role="status">'+choose(p)+'</div>'+
+   group(pill('权限 · '+scope(p),p.allowed==='both'?'good':'risk')+pill(levels[p.source]+' · '+maker[p.prefer],'cool')+
+    pill('DeepSeek · '+seats[a.deep])+pill('Codex · '+seats[a.codex])+pill('Codex 生效档位 · '+tiers[p.tier]))+
+   (i===1?layers(rows):i===2?resources():box('选择依据',
+    '<p>以队首、未拆分、未挂起的新单为例。自动选择时，复杂制作、修订、自检和独立复核均用 Codex。付费首稿需另核指纹与可用次数。</p>'+
+    '<p>试把原制作操作从“断路”改为“付费未决”，再改变授权。即使还有空席，也须核清原件。</p>'+
+    group('<button data-p711="1">查看五层策略 →</button><button data-p711="2">调整模型资源 →</button>')))+'</div>';
+ }
+ const demo=$('demo');
+ demo.addEventListener('change',e=>{
+  const key=e.target.dataset.v711;
+  if(zone!==modelZone||!key)return;
+  a[key]=e.target.value;screen();
+  demo.querySelector('[data-v711="'+key+'"]')?.focus({preventScroll:true});
+ });
+ demo.addEventListener('click',e=>{
+  const key=e.target.closest('[data-p711]')?.dataset.p711;
+  if(zone!==modelZone||!key)return;
+  if(key==='reset'){
+   a=defaults();screen();demo.querySelector('[data-p711="reset"]').focus({preventScroll:true});
+  }else{
+   page=modelPage+Number(key);showPage();$('nav').querySelector('[aria-pressed=true]').focus({preventScroll:true});
+  }
+ });
+ return {screen};
+})();
+function linkedPage(){
+ if(location.hash==='#s79')return suitePage;
+ if(location.hash==='#s711')return modelPage;
+}
+page=linkedPage()??page;
+window.addEventListener('hashchange',()=>{const target=linkedPage();if(target!==undefined){page=target;showPage();}});
 showPage();saveNote();workbench.follow();
 </script>
 </body>

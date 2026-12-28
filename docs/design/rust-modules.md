@@ -1,5 +1,18 @@
 # Rust 模块划分与接口约定 · 第四版
 
+<a id="s711"></a>
+## S7.11 模型资源
+
+| 模块 | 输入与职责 | 输出与约束 |
+| --- | --- | --- |
+| `workflow_application::model_policy` | `catalog` 列出支持的组合，`resolve` 从全局到工单叠加上限，`select` 根据角色、复杂度和可用性选择 | 纯函数返回 `Effective`、`Pick` 或拒绝原因，无 I/O |
+| `bootstrap::resource_center::models` | 维护带版本的模型设置，读取实际流程版本、Sprint 成员及工单绑定，解析本单许可 | 资源中心的目录、策略及选择依据。未决或可用额度存在时拒绝修改 |
+| `command_center`、`gateway` | 答复和启用比对同一授权，核对单一新目标、模型版本、额度、付费及后备范围 | 使用原审批链、共享席位和原预算，禁止改批扩权 |
+| `engine`、`engine::recovery` | 在派发事务核对当前能力，随原操作冻结选择，先记账再启动。退回时只允许预批范围内修订 | 原请求、选择、原件及摘要绑定，恢复不重选、不补发 |
+| `codex`、`deepseek` | 绑定已核验的执行文件，应用模型参数和档位。DeepSeek 无工具与重试 | 请求值和供应商回执分列，不从执行端名称推断供应商实际版本 |
+
+详见[策略与接口](s711.md)。
+
 [架构总览](README.md) · [工作区清单](../../Cargo.toml) · [目标与代理](autonomy.md) · [接入与开源选型](integration-plan.md) · [运行与容灾](operations.md) · [并行实时维护](maintenance.md) · [验收场景](acceptance.md)
 
 Rust 2024 工作区沿用五个包、二十项领域职责。[S4a 协作与看板](s4a-acceptance.md)和 [S4b 本机协议与通道](s4b-acceptance.md)复用[首次自托管](bootstrap.md)的本机宿主。[5.0 系列](selfhost-rollout.md)已接入单工程逻辑执行席，S5 其余能力与 S6 限[隔离演练](lab-checks.md)。[S7.5 需求池与设计中心](s75.md)承接 [S7a–c](s7-validation.md)，[S7.6 指挥与审批](s76.md)继续使用同一宿主。模型提供候选与意见，指挥者通过 Web 提交决定，Rust 核准有效状态变化。HTML、Markdown、模型与岗位提示词均不能直写账本。

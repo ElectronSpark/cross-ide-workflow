@@ -1,5 +1,7 @@
 # KMOrchestrator（KanaMemoryOrchestrator）· 多代理与跨 IDE 协作框架第四版设计
 
+[S7.11 模型资源与自动选择](s711.md) · [离线原型](index.html#s711) · [Rust 边界](rust-modules.md#s711) · [验收矩阵](acceptance.md#s711)。以角色和工作范围筛选模型，审批限定允许发往何处，调度器在预扣前作最后选择。
+
 [DeepSeek Harness 插件与 API 接入](deepseek-harness.md)　#89 的本机只读岗位、独立配置、付费连通性测试和停用流程。
 
 **[S7.9 评审入口](s79.md)**　[试用离线原型](index.html#s79) · [对照原号与前置](s79-plan.json) · [Rust 接口](rust-modules.md#s79-host) · [逐单验收](acceptance.md#s79-checks) · [独立灾备](s79-recovery.md)。#47–76 只登记，按八轮重排建议评审图形工作流、资源与工单树、灾难恢复、RAG、Sprint 和 Filter。S7d 另行决定。

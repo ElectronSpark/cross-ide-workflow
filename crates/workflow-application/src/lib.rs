@@ -8,6 +8,7 @@ pub mod evidence;
 pub mod flow;
 pub mod history;
 pub mod maintenance;
+pub mod model_policy;
 pub mod operations;
 pub mod query;
 pub mod resources;
