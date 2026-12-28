@@ -1,4 +1,4 @@
-"""Verify the 5.51.0 replay dispute gate on an isolated synthetic Pilot."""
+"""Verify the replay dispute gate and acceptance advice on an isolated synthetic Pilot."""
 import argparse
 from copy import deepcopy
 from pathlib import Path
@@ -39,6 +39,7 @@ def synthetic_pilot(host, fixture, digest, scenario):
 
 def exercise(p, source, repo, good, failed, revised, engine, digest, directory, *, divergent, version, no_report=False):
     assert p.status()['version'] == version
+    check_advice = tuple(map(int, version.split('.'))) >= (5, 51, 1)
     alternate = deepcopy(revised)
     if divergent:
         probe = next(row for row in alternate['report']['attempts'] if row['outcome'] == 'passed')
@@ -117,15 +118,53 @@ def exercise(p, source, repo, good, failed, revised, engine, digest, directory, 
         signed = [entry for entry in audit['operations'] if entry['event'] == 'accepted']
         return state['items'], state['team']['integration'], gate, signed
 
-    def blocked():
+    def other_advice():
+        view = p.status()['team']['command_center']['next']
+        return {key: advice for key, advice in view.items() if key != '6'}
+
+    def advice(expected_replay=None, *, ask=False):
+        if not check_advice:
+            return
+        baseline = unchanged_state()
+        state = p.status()
+        scheduler = state['scheduler']
+        center = state['team']['command_center']
+        hint = center['next']['6']
+        assert scheduler['item'] == 6 and scheduler['state'] == 'acceptance'
+        if expected_replay is None:
+            assert hint['kind'] == 'acceptance' and 'replay_state' not in hint
+            return
+        assert hint['kind'] == 'blocked' and hint['replay_state'] == expected_replay
+        replay_cards(state, None if expected_replay == 'unresolved' else observed, expected_replay)
+        assert hint['reason'] == scheduler['label'] and hint['action'] == scheduler['action']
+        wording = {
+            'unresolved': ('重测回报未决，暂不可签收', '只查原请求回执，禁止重发'),
+            'different': ('重测摘要不一致，暂不可签收', '保留两份原件，沿原工单退回核对'),
+        }
+        assert (hint['reason'], hint['action']) == wording[expected_replay]
+        if ask:
+            reply = p.call('team', request(p, 'command_center', 'ask', job=6,
+                                           text='原故障为什么还不能签收？'))['result']
+            assert reply['linked'] is None
+            after = p.status()
+            turns = after['team']['command_center']['turns']
+            assert len(turns) == len(center['turns']) + 1
+            assert turns[-1]['job'] == 6 and turns[-1]['answer'].endswith(hint['text'])
+            assert after['team']['command_center']['next'] == center['next']
+            assert after['executor_seat'] == state['executor_seat']
+            assert unchanged_state() == baseline
+
+    def blocked(expected_replay):
         before = unchanged_state()
         assert before[0][-1] == card and not before[3]
         denied = p.call('command', dict(op='accept', request=str(uuid4()), **identity), want=409)
         assert denied['ok'] is False
         assert denied['error'] == '原故障的复验回报尚未匹配修订报告，不能签收'
         assert unchanged_state() == before
+        advice(expected_replay, ask=True)
 
     if no_report:
+        advice()
         initial_cards = unchanged_state()[1]
         assert all(row.get('replay') is None for row in initial_cards)
         accepted = accept(p, card)
@@ -141,17 +180,22 @@ def exercise(p, source, repo, good, failed, revised, engine, digest, directory, 
         assert p.p.wait(15) == 0
         return
 
-    blocked()
+    blocked('unresolved')
     reads.clear()
     before_lookup = unchanged_state()
     with patch.object(receipts, 'run_worker', side_effect=AssertionError('receipt must not rerun')) as worker:
         assert receipts.recover(repo, failed, alternate, **options) == history
         worker.assert_not_called()
     assert reads == [True, True] and unchanged_state() == before_lookup
+    other_before = other_advice() if check_advice else None
     report(dict(kind='observed', observed_sha256=observed), observed, label)
+    if check_advice:
+        assert other_advice() == other_before
     assert unchanged_state()[0][-1] == card and not unchanged_state()[3]
     if divergent:
-        blocked()
+        blocked('different')
+    else:
+        advice()
 
     first = p.p
     p.action('stop')
@@ -161,7 +205,7 @@ def exercise(p, source, repo, good, failed, revised, engine, digest, directory, 
     replay_cards(p.status(), observed, label)
     assert unchanged_state()[0][-1] == card and not unchanged_state()[3]
     if divergent:
-        blocked()
+        blocked('different')
         reason = 'isolated replay discrepancy'
         p.action('return', **identity, reason=reason)
         jobs, _, _, signed = unchanged_state()
@@ -174,6 +218,7 @@ def exercise(p, source, repo, good, failed, revised, engine, digest, directory, 
             {key: card[key] for key in preserved}, reason=reason,
         )
     else:
+        advice()
         accepted = accept(p, card)
         assert accepted['id'] == 6 and accepted['state'] == 'done'
         assert [entry['job'] for entry in unchanged_state()[3]] == [6]
@@ -186,7 +231,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('host', type=Path)
     parser.add_argument('fixture', type=Path)
-    parser.add_argument('--expected-version', default='5.51.0', metavar='X.Y.Z')
+    parser.add_argument('--expected-version', default='5.51.1', metavar='X.Y.Z')
     args = parser.parse_args()
     if (not __debug__ or not args.host.is_absolute() or not args.fixture.is_absolute()
             or not re.fullmatch(r'(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}', args.expected_version)):

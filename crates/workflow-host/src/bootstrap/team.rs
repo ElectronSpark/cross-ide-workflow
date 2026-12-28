@@ -353,7 +353,7 @@ pub(super) fn view(db: &SqliteLedger, s: &Office, epoch: &str, cfg: &Config) -> 
         v["portfolio"]=portfolio::view(tx,s,&v["board"],&v["design"],&cfg.mode)?;
         v["resource_center"]=resource_center::view(tx,s,epoch)?;
         attach_advice(&mut v)?;
-        v["command_center"]=command_center::project(tx,s,epoch,&v["resource_center"], &v["board"])?;
+        v["command_center"]=command_center::project(tx,s,epoch,&v["resource_center"], (&v["board"], &v["integration"]))?;
         let head=v["resource_center"]["queue"].as_array().into_iter().flatten()
             .find(|row|row["selected"]==true).and_then(|row|row["group"].as_u64());
         v["gateway"]=json!({"epoch":epoch,"codex":s.native.view(epoch,s.paused,head),

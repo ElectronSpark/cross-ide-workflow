@@ -231,7 +231,7 @@ pub(super) fn view(tx: &dyn Tx, s: &Office, epoch: &str) -> Result<Value, Error>
         s,
         epoch,
         &resource_center::view(tx, s, epoch)?,
-        &team::board_view(tx, s)?,
+        (&team::board_view(tx, s)?, &batches::view(tx, s)?),
     )
 }
 
@@ -240,7 +240,7 @@ pub(super) fn project(
     s: &Office,
     epoch: &str,
     resources: &Value,
-    board: &Value,
+    views: (&Value, &Value),
 ) -> Result<Value, Error> {
     let center = load(tx)?;
     let audit = audit::project(tx, &center, s)?;
@@ -253,7 +253,7 @@ pub(super) fn project(
         &mut requests,
         resources,
         audit["ok"] == true,
-        board,
+        views,
     );
     Ok(
         json!({"turns":center.turns,"requests":requests,"bundles":bundles,"answers":center.answers,"permits":center.permits,"notices":notices,"unread":unread,"audit":audit,"next":next,
@@ -494,7 +494,16 @@ pub(super) fn apply(
             let (mut requests, _) = routing::project(&c, &team::decisions(tx)?);
             let resources = resource_center::view(tx, s, epoch)?;
             let board = team::board_view(tx, s)?;
-            let next = progress::project(&c, s, epoch, &mut requests, &resources, true, &board);
+            let integration = batches::view(tx, s)?;
+            let next = progress::project(
+                &c,
+                s,
+                epoch,
+                &mut requests,
+                &resources,
+                true,
+                (&board, &integration),
+            );
             converse(&mut c, s, b, &next)
         }
         _ => converse(&mut c, s, b, &Value::Null),
@@ -618,7 +627,15 @@ mod tests {
             ..Default::default()
         });
         let mut c = Center::default();
-        let next = progress::project(&c, &state, "a", &mut [], &Value::Null, true, &Value::Null);
+        let next = progress::project(
+            &c,
+            &state,
+            "a",
+            &mut [],
+            &Value::Null,
+            true,
+            (&Value::Null, &Value::Null),
+        );
         converse(
             &mut c,
             &mut state,

@@ -31,7 +31,7 @@ pub(super) fn project(
     requests: &mut [Value],
     resources: &Value,
     audit_ok: bool,
-    board: &Value,
+    (board, integration): (&Value, &Value),
 ) -> Value {
     let at = now();
     let gate = s.native.view(epoch, s.paused, None);
@@ -58,7 +58,15 @@ pub(super) fn project(
             .flatten()
             .find(|r| r["job"] == j.id)
             .unwrap_or(&Value::Null);
-        let mut advice = hint((s, board), j, request, row, &gate, at, audit_ok);
+        let mut advice = hint(
+            (s, board, integration),
+            j,
+            request,
+            row,
+            &gate,
+            at,
+            audit_ok,
+        );
         for field in [
             "selected",
             "eligible",
@@ -83,8 +91,35 @@ pub(super) fn project(
     next
 }
 
+fn replay_block(
+    integration: &Value,
+    issue: u64,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    let original = integration
+        .as_array()?
+        .iter()
+        .find(|row| row["issue"] == issue)?;
+    let replay = &original["replay"];
+    if replay["issue"] != issue || replay["id"] != original["id"] {
+        return None;
+    }
+    match replay["state"].as_str()? {
+        "unresolved" => Some((
+            "unresolved",
+            "重测回报未决，暂不可签收",
+            "只查原请求回执，禁止重发",
+        )),
+        "different" => Some((
+            "different",
+            "重测摘要不一致，暂不可签收",
+            "保留两份原件，沿原工单退回核对",
+        )),
+        _ => None,
+    }
+}
+
 fn hint(
-    (s, board): (&Office, &Value),
+    (s, board, integration): (&Office, &Value, &Value),
     j: &Job,
     r: &Value,
     row: &Value,
@@ -164,6 +199,11 @@ fn hint(
             };
         }
         "acceptance" => {
+            if let Some((state, reason, action)) = replay_block(integration, j.id) {
+                let mut advice = show("blocked", reason, "指挥者", action);
+                advice["replay_state"] = json!(state);
+                return advice;
+            }
             return show(
                 "acceptance",
                 "独验已交回",

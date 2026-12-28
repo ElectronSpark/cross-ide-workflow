@@ -73,6 +73,12 @@ fn advice(code: &str, alarm: bool) -> (&'static str, &'static str, &'static str)
     }
 }
 
+fn uses_projected_advice(code: &str, selected: bool, hint: &Value) -> bool {
+    selected
+        && (matches!(code, "resource" | "approval")
+            || (code == "acceptance" && hint["kind"] == "blocked"))
+}
+
 pub(super) fn progress(tx: &mut dyn Tx, j: &Job) -> Result<(), Error> {
     let record =
         json!({"run":j.run,"attempt":j.attempt,"phase":j.phase,"state":j.state,"time":j.updated});
@@ -123,6 +129,9 @@ pub(super) fn view(
     } else {
         None
     };
+    let hint = j
+        .map(|job| &team["command_center"]["next"][job.id.to_string()])
+        .unwrap_or(&Value::Null);
     let (label, role, action) = if until.is_some() {
         delay = Some(2000);
         (
@@ -130,10 +139,7 @@ pub(super) fn view(
             "调度器",
             "每 2 秒只查原操作，120 秒内核对一次有效回件，禁止补发",
         )
-    } else if matches!(code, "resource" | "approval")
-        && let Some(job) = j
-    {
-        let hint = &team["command_center"]["next"][job.id.to_string()];
+    } else if uses_projected_advice(code, j.is_some(), hint) {
         let fallback = advice(code, alarm);
         (
             hint["reason"].as_str().unwrap_or(fallback.0),
@@ -222,6 +228,16 @@ pub(super) fn drive(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn acceptance_reuses_workflow_block_without_replay_state() {
+        let workflow = json!({"kind":"blocked","reason":"工作流待核"});
+        let acceptance = json!({"kind":"acceptance"});
+        assert!(uses_projected_advice("acceptance", true, &workflow));
+        assert!(!uses_projected_advice("acceptance", true, &acceptance));
+        assert!(!uses_projected_advice("acceptance", false, &workflow));
+        assert!(!uses_projected_advice("running", true, &workflow));
+    }
+
     #[test]
     fn no_spin_or_skipped_preconditions() {
         let mut j = Job {
