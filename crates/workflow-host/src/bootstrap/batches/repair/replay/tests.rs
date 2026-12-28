@@ -64,15 +64,20 @@ fn fixture() -> (tempfile::TempDir, SqliteLedger, Value, Value) {
         .put(tx)
     })
     .unwrap();
-    let old = report(&"a".repeat(40), &"1".repeat(40), true);
-    let next = report(old.tip.as_deref().unwrap(), &"2".repeat(40), false);
+    let (link, replay) = report_pair(&db, &"a".repeat(40), &"1".repeat(40), &"2".repeat(40));
+    (root, db, link, replay)
+}
+
+fn report_pair(db: &SqliteLedger, base: &str, old_head: &str, new_head: &str) -> (Value, Value) {
+    let old = report(base, old_head, true);
+    let next = report(old.tip.as_deref().unwrap(), new_head, false);
     let original = dispatch(
-        &db,
+        db,
         &json!({"op":"record","id":old.id(),"report":old,"reason":"fixture"}),
     )
     .unwrap();
     dispatch(
-        &db,
+        db,
         &json!({"op":"record","id":next.id(),"report":next,"reason":"fixture"}),
     )
     .unwrap();
@@ -83,7 +88,7 @@ fn fixture() -> (tempfile::TempDir, SqliteLedger, Value, Value) {
         "issue":original["issue"],"next":next.id(),"next_sha256":fingerprint(&next).unwrap(),
         "observation":{"kind":"unresolved"}
     });
-    (root, db, link, replay)
+    (link, replay)
 }
 
 fn observed(replay: &Value, digest: Value) -> Value {
@@ -184,6 +189,12 @@ fn different_is_terminal_and_closed_original_cannot_get_a_new_report() {
     assert!(dispatch(&db, &observed(&replay, replay["next_sha256"].clone())).is_err());
 }
 
+fn assert_invalid_office_bytes(tx: &mut dyn workflow_application::Tx, key: &str, bytes: Vec<u8>) {
+    tx.put("office", key, bytes.clone()).unwrap();
+    assert_eq!(tx.get("office", key).unwrap(), Some(bytes));
+    assert!(matches!(Office::get(tx), Err(Error::InvalidData)));
+}
+
 #[test]
 fn malformed_and_partial_state_is_refused() {
     let (_root, db, link, replay) = fixture();
@@ -200,8 +211,7 @@ fn malformed_and_partial_state_is_refused() {
         let mut extra = rows.clone();
         extra[0]["observation"]["observed_sha256"] = json!("e".repeat(64));
         for invalid in [json!([]), missing, wrong, extra, json!([rows[0], rows[0]])] {
-            tx.put("office", KEY, serde_json::to_vec(&invalid).unwrap())?;
-            assert!(Office::get(tx).is_err());
+            assert_invalid_office_bytes(tx, KEY, serde_json::to_vec(&invalid).unwrap());
         }
         tx.put("office", KEY, store)?;
         assert!(Office::get(tx).is_ok());
@@ -210,11 +220,10 @@ fn malformed_and_partial_state_is_refused() {
             .as_array_mut()
             .unwrap()
             .retain(|feature| feature != "batch-replay-reports-v1");
-        tx.put("office", "v1", serde_json::to_vec(&old).unwrap())?;
-        assert!(Office::get(tx).is_err());
+        assert_invalid_office_bytes(tx, "v1", serde_json::to_vec(&old).unwrap());
         Err(Error::InvalidData)
     });
-    assert!(result.is_err());
+    assert!(matches!(result, Err(Error::InvalidData)));
     assert_eq!(db.head().unwrap(), before);
 }
 
@@ -246,4 +255,91 @@ fn rejects_nonobject_duplicate_and_extra_observation_fields() {
     );
     assert_ne!(wire, duplicate);
     assert!(batches::check_call(duplicate.as_bytes(), &replay, true).is_err());
+}
+
+fn assert_separate_cards(db: &SqliteLedger, first: (&Value, &Value), second: (&Value, &Value)) {
+    db.transact(|tx| {
+        let office = Office::get(tx)?;
+        let cards = batches::view(tx, &office)?;
+        let cards = cards.as_array().unwrap();
+        assert_eq!(cards.len(), 4);
+        for (request, result) in [first, second] {
+            for field in ["id", "report_sha256", "issue", "next", "next_sha256"] {
+                assert_eq!(result[field], request[field], "replay field {field}");
+            }
+            for field in ["id", "next"] {
+                let card = cards
+                    .iter()
+                    .find(|card| card["id"] == result[field])
+                    .unwrap();
+                assert_eq!(&card["replay"], result);
+                assert_eq!(card["repair"]["old"], result["id"]);
+                assert_eq!(card["repair"]["next"], result["next"]);
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn two_replays_keep_signoff_and_restored_cards_independent() {
+    let (root, db, first_link, first) = fixture();
+    let (second_link, second) = report_pair(&db, &"b".repeat(40), &"5".repeat(40), &"6".repeat(40));
+    assert_ne!(first["issue"], second["issue"]);
+    dispatch(&db, &first_link).unwrap();
+    dispatch(&db, &second_link).unwrap();
+    let unresolved = dispatch(&db, &first).unwrap();
+    let second_unresolved = dispatch(&db, &second).unwrap();
+    assert_eq!(second_unresolved["state"], "unresolved");
+    assert_separate_cards(&db, (&first, &unresolved), (&second, &second_unresolved));
+    db.transact(|tx| {
+        let office = Office::get(tx)?;
+        for request in [&first, &second] {
+            let issue = request["issue"].as_u64().unwrap();
+            let job = office.items.iter().find(|job| job.id == issue).unwrap();
+            assert!(before_accept(tx, &office, job)?.is_err(), "issue {issue}");
+        }
+        Ok(())
+    })
+    .unwrap();
+    let matched = dispatch(&db, &observed(&second, second["next_sha256"].clone())).unwrap();
+    assert_eq!(unresolved["state"], "unresolved");
+    assert_eq!(matched["state"], "matched");
+    drop(db);
+
+    let db = SqliteLedger::open(&root.path().join("db"), PROJECT).unwrap();
+    gates(&db, &first, false);
+    assert_separate_cards(&db, (&first, &unresolved), (&second, &matched));
+    let different = dispatch(&db, &observed(&first, json!("c".repeat(64)))).unwrap();
+    assert_eq!(different["state"], "different");
+    gates(&db, &first, false);
+    assert_separate_cards(&db, (&first, &different), (&second, &matched));
+
+    let before = db.head().unwrap();
+    let original = db
+        .transact(|tx| Ok(tx.get("office", KEY)?.unwrap()))
+        .unwrap();
+    let rows: Vec<Value> = serde_json::from_slice(&original).unwrap();
+    assert_eq!(rows.len(), 2);
+    let duplicate = vec![rows[0].clone(), rows[0].clone()];
+    let mut crossed = rows.clone();
+    crossed[0]["next_sha256"] = rows[1]["next_sha256"].clone();
+    assert_ne!(crossed, rows);
+    for invalid in [duplicate, crossed] {
+        assert_eq!(invalid.len(), rows.len());
+        let rolled_back: Result<(), Error> = db.transact(|tx| {
+            assert_invalid_office_bytes(tx, KEY, serde_json::to_vec(&invalid).unwrap());
+            Err(Error::InvalidData)
+        });
+        assert!(matches!(rolled_back, Err(Error::InvalidData)));
+        assert_eq!(db.head().unwrap(), before);
+        assert_eq!(
+            db.transact(|tx| Ok(tx.get("office", KEY)?.unwrap()))
+                .unwrap(),
+            original
+        );
+        gates(&db, &first, false);
+        assert_separate_cards(&db, (&first, &different), (&second, &matched));
+    }
 }
