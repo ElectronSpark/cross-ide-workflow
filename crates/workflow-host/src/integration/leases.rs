@@ -439,11 +439,25 @@ pub(super) fn exercise(repo: &mut Repository, branch: &str) -> Check<()> {
     let mut next_lab = Lab::new(lab.repo)?;
     let replacement = || claim(branch, Part::Left);
     let next = journal.replace_once(&mut next_lab, &ticket, 1, &renewed_stopped, replacement())?;
+    let inspection::journal::ReplacementStatus::Recorded(next_ticket) =
+        journal.replacement_status(&ticket, 1)?
+    else {
+        return Err("replacement receipt missing".into());
+    };
     require(
-        matches!(
-            journal.replacement_status(&ticket, 1)?,
-            inspection::journal::ReplacementStatus::Recorded(_)
-        ) && journal
+        journal
+            .registered_ticket(renewed.generation, &replacement())?
+            .as_ref()
+            == Some(&ticket)
+            && journal
+                .registered_ticket(next.generation, &replacement())?
+                .as_ref()
+                == Some(&next_ticket)
+            && ticket != next_ticket,
+        "original and replacement inspection tickets did not match their generations",
+    )?;
+    require(
+        journal
             .replace_once(&mut next_lab, &ticket, 1, &renewed_stopped, replacement())
             .is_err(),
         "replacement was not recorded exactly once",

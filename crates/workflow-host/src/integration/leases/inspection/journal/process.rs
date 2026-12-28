@@ -13,6 +13,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod claim;
 mod replacement;
 
 const MODE: &str = "WORKFLOW_S717B_FIXTURE_CHILD";
@@ -185,6 +186,7 @@ fn journal_child() -> Check<()> {
             drop(journal);
         }
         Ok("replacement") => return replace_child(&root),
+        Ok("claim") => return claim::run_child(&root),
         Ok("writer") => {
             // The writer knows no worktree or ledger path. The parent hands in an empty lock file.
             let file = writer_handle().map_err(io_error)?;
@@ -231,7 +233,7 @@ impl FixtureChild {
                 command.env(key, value);
             }
         }
-        if role == "replacement" {
+        if matches!(role, "replacement" | "claim") {
             for key in ["PATH", "ComSpec"] {
                 if let Some(value) = std::env::var_os(key) {
                     command.env(key, value);

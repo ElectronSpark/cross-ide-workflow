@@ -151,6 +151,11 @@ fn recorded_branch(branch: &str) -> bool {
     })
 }
 
+fn requested_parts(claim: &Claim<'_>) -> u8 {
+    u8::from(claim.parts.contains(&Part::Left))
+        | (u8::from(claim.parts.contains(&Part::Right)) << 1)
+}
+
 fn live_claim(lab: &mut Lab<'_>, holder: Holder) -> super::Check<()> {
     require(!lab.leases.stopped, "lease writes are stopped")?;
     let lease = lab.leases.held(holder)?;
@@ -431,8 +436,7 @@ impl Journal {
             .next_fence
             .checked_add(1)
             .ok_or("fence exhausted")?;
-        let parts = u8::from(claim.parts.contains(&Part::Left))
-            | (u8::from(claim.parts.contains(&Part::Right)) << 1);
+        let parts = requested_parts(&claim);
         let first = lab.repo.next_checkout_number()?;
         let tree = self.transact(|_, state| {
             state.check_claim(generation, fence, claim.job, claim.branch, parts)?;
@@ -488,6 +492,46 @@ impl Journal {
         snapshot: &Snapshot,
     ) -> super::Check<Ticket> {
         self.transact(|tx, mut state| state.register_snapshot(tx, &self.anchor, snapshot))
+    }
+
+    /// Locate historical inspection evidence. The write deadline has no bearing on lookup.
+    pub(in crate::integration::leases) fn registered_ticket(
+        &self,
+        generation: u64,
+        claim: &Claim<'_>,
+    ) -> super::Check<Option<Ticket>> {
+        let parts = requested_parts(claim);
+        require(
+            generation != 0
+                && claim.job != 0
+                && claim.owner != 0
+                && parts != 0
+                && recorded_branch(claim.branch)
+                && matches!(claim.base.len(), 40 | 64)
+                && is_digest(claim.base, claim.base.len()),
+            "invalid registered lease lookup",
+        )?;
+        self.transact(|_, state| {
+            let mut matches = state.rows.into_iter().filter(|row| {
+                let allocation = &row.snapshot.allocation;
+                allocation.generation == generation
+                    && (allocation.job == claim.job || allocation.branch == claim.branch)
+            });
+            let Some(row) = matches.next() else {
+                return Ok(None);
+            };
+            let original = &row.snapshot.allocation;
+            if matches.next().is_some()
+                || original.job != claim.job
+                || original.owner != claim.owner
+                || original.branch != claim.branch
+                || original.base != claim.base
+                || original.parts != parts
+            {
+                return Err(Error::InvalidData);
+            }
+            Ok(Some(row.ticket))
+        })
     }
 
     pub(in crate::integration::leases) fn begin(
@@ -589,6 +633,158 @@ mod tests {
     use super::super::{freeze, stopped};
     use super::*;
     use std::fs;
+
+    #[test]
+    fn lookup_checks_all_historical_claim_bindings_without_writing() {
+        let branch = "refs/heads/main";
+        let other = "refs/heads/independent";
+        let mut repo = Repository::new(branch).unwrap();
+        let base = repo.oid(branch).unwrap();
+        let (journal, anchor) = Journal::create(&repo).unwrap();
+        let mut lab = Lab::new(&mut repo).unwrap();
+        let claim = || Claim {
+            job: 1,
+            owner: 2,
+            branch,
+            base: &base,
+            parts: [Part::Left].into(),
+            until: Instant::now() + Duration::from_secs(120),
+        };
+        let holder = journal.claim_new(&mut lab, claim()).unwrap();
+        let generation = holder.generation;
+        let snapshot = freeze(&lab, holder).unwrap();
+        let ticket = make_ticket(&anchor, &snapshot).unwrap();
+        let head = journal.db.head().unwrap();
+        let listing = [
+            "--no-optional-locks",
+            "worktree",
+            "list",
+            "--porcelain",
+            "-z",
+        ];
+        let registered = lab.repo.run(&listing).unwrap();
+        assert_eq!(
+            journal.registered_ticket(generation, &claim()).unwrap(),
+            Some(ticket.clone())
+        );
+        let expired = Claim {
+            until: Instant::now(),
+            ..claim()
+        };
+        assert_eq!(
+            journal.registered_ticket(generation, &expired).unwrap(),
+            Some(ticket)
+        );
+
+        let absent = Claim {
+            job: 3,
+            branch: other,
+            ..claim()
+        };
+        assert_eq!(
+            journal.registered_ticket(generation, &absent).unwrap(),
+            None
+        );
+        assert_eq!(
+            journal.registered_ticket(generation + 1, &claim()).unwrap(),
+            None
+        );
+        let wrong_base = if base == "a".repeat(base.len()) {
+            "b"
+        } else {
+            "a"
+        }
+        .repeat(base.len());
+        for wrong in [
+            Claim {
+                owner: 4,
+                ..claim()
+            },
+            Claim {
+                branch: other,
+                ..claim()
+            },
+            Claim { job: 3, ..claim() },
+            Claim {
+                base: &wrong_base,
+                ..claim()
+            },
+            Claim {
+                parts: [Part::Right].into(),
+                ..claim()
+            },
+            Claim {
+                parts: [Part::Left, Part::Right].into(),
+                ..claim()
+            },
+        ] {
+            assert!(journal.registered_ticket(generation, &wrong).is_err());
+        }
+
+        let bad_input = "invalid registered lease lookup".to_owned();
+        assert_eq!(
+            journal.registered_ticket(0, &claim()),
+            Err(bad_input.clone())
+        );
+        for invalid in [
+            Claim { job: 0, ..claim() },
+            Claim {
+                owner: 0,
+                ..claim()
+            },
+            Claim {
+                branch: "refs/tags/main",
+                ..claim()
+            },
+            Claim {
+                base: "short",
+                ..claim()
+            },
+            Claim {
+                parts: BTreeSet::new(),
+                ..claim()
+            },
+        ] {
+            assert_eq!(
+                journal.registered_ticket(generation, &invalid),
+                Err(bad_input.clone())
+            );
+        }
+        assert_eq!(journal.db.head().unwrap(), head);
+        assert_eq!(lab.repo.run(&listing).unwrap(), registered);
+    }
+
+    #[test]
+    fn lookup_cannot_pick_one_of_two_legacy_tickets_with_the_same_job_and_generation() {
+        let branch = "refs/heads/main";
+        let other = "refs/heads/legacy";
+        let mut repo = Repository::new(branch).unwrap();
+        let base = repo.oid(branch).unwrap();
+        repo.run(&["update-ref", other, &base, ""]).unwrap();
+        let mut lab = Lab::new(&mut repo).unwrap();
+        let claim = |branch, part| Claim {
+            job: 1,
+            owner: 2,
+            branch,
+            base: &base,
+            parts: [part].into(),
+            until: Instant::now() + Duration::from_secs(120),
+        };
+        let first = lab.claim(claim(branch, Part::Left)).unwrap();
+        let second = lab.claim(claim(other, Part::Right)).unwrap();
+        let (journal, _) = Journal::create(lab.repo).unwrap();
+        let ticket = journal.register(&freeze(&lab, first).unwrap()).unwrap();
+        let exact = claim(branch, Part::Left);
+        assert_eq!(
+            journal.registered_ticket(first.generation, &exact).unwrap(),
+            Some(ticket)
+        );
+
+        journal.register(&freeze(&lab, second).unwrap()).unwrap();
+        let head = journal.db.head().unwrap();
+        assert!(journal.registered_ticket(first.generation, &exact).is_err());
+        assert_eq!(journal.db.head().unwrap(), head);
+    }
 
     #[test]
     fn a_fresh_table_with_an_observed_generation_cannot_reissue_its_first_fence() {
