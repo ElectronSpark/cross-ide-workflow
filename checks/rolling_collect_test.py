@@ -94,6 +94,40 @@ class Collector(unittest.TestCase):
                       clocks=(5000000000, 5200000000))
         self.assertEqual(result, c.load(path))
 
+    def test_verification_fence(self):
+        source = '```rust\n//overlap\n```\n'
+        for label in ('powershell', 'sh', 'bash', 'shell', 'console'):
+            for newline in ('\n', '\r\n'):
+                with self.subTest(label=label, newline=newline):
+                    text = source + f'Verification\n```{label}\necho example\n```'
+                    self.assertEqual(c.code(text.replace('\n', newline)),
+                                     ('//overlap' + newline).encode())
+        shell = '```sh\nverify\n```\n'
+        for bad in (shell + source, source * 2, source + shell * 2, source + shell + source,
+                    source + '```bash\nverify', source + '```\nverify\n```',
+                    source + '```python\nverify\n```', source + '~~~sh\nverify\n~~~',
+                    source + '```sh\n' + shell + '```', '```rust\n' + shell + '```',
+                    '```rust\n//empty', '```rust\n\n```\n' + shell):
+            with self.subTest(bad=bad):
+                self.assertRaises(c.Blocked, c.code, bad)
+
+    def test_verification_bound_but_not_exported(self):
+        job = self.state['items'][0]
+        job['candidate'] += 'Verify\n```powershell\nWrite-Output only-in-example\n```'
+        self.ops[2]['facts']['digest'] = c.sha(job['candidate'])
+        job['binding']['digest'] = list(sha256(
+            b'office/1/1/candidate\n' + job['candidate'].encode()).digest())
+        self.poll()
+        self.assertEqual((self.root / 'checks' / 'rolling_overlap.rs').read_bytes(),
+                         b'//overlap\n')
+        for path in self.root.rglob('*'):
+            if path.is_file():
+                self.assertNotIn(b'only-in-example', path.read_bytes())
+        job['candidate'] = job['candidate'].replace('only-in-example', 'changed')
+        self.ops[2]['facts']['digest'] = c.sha(job['candidate'])
+        self.assertRaises(c.Blocked, c.extract, job, self.ops, self.scope['jobs']['overlap'],
+                          self.scope['commit'])
+
     def test_candidate_seal(self):
         job = self.state['items'][0]
         spec = self.scope['jobs']['overlap']

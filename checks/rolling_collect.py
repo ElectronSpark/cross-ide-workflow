@@ -59,8 +59,13 @@ def snapshot(home, project):
 
 def code(candidate):
     fences = list(re.finditer(r'(?m)^[ \t]*(?:```|~~~).*$', candidate))
-    need(len(fences) == 2 and fences[0][0].strip() == '```rust'
-         and fences[1][0].strip() == '```', 'ambiguous Rust fence')
+    labels = [match[0].strip() for match in fences]
+    # Allow only a single trailing verification example. Never extract its text.
+    examples = {'```powershell', '```sh', '```bash', '```shell', '```console'}
+    need(labels[:2] == ['```rust', '```'] and
+         (len(labels) == 2 or
+          (len(labels) == 4 and labels[2] in examples and labels[3] == '```')),
+         'ambiguous Rust fence')
     body = candidate[fences[0].end() + 1:fences[1].start()]
     need(body.strip() and '\x00' not in body, 'empty Rust fence')
     return body.encode()

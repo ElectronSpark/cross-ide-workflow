@@ -176,6 +176,130 @@ class Chain(unittest.TestCase):
         self.state['items'][-1]['state'] = 'acceptance'
         self.check_pending_cli()
 
+    def missing_maker(self, revise=False, stop=None):
+        """Reserve run 10, lose its result and optionally deliver from run 11 onwards."""
+        c = self.center
+        for group in (self.state['items'], c['permits'], c['answers'], c['requests']):
+            group.pop()
+        del self.ops[-10:]
+        self.add(self.following, 'window', 125, 11, revise)
+        item = self.state['items'][-1]
+        p, a, req = (c[key][-1] for key in ('permits', 'answers', 'requests'))
+        p['models'].update(allow_failover=True, allow_revision=False)
+        p.update(used=338, limit=3)
+        a.update(limit=3)
+        tail = self.ops[29:]
+        del self.ops[29:]
+        common = dict(job=125, group=125, run=10, phase='work', attempt=1, permit=125)
+        facts = dict(tail[0]['facts'], used=339, remaining=2, input_sha256=sha('input'), fence=10)
+        launch = dict(wrapper=True, started_sha256=sha('marker'))
+        observed = dict(input_sha256=sha('input'), epoch=p['epoch'], fence=10, owns_ticket=True,
+                        input_matches=True, marker=True, legacy=False, present=False, result_sha256=None,
+                        started_sha256=sha('marker'))
+        hold = dict(observed, actor=1, request='00000000-0000-0000-0000-000000000010',
+                    reason_sha256=sha('自然观察期已结束，核对原制作操作并保留待结费用'),
+                    observed_until=4, process_exited=True,
+                    provider=dict(model='deepseek-v4-pro', provider='deepseek-account', charge='pending'))
+        for t, (event, data) in enumerate([('reserved', facts), ('launched', launch),
+                                          ('uncertain', dict(observed, same_epoch=True)),
+                                          ('cost_pending', hold)], 1):
+            self.ops.append(dict(common, id=len(self.ops)+1, event=event, time=t, facts=data))
+            if event == stop:
+                item.update(state=dict(launched='running', uncertain='uncertain', cost_pending='blocked')[event],
+                            author='', reviewer='', checks=0, run=10, phase='work', attempt=1,
+                            selection=facts['selection'], prior=[], candidate='', review='', binding=None)
+                return
+        item['attempt'] += 1
+        item['reason'] = '原制作费用待结，沿原单用 Codex 制作、自检及独验'
+        if revise:
+            reason = 'input|expected|observed'
+            item['prior'][0].update(attempt=2, reason=reason, review='RETURN\n' + reason)
+            tail[8]['facts']['digest'] = sha(item['prior'][0]['review'])
+        for i in range(1 + int(revise)):
+            bind = dict(attempt=i+1, run=10+3*i, key=str(i), version=8+i)
+            grant = dict(time=5, epoch='live', models=None)
+            c['permits'].append(dict(p, **grant, version=9+i, id=126+i, answers=[126+i], used=339+3*i))
+            c['answers'].append(dict(a, **grant, key=str(i), version=8+i, id=126+i, request=126+i,
+                                     model_binding=None))
+            c['requests'].append(dict(req, **bind, id=126+i))
+        for row in tail:
+            row.update(permit=125+row['attempt'], attempt=row['attempt']+1, time=5, id=len(self.ops)+1)
+            data = row['facts']
+            if 'epoch' in data:
+                data['epoch'] = 'live'
+            if row['event'] == 'reserved':
+                data.update(policy_version=None, remaining=(data['remaining'] % 3), executor='codex')
+                if row['phase'] == 'work':
+                    data['selection'] = a['model_binding']['role_bindings']['revise']
+            data.pop('provider', None)
+            self.ops.append(row)
+
+    def test_missing_launch_has_no_effective_delivery(self):
+        for stop in ('launched', 'uncertain', 'cost_pending'):
+            with self.subTest(stop=stop):
+                self.setUp()
+                self.missing_maker(stop=stop)
+                report = self.verify()
+                ticket = report['jobs']['window']
+                self.assertFalse(report['accepted_all'])
+                self.assertFalse(ticket['history'])
+                self.assertFalse(ticket['missing_paid_work']['receipt_confirmed'])
+                expected = 'pending' if stop == 'cost_pending' else 'unknown'
+                self.assertEqual(ticket['missing_paid_work']['provider_charge'], expected)
+                self.check_pending_cli()
+
+    def test_charge_remains_pending_after_acceptance(self):
+        for revise in (False, True):
+            with self.subTest(revise=revise):
+                self.setUp()
+                self.missing_maker(revise)
+                report = self.verify()
+                ticket = report['jobs']['window']
+                self.assertTrue(report['accepted_all'])
+                self.assertIn('billing', report['unverified'])
+                self.assertEqual(ticket['missing_paid_work']['run'], 10)
+                self.assertEqual(ticket['missing_paid_work']['provider_charge'], 'pending')
+                self.assertFalse(ticket['missing_paid_work']['receipt_confirmed'])
+                self.assertEqual(len(ticket['history']), 1 + int(revise))
+                for revision, entry in enumerate(ticket['history'], 1):
+                    self.assertEqual((entry['revision'], entry['attempt']), (revision, revision+1))
+                    self.assertEqual(entry['stages']['work']['model'], 'gpt-6.2-sol')
+                    self.assertTrue(entry['stages']['work']['receipt_confirmed'])
+
+    def test_unproven_hold_or_disallowed_continuation(self):
+        self.missing_maker(revise=True)
+        start, launch, uncertain, hold, follow = self.ops[29:34]
+        c = self.center
+        item = self.state['items'][-1]
+        for obj, key, value in [
+            (c['permits'][3]['models'], 'allow_failover', False), (start['facts'], 'role_policy', 1),
+            (start['facts'], 'binding', {}), (launch['facts'], 'wrapper', False),
+            (uncertain['facts'], 'same_epoch', False), (hold['facts'], 'marker', False),
+            (uncertain['facts'], 'input_matches', False), (hold['facts'], 'present', True),
+            (hold['facts'], 'fence', 11), (hold['facts'], 'legacy', True),
+            (hold['facts'], 'started_sha256', sha('other')), (hold['facts'], 'process_exited', False),
+            (hold['facts'], 'result_sha256', sha('receipt')), (hold['facts'], 'observed_until', 2),
+            (hold['facts'], 'observed_until', 5), (hold['facts'], 'request', '0'*36),
+            (hold['facts'], 'reason_sha256', sha('other')), (hold['facts']['provider'], 'charge', 'settled'),
+            (hold, 'event', 'receipt'), (hold, 'job', 126), (follow, 'attempt', 3),
+            (follow['facts'], 'executor', 'deepseek-harness'), (c['requests'][3], 'run', 0),
+            (c['permits'][4], 'limit', 6), (item['binding'], 'revision', 3),
+            (item['prior'][0], 'attempt', 1)]:
+            with self.subTest(key=key, value=value), patch.dict(obj, {key: value}):
+                self.assertRaises(Blocked, self.verify)
+        self.ops.append(dict(hold, id=len(self.ops)+1, event='receipt', job=126))
+        self.assertRaises(Blocked, self.verify)
+
+    def test_intervening_withdrawal(self):
+        self.missing_maker()
+        item = self.state['items'][-1]
+        with patch.dict(item, reason='unrelated'):
+            self.assertRaises(Blocked, self.verify)
+        self.center['permits'].insert(4, dict(op='invalidate', actor=0, id=127))
+        self.assertTrue(self.verify()['accepted_all'])
+        self.center['permits'][4]['op'] = 'withdraw'
+        self.assertRaises(Blocked, self.verify)
+
     def check_pending_cli(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
