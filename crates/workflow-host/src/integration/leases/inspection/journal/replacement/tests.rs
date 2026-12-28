@@ -447,6 +447,20 @@ fn checkout_failure_leaves_one_intent_and_cannot_reissue_after_reopen() {
 
     let journal = Journal::open(&repo, &anchor).unwrap();
     let legacy_head = journal.db.head().unwrap();
+    repo.run(&["update-ref", OTHER, &base, ""]).unwrap();
+    let legacy_cursor = repo.next_checkout_number().unwrap();
+    let mut legacy_lab = Lab::new(&mut repo).unwrap();
+    assert!(
+        journal
+            .claim_new(&mut legacy_lab, claim(21, 22, OTHER, &base, Part::Right))
+            .is_err()
+    );
+    assert!(legacy_lab.leases.rows.is_empty());
+    assert_eq!(
+        legacy_lab.repo.next_checkout_number().unwrap(),
+        legacy_cursor
+    );
+    drop(legacy_lab);
     assert_eq!(
         journal.replacement_status(&ticket, 101).unwrap(),
         ReplacementStatus::Pending
@@ -558,4 +572,164 @@ fn claim_new_rejects_a_journal_from_another_fixture() {
     assert!(lab.leases.rows.is_empty());
     assert_eq!(registered(lab.repo), trees);
     assert_eq!(journal.db.head().unwrap(), watermark);
+}
+
+fn exhausted_fence_preserves_pending_slot(replace_other: bool) {
+    let mut repo = Repository::new(MAIN).unwrap();
+    let base = repo.oid(MAIN).unwrap();
+    repo.run(&["update-ref", OTHER, &base, ""]).unwrap();
+    let (journal, anchor) = Journal::create(&repo).unwrap();
+    let mut old = Lab::new(&mut repo).unwrap();
+    let (a, _, a_ticket, a_tree) =
+        prepare(&mut old, &journal, claim(11, 12, MAIN, &base, Part::Left));
+    let b = replace_other.then(|| {
+        let (holder, _, ticket, _) =
+            prepare(&mut old, &journal, claim(21, 22, OTHER, &base, Part::Right));
+        (holder, ticket)
+    });
+    let a_stop = review(&mut old, &journal, a, &a_ticket, 101);
+    let b = b.map(|(holder, ticket)| {
+        let proof = review(&mut old, &journal, holder, &ticket, 102);
+        (ticket, proof)
+    });
+    drop(old);
+
+    let mut failing = Lab::new(&mut repo).unwrap();
+    failing.leases.next_fence = u64::MAX;
+    let planned = failing.repo.next_checkout_number().unwrap();
+    assert_eq!(planned, if replace_other { 3 } else { 2 });
+    let absent = failing.repo.fixture_root().join(format!("tree-{planned}"));
+    let trees = registered(failing.repo);
+    let before = journal.db.head().unwrap();
+    assert!(
+        journal
+            .replace_once(
+                &mut failing,
+                &a_ticket,
+                101,
+                &a_stop,
+                claim(11, 30, MAIN, &base, Part::Left)
+            )
+            .is_err()
+    );
+    assert_eq!(failing.repo.next_checkout_number().unwrap(), planned);
+    assert_eq!(journal.db.head().unwrap().revision, before.revision + 1);
+    assert_eq!(registered(failing.repo), trees);
+    assert!(!absent.exists());
+    drop(failing);
+    drop(journal);
+
+    let journal = Journal::open(&repo, &anchor).unwrap();
+    assert!(repo.edit(&base, "right", "9\n").is_err());
+    assert_eq!(repo.next_checkout_number().unwrap(), planned);
+    assert_eq!(registered(&repo), trees);
+    assert!(!absent.exists());
+    let mut current = Lab::new(&mut repo).unwrap();
+    let next = if let Some((ticket, proof)) = b {
+        journal
+            .replace_once(
+                &mut current,
+                &ticket,
+                102,
+                &proof,
+                claim(21, 40, OTHER, &base, Part::Right),
+            )
+            .unwrap()
+    } else {
+        journal
+            .claim_new(&mut current, claim(21, 40, OTHER, &base, Part::Right))
+            .unwrap()
+    };
+    let active = current.leases.rows[&next.fence].dir.clone();
+    assert_eq!(
+        active,
+        current
+            .repo
+            .fixture_root()
+            .join(format!("tree-{}", planned + 1))
+    );
+    assert_eq!(current.repo.next_checkout_number().unwrap(), planned + 2);
+    let right = current.repo.blob(&base, "right").unwrap();
+    current
+        .write(next, 321, edit(Part::Right, &right, b"9\n"))
+        .unwrap();
+    assert_eq!(fs::read(active.join("right")).unwrap(), b"9\n");
+    assert_eq!(
+        journal.replacement_status(&a_ticket, 101).unwrap(),
+        ReplacementStatus::Pending
+    );
+    assert_eq!(
+        journal
+            .replacement_site(current.repo, &a_ticket, 101)
+            .unwrap(),
+        ReplacementSite::Absent
+    );
+    assert!(!absent.exists());
+    current.repo.unchanged(&a_tree, &base).unwrap();
+}
+
+#[test]
+fn independent_claim_skips_a_pending_slot_after_fence_exhaustion() {
+    exhausted_fence_preserves_pending_slot(false);
+}
+
+#[test]
+fn independent_replacement_skips_a_pending_slot_after_fence_exhaustion() {
+    exhausted_fence_preserves_pending_slot(true);
+}
+
+#[test]
+fn empty_checkout_obstruction_is_retained_and_independent_claim_skips_it() {
+    let mut repo = Repository::new(MAIN).unwrap();
+    let base = repo.oid(MAIN).unwrap();
+    repo.run(&["update-ref", OTHER, &base, ""]).unwrap();
+    let (journal, _) = Journal::create(&repo).unwrap();
+    let mut old = Lab::new(&mut repo).unwrap();
+    let (holder, _, ticket, original) =
+        prepare(&mut old, &journal, claim(11, 12, MAIN, &base, Part::Left));
+    let proof = review(&mut old, &journal, holder, &ticket, 101);
+    drop(old);
+
+    let empty = repo.fixture_root().join("tree-2");
+    fs::create_dir(&empty).unwrap();
+    let trees = registered(&repo);
+    let mut current = Lab::new(&mut repo).unwrap();
+    assert!(
+        journal
+            .replace_once(
+                &mut current,
+                &ticket,
+                101,
+                &proof,
+                claim(11, 30, MAIN, &base, Part::Left)
+            )
+            .is_err()
+    );
+    assert_eq!(
+        journal.replacement_status(&ticket, 101).unwrap(),
+        ReplacementStatus::Pending
+    );
+    assert_eq!(
+        journal
+            .replacement_site(current.repo, &ticket, 101)
+            .unwrap(),
+        ReplacementSite::Retain
+    );
+    assert!(current.leases.rows.is_empty());
+    assert_eq!(registered(current.repo), trees);
+    assert!(empty.is_dir() && fs::read_dir(&empty).unwrap().next().is_none());
+
+    let other = journal
+        .claim_new(&mut current, claim(21, 22, OTHER, &base, Part::Right))
+        .unwrap();
+    assert_eq!(
+        current.leases.rows[&other.fence].dir,
+        current.repo.fixture_root().join("tree-3")
+    );
+    assert_eq!(
+        journal.replacement_status(&ticket, 101).unwrap(),
+        ReplacementStatus::Pending
+    );
+    assert!(empty.is_dir() && fs::read_dir(&empty).unwrap().next().is_none());
+    current.repo.unchanged(&original, &base).unwrap();
 }

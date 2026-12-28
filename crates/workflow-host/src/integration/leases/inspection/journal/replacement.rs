@@ -44,6 +44,10 @@ fn same_scope(left: &Allocation, right: &Allocation) -> bool {
 }
 
 impl Replacement {
+    pub(super) fn has_unknown_pending_slot(&self) -> bool {
+        self.planned_tree.is_none() && self.completed.is_none()
+    }
+
     pub(super) fn load(
         tx: &dyn Tx,
         rows: &[Entry],
@@ -245,24 +249,24 @@ impl Journal {
                 .map(|(row, _)| row)
             })
             .collect::<Check<Vec<_>>>()?;
-        let planned_tree = lab.repo.next_checkout_number()?;
-        let mut intent = Replacement {
-            ticket: ticket.clone(),
-            review_request,
-            job: claim.job,
-            owner: claim.owner,
-            generation,
-            planned_tree: Some(planned_tree),
-            completed: None,
-        };
-        self.transact(|tx, mut state| {
+        let first = lab.repo.next_checkout_number()?;
+        let (mut intent, planned_tree) = self.transact(|tx, mut state| {
+            let planned_tree = state.next_available(first)?;
+            let intent = Replacement {
+                ticket: ticket.clone(),
+                review_request,
+                job: claim.job,
+                owner: claim.owner,
+                generation,
+                planned_tree: Some(planned_tree),
+                completed: None,
+            };
             let row = original(&state.rows, ticket, review_request)?;
             if row.snapshot != snapshot
                 || row.finding != Some(Finding::CleanStopped)
                 || state.replacements.contains_key(&ticket.tree)
                 || state.rows.len() >= MAX_TREES
                 || planned_tree <= old.tree
-                || state.slot_taken(planned_tree)
                 || generation < state.meta.generation
                 || (generation == state.meta.generation
                     && !state
@@ -281,7 +285,8 @@ impl Journal {
             }
             intent.save(tx)?;
             state.meta.generation = generation;
-            tx.put("office", META, encode(&state.meta)?)
+            tx.put("office", META, encode(&state.meta)?)?;
+            Ok((intent, planned_tree))
         })?;
 
         #[cfg(all(test, any(unix, windows)))]
@@ -293,10 +298,10 @@ impl Journal {
             Ok(())
         })?;
         require(
-            lab.repo.next_checkout_number()? == planned_tree,
+            lab.repo.next_checkout_number()? == first,
             "replacement checkout number changed",
         )?;
-        let holder = lab.claim_checked(claim)?;
+        let holder = lab.claim_checked(claim, Some(planned_tree))?;
         #[cfg(all(test, any(unix, windows)))]
         super::process::replacement_checkpoint("tree");
         let handed_back = (|| {

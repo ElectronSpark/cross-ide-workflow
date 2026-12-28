@@ -99,7 +99,7 @@ fn identity_file_id(directory: &Path) -> super::Check<Option<DirectoryIdentity>>
     }
 }
 
-pub(in crate::integration::leases) fn require_unjournaled(repo: &Repository) -> super::Check<()> {
+pub(in crate::integration) fn require_unjournaled(repo: &Repository) -> super::Check<()> {
     for name in [DIRECTORY, JOURNALED] {
         match std::fs::symlink_metadata(repo.fixture_root().join(name)) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -235,6 +235,20 @@ impl State {
                 .any(|intent| intent.planned_tree == Some(tree))
     }
 
+    fn next_available(&self, mut tree: usize) -> Result<usize, Error> {
+        if self
+            .replacements
+            .values()
+            .any(replacement::Replacement::has_unknown_pending_slot)
+        {
+            return Err(Error::InvalidData);
+        }
+        while self.slot_taken(tree) {
+            tree = tree.checked_add(1).ok_or(Error::SequenceExhausted)?;
+        }
+        Ok(tree)
+    }
+
     fn row(&mut self, ticket: &Ticket) -> Result<&mut Entry, Error> {
         self.rows
             .iter_mut()
@@ -329,11 +343,8 @@ impl Journal {
         )?;
         let parts = u8::from(claim.parts.contains(&Part::Left))
             | (u8::from(claim.parts.contains(&Part::Right)) << 1);
-        let tree = lab.repo.next_checkout_number()?;
-        self.transact(|_, state| {
-            if state.slot_taken(tree) {
-                return Err(Error::InvalidData);
-            }
+        let first = lab.repo.next_checkout_number()?;
+        let tree = self.transact(|_, state| {
             for row in &state.rows {
                 let original = &row.snapshot.allocation;
                 if state.replacements.contains_key(&row.ticket.tree)
@@ -344,9 +355,9 @@ impl Journal {
                     return Err(Error::InvalidData);
                 }
             }
-            Ok(())
+            state.next_available(first)
         })?;
-        let holder = lab.claim_checked(claim)?;
+        let holder = lab.claim_checked(claim, Some(tree))?;
         if let Err(error) = self.check_directory() {
             lab.revoke(holder)?;
             return Err(error);

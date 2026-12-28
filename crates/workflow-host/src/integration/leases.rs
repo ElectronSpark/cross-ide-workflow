@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 mod inspection;
+pub(super) use inspection::journal::require_unjournaled;
 
 #[derive(Clone, Copy)]
 struct Holder {
@@ -103,11 +104,11 @@ impl<'a> Lab<'a> {
     }
 
     fn claim(&mut self, claim: Claim<'_>) -> Check<Holder> {
-        inspection::journal::require_unjournaled(self.repo)?;
-        self.claim_checked(claim)
+        require_unjournaled(self.repo)?;
+        self.claim_checked(claim, None)
     }
 
-    fn claim_checked(&mut self, claim: Claim<'_>) -> Check<Holder> {
+    fn claim_checked(&mut self, claim: Claim<'_>, tree: Option<usize>) -> Check<Holder> {
         require(
             claim.job != 0
                 && claim.owner != 0
@@ -145,7 +146,11 @@ impl<'a> Lab<'a> {
             .next_fence
             .checked_add(1)
             .ok_or("fence exhausted")?;
-        let dir = self.repo.checkout(claim.base)?;
+        let tree = match tree {
+            Some(tree) => tree,
+            None => self.repo.next_checkout_number()?,
+        };
+        let dir = self.repo.checkout_at(claim.base, tree)?;
         let identity = self.repo.lease_identity(&dir)?;
         self.repo.unchanged(&dir, claim.base)?;
         self.leases.rows.insert(

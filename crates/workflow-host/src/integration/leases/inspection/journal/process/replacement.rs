@@ -112,7 +112,6 @@ fn crash_at(point: &str, has_tree: bool, recorded: bool) -> Check<()> {
     drop(old);
     drop(journal);
 
-    repo.reserve_child_checkout()?;
     let mut child = FixtureChild::replace(&root, &anchor, &ticket, REQUEST, &stop, point)?;
     assert_eq!(child.ready()?, point);
     assert!(Journal::open(&repo, &anchor).is_err());
@@ -260,7 +259,9 @@ fn crash_at(point: &str, has_tree: bool, recorded: bool) -> Check<()> {
     );
     assert!(current.leases.rows.is_empty());
 
+    assert_eq!(current.repo.next_checkout_number()?, 2);
     let other = journal.claim_new(&mut current, claim(8, 9, OTHER, &base, Part::Right))?;
+    assert_eq!(current.repo.next_checkout_number()?, 4);
     assert_eq!(current.leases.held(other)?.dir, independent);
     added_worktree(
         &crashed_registration,

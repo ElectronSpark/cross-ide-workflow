@@ -157,17 +157,6 @@ impl Repository {
     }
 
     #[cfg(test)]
-    pub(super) fn reserve_child_checkout(&mut self) -> Check<()> {
-        require(
-            self.next == 1 && self.borrowed_root.is_none() && self.pending.is_none(),
-            "child checkout reservation requires one owned worktree",
-        )?;
-        Self::check_child_checkout(&self.fixture_root().canonicalize().map_err(io)?)?;
-        self.next = 2;
-        Ok(())
-    }
-
-    #[cfg(test)]
     pub(super) fn borrow_child_checkout() -> Check<Self> {
         let root = std::env::current_dir().map_err(io)?;
         Self::check_child_checkout(&root.canonicalize().map_err(io)?)?;
@@ -276,15 +265,91 @@ impl Repository {
     }
 
     pub(super) fn checkout(&mut self, base: &str) -> Check<PathBuf> {
+        super::leases::require_unjournaled(self)?;
+        let number = self.next_checkout_number()?;
+        self.checkout_number(base, number, false)
+    }
+
+    pub(super) fn checkout_at(&mut self, base: &str, number: usize) -> Check<PathBuf> {
+        self.checkout_number(base, number, true)
+    }
+
+    fn checkout_number(&mut self, base: &str, number: usize, check_site: bool) -> Check<PathBuf> {
+        require(
+            number >= self.next_checkout_number()?,
+            "fixture checkout number is stale",
+        )?;
         #[cfg(test)]
         if self.borrowed_root.is_some() {
-            require(self.next == 1, "borrowed fixture permits one checkout")?;
+            require(
+                self.next == 1 && number == 2,
+                "borrowed fixture permits one checkout",
+            )?;
             Self::check_child_checkout(&self.fixture_root().canonicalize().map_err(io)?)?;
         }
-        self.next = self.next_checkout_number()?;
-        let dir = format!("../tree-{}", self.next);
+        self.next = number;
+        let name = format!("tree-{number}");
+        if check_site {
+            self.require_empty_checkout_site(&name)?;
+        }
+        let dir = format!("../{name}");
         self.run(&["worktree", "add", "--detach", &dir, base])?;
-        Ok(self.fixture_root().join(format!("tree-{}", self.next)))
+        Ok(self.fixture_root().join(name))
+    }
+
+    fn require_empty_checkout_site(&self, name: &str) -> Check<()> {
+        fn absent(path: &Path) -> Check<()> {
+            match fs::symlink_metadata(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                _ => Err("fixture checkout site is occupied or inaccessible".into()),
+            }
+        }
+
+        let root = self.fixture_root();
+        let source = self.source();
+        let git = source.join(".git");
+        for path in [root, &source, &git] {
+            let meta = fs::symlink_metadata(path).map_err(io)?;
+            require(
+                meta.is_dir() && !linked(&meta),
+                "unknown Git management directory",
+            )?;
+        }
+        absent(&root.join(name))?;
+        let worktrees = git.join("worktrees");
+        match fs::symlink_metadata(&worktrees) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Ok(meta) if meta.is_dir() && !linked(&meta) => {}
+            _ => return Err("unknown Git worktree management directory".into()),
+        }
+        absent(&worktrees.join(name))?;
+
+        let output = self.run(&["worktree", "list", "--porcelain", "-z"])?;
+        let records = output
+            .strip_suffix("\0\0")
+            .ok_or("invalid Git worktree registration")?;
+        let root = root.canonicalize().map_err(io)?;
+        for record in records.split("\0\0") {
+            let path = record
+                .split('\0')
+                .next()
+                .and_then(|field| field.strip_prefix("worktree "))
+                .map(Path::new)
+                .filter(|path| path.is_absolute())
+                .ok_or("invalid Git worktree registration")?;
+            if path
+                .file_name()
+                .is_some_and(|leaf| leaf.to_string_lossy().eq_ignore_ascii_case(name))
+            {
+                let parent = path
+                    .parent()
+                    .ok_or("invalid Git worktree registration")?
+                    .canonicalize()
+                    .map_err(io)?;
+                require(parent != root, "fixture checkout path already registered")?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn edit(&mut self, base: &str, name: &str, text: &str) -> Check<(PathBuf, String)> {
