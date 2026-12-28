@@ -15,6 +15,9 @@ def browser(p, scenario, width=1280):
             pair = child.stdout.readline().strip()
             assert re.fullmatch(r'[a-f0-9]{20}',pair)
             p.call('approve-browser',dict(code=pair))
+            if scenario == 'race':
+                assert child.stdout.readline().strip() == 'HOLD'
+                p.action('new', title='Synthetic UI version', detail='No provider')
             output,_ = child.communicate(timeout=110)
             assert child.returncode==0
             result=json.loads(output)

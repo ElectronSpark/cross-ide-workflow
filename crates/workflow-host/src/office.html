@@ -1277,7 +1277,7 @@ function page(name,feedbackTopic) {
     show(button.dataset.page,active);
   }
   if(name==="workflows")loadWorkflow();
-  if(name==="validation")loadValidation();
+  if(name==="validation")loadValidation();else clearValidation();
   if(name==="defects")loadDefects();else clearDefects();
   if(name==="retrieval")loadRetrieval();else resetRetrieval(true);
   if(name==="finder") refreshSavedFilter();
@@ -6682,6 +6682,7 @@ function valForget(){
 }
 for(const key of ["valJob","valTimeout","valUntil"])$(key).oninput=valForget;
 function clearValidation(disconnect=false){
+  cancelValRetry();
   extraClear();
   if(disconnect)$("extraJob").value="";
   valLoad++;valRecord=null;
@@ -6698,13 +6699,31 @@ function valProgress(){
     row.textContent=stage?"正在进行 · "+valStep[stage]+"（第 "+(Object.keys(valStep).indexOf(stage)+1)+" / 9 步）":"正在核对操作进度";
   }
 }
+let valRetry=null;
+
+function cancelValRetry(){
+ valRetry=null;
+}
+
 function valSnapshot(data){
-  if(valRecord)valProgress();
-  if(valRecord&&valRecord.revision!==data.team?.version){
-    clearValidation(!data.team);
-    notice("valNotice","原件已更新，正在重新核对。");
-    if(!$("validation").hidden&&data.team)loadValidation();
-  }
+ if(!data.team||$("validation").hidden||valRetry!==valLoad)cancelValRetry();
+ if(valRecord)valProgress();
+ if(valRecord&&valRecord.revision!==data.team?.version){
+   cancelValRetry();
+   clearValidation(!data.team);
+   notice("valNotice","原件已更新，正在重新核对。");
+   if(!$("validation").hidden&&data.team)loadValidation();
+   return;
+ }
+ if(valRetry!==null){
+   cancelValRetry();
+   loadValidation();
+ }
+}
+
+function validationStale(){
+ notice("valNotice","版本已变化，将在下次状态更新时核对。");
+ if(state.team&&!$("validation").hidden)valRetry=valLoad;
 }
 function valSteps(steps){return (steps||[]).map(k=>valStep[k]||k).join(" → ")}
 function valDetails(label,item){
@@ -6721,7 +6740,7 @@ async function loadValidation(){
   try{
     const c=await valRead({op:"catalog"});
     if(serial!==valLoad)return;
-    if(c.revision!==state.team.version)throw Error("版本已变化，请刷新验证记录。");
+    if(c.revision!==state.team.version)return validationStale();
     valRecord=c;extraRecords();
     const t=c.trust;
     const box=$("valTrust");

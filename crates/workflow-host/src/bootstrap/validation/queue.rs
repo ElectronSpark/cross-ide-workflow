@@ -276,6 +276,10 @@ fn diagnostic(raw: &str) -> (Option<String>, String) {
         _ => return (None, "验证异常，未能定位失败步骤".into()),
     };
     let message = match reason {
+        _ if kind == "cleanup" && reason.starts_with("未能回收本次临时目录 · ") => {
+            "受保护的临时目录未回收，保留原验证号并核对占用与归属"
+        }
+        "临时资产归属已变化，保留现场" => "临时资产归属已变化，保留现场",
         "受信工具或隔离路径不匹配"
         | "核对已批准的提交、仓库边界与原始文件"
         | "固定验证工具未返回有效记录"
@@ -376,6 +380,10 @@ fn diagnostics_never_publish_untrusted_text() {
             .contains("时限")
     );
     assert!(diagnostic("bad/path · tool").0.is_none());
+    assert_eq!(
+        diagnostic("cleanup · 未能回收本次临时目录 · private · 系统错误 5").1,
+        "临时目录回收 · 受保护的临时目录未回收，保留原验证号并核对占用与归属"
+    );
 }
 
 #[derive(Default)]

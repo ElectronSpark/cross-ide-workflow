@@ -3,6 +3,28 @@ const assert=require('node:assert/strict');
 const {chromium}=require('playwright');
 
 const scenarios={
+  race: async({page,ui})=>{
+    await ui('[data-page=validation]').waitFor();
+    const ver=await page.evaluate(()=>state.team.version);
+    let reads=0;
+    await page.route('**/api/team',async route=>{
+      const req=route.request(),body=req.postDataJSON();
+      if(new URL(req.url()).origin===new URL(page.url()).origin&&req.method()==='POST'&&
+         body.area==='validation_query'&&body.body.op==='catalog'&&!body.request&&!body.expected&&++reads===1){
+        const old=await route.fetch({maxRedirects:0});
+        console.log('HOLD');
+        await page.waitForFunction(v=>state.team.version!==v,ver);
+        await route.fulfill({response:old});
+      }else await route.fallback();
+    });
+    await ui('[data-page=validation]').click();
+    await page.waitForFunction(v=>state.team.version!==v&&valRecord?.revision===state.team.version,ver);
+    const settled=page.waitForResponse(r=>r.url()===new URL('/api/status',page.url()).href);
+    await settled;
+    assert.equal(reads,2);
+    assert.equal(await ui('#valNotice').isVisible(),false);
+    assert.equal(await ui('[data-validation]').count(),0);
+  },
   overlap:async({ui,submit})=>{
     await ui('#gatewayTab').click();
     await ui('#gateway details summary').filter({hasText:'高级操作'}).click();

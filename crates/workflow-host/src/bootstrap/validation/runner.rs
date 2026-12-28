@@ -630,6 +630,61 @@ pub(super) fn run(root: &Path, m: &Manifest, ticket: &Ticket) -> Outcome {
     out
 }
 
+fn cleanup_delay(attempt: usize, previous: i32) -> Option<u64> {
+    if attempt == 0 {
+        return Some(0);
+    }
+
+    if !matches!(previous, 5 | 32 | 33 | 145 | 39 | 16 | 13 | 1) {
+        return None;
+    }
+
+    const INITIAL: [u64; 7] = [100, 250, 500, 1000, 2000, 3000, 4000];
+    const LIMIT_MS: u64 = 60_000;
+    const REPEAT_MS: u64 = 5000;
+    const INITIAL_MS: u64 = 10_850;
+    const MAX_ATTEMPT: usize = INITIAL.len() + ((LIMIT_MS - INITIAL_MS) / REPEAT_MS) as usize;
+
+    if attempt > MAX_ATTEMPT {
+        return None;
+    }
+
+    Some(INITIAL.get(attempt - 1).copied().unwrap_or(REPEAT_MS))
+}
+
+// Windows can create this compatibility junction inside the throwaway
+// profile. Never enumerate through it, even when unlinking the owned tree.
+#[cfg(windows)]
+fn detach_cache_alias(work: &Path) -> R<()> {
+    use std::os::windows::fs::MetadataExt;
+    let mut cache = work.to_path_buf();
+    for name in ["AppData", "Local", "Microsoft", "Windows", "INetCache"] {
+        cache.push(name);
+        let meta = match fs::symlink_metadata(&cache) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(IO_ERROR.into()),
+        };
+        ensure(
+            meta.is_dir() && meta.file_attributes() & 0x400 == 0,
+            TOOL_ERROR,
+        )?;
+    }
+    let alias = cache.join("Content.IE5");
+    let info = match fs::symlink_metadata(&alias) {
+        Ok(info) => info,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(IO_ERROR.into()),
+    };
+    if info.file_attributes() & 0x400 == 0 {
+        return Ok(());
+    }
+    let link = fs::read_link(&alias).map_err(|_| IO_ERROR)?;
+    ensure(local(&link)? == local(&cache.join("IE"))?, TOOL_ERROR)?;
+    // RemoveDirectoryW unlinks a directory junction itself, not its target.
+    fs::remove_dir(&alias).map_err(|_| IO_ERROR.into())
+}
+
 fn cleanup(m: &Manifest, dir: Reserved) -> R<()> {
     // Never discover roots by prefix. The marker lives outside every child process's
     // working directory and is checked before each retry.
@@ -641,7 +696,10 @@ fn cleanup(m: &Manifest, dir: Reserved) -> R<()> {
         .and_then(|s| s.to_str())
         .ok_or(TOOL_ERROR)?;
     let mut last = 0;
-    for delay in [0, 100, 250, 500, 1000, 2000, 3000, 4000, 5000] {
+    let mut attempt = 0;
+    let mut adjusted = false;
+    while let Some(delay) = cleanup_delay(attempt, last) {
+        attempt += 1;
         thread::sleep(Duration::from_millis(delay));
         ensure(
             dir.root.parent() == Some(&temp)
@@ -653,9 +711,12 @@ fn cleanup(m: &Manifest, dir: Reserved) -> R<()> {
         )?;
         if dir.work.try_exists().map_err(|_| IO_ERROR)? {
             ensure(canonical(&dir.work)? == dir.work, TOOL_ERROR)?;
+            #[cfg(windows)]
+            detach_cache_alias(&dir.work)?;
             if let Err(e) = fs::remove_dir_all(&dir.work) {
                 last = e.raw_os_error().unwrap_or_default();
-                if delay == 250 && last == 5 {
+                if !adjusted && attempt >= 3 && last == 5 {
+                    adjusted = true;
                     // Only ordinary, single-link files still under the checked work root.
                     let _ = adapter(
                         m,
@@ -685,6 +746,105 @@ fn cleanup(m: &Manifest, dir: Reserved) -> R<()> {
         );
     }
     Err(format!("未能回收本次临时目录 · {id} · 系统错误 {last}"))
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::cleanup_delay;
+
+    #[test]
+    fn first_attempt_is_immediate() {
+        for previous in [i32::MIN, -1, 0, 1, 5, 32, 145, i32::MAX] {
+            assert_eq!(cleanup_delay(0, previous), Some(0));
+        }
+    }
+
+    #[test]
+    fn retryable_errors_follow_exact_schedule() {
+        let expected = [
+            100_u64, 250, 500, 1000, 2000, 3000, 4000, 5000, 5000, 5000, 5000, 5000, 5000, 5000,
+            5000, 5000,
+        ];
+
+        for previous in [5, 32, 33, 145, 39, 16, 13, 1] {
+            for (index, &delay) in expected.iter().enumerate() {
+                let attempt = index + 1;
+                assert_eq!(
+                    cleanup_delay(attempt, previous),
+                    Some(delay),
+                    "attempt={attempt}, previous={previous}"
+                );
+            }
+
+            assert_eq!(cleanup_delay(expected.len() + 1, previous), None);
+        }
+    }
+
+    #[test]
+    fn cumulative_delay_maximizes_full_intervals_within_limit() {
+        for previous in [5, 32, 33, 145, 39, 16, 13, 1] {
+            let total: u64 = (1..=16)
+                .map(|attempt| cleanup_delay(attempt, previous).unwrap())
+                .sum();
+
+            assert_eq!(total, 55_850);
+            assert!(total <= 60_000);
+            assert!(total + 5000 > 60_000);
+            assert_eq!(cleanup_delay(16, previous), Some(5000));
+            assert_eq!(cleanup_delay(17, previous), None);
+        }
+    }
+
+    #[test]
+    fn non_retryable_errors_are_rejected() {
+        for previous in [
+            i32::MIN,
+            -145,
+            -39,
+            -33,
+            -32,
+            -16,
+            -13,
+            -5,
+            -1,
+            0,
+            2,
+            4,
+            6,
+            12,
+            14,
+            15,
+            17,
+            31,
+            34,
+            38,
+            40,
+            144,
+            146,
+            i32::MAX,
+        ] {
+            for attempt in [1, 2, 7, 8, 16, 17, usize::MAX] {
+                assert_eq!(
+                    cleanup_delay(attempt, previous),
+                    None,
+                    "attempt={attempt}, previous={previous}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn out_of_range_attempts_are_rejected_without_overflow() {
+        for previous in [5, 32, 33, 145, 39, 16, 13, 1] {
+            for attempt in [17, 18, 100, usize::MAX - 1, usize::MAX] {
+                assert_eq!(
+                    cleanup_delay(attempt, previous),
+                    None,
+                    "attempt={attempt}, previous={previous}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]

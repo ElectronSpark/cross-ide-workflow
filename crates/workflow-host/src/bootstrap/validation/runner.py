@@ -284,6 +284,9 @@ def main():
         require(work.name == 'work' and work.parent.name.startswith('km-valid-'))
         require((work.parent / 'owner.sha256').is_file())
         for parent, folders, files in os.walk(work, onerror=lambda _: require(False)):
+            # Skip Windows cache junctions before descent. Do not follow or chmod links.
+            folders[:] = [name for name in folders if not
+                          (Path(parent, name).lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)]
             for name in folders:
                 regular(Path(parent) / name, True)
             for name in files:
