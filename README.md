@@ -22,14 +22,16 @@ A local Rust and SQLite workbench for AI agent handoffs, independent review and 
 cargo run --locked -p workflow-host --bin workflow-lab -- s5a
 ~~~
 
-## 在 5.30 工作台上处理任务
+## 在本机工作台上处理任务
+
+源码中的[宿主版本](crates/workflow-host/src/bootstrap/mod.rs)为 5.53.0。先在运行维护核对实际版本、构建和暂停状态。首次访问从总览进入，计划队首和实际调度可能不同。[Agent 会话中心](docs/design/agent-sessions.md)可回查执行操作和控制器登记的会话，排查阻塞时还要核对原单、审批和操作审计。
 
 1. 在工单中心输入完整的 `#编号` 定位原单。查看排队原因，也可以问“现在进展如何？”或“下一步要我做什么？”。从需求、清单和看板打开原单，浏览器后退可回到先前位置。
 2. 「待我批准」按申请计数。答复后点「已批准待启用」检查本次目标和额度。审批或启用入口在通知之前，翻页和查看不改变已读状态。
 3. 看到资源等待时先核对前置路径。若已批的前置目标被未批目标挡住，先更正依赖或另行审批。不要跳过未批目标。资源许可号和通道授权号分开查询，通过操作号核对租约、答复和撤销理由。
 4. 临时配对在服务重启后失效时，在原标签重新配对。核对原件后再行动，不重交旧表单。离开前下载反馈，只导出主动填写的主题及版本、构建和时间。
 
-[五段实测与边界](docs/design/s78-validation.md) · [资源恢复设计](docs/design/s78.md)。显式配置了恢复步骤的隔离仲裁器可以重验配置、复用有效结果，并按依赖仅重做失效部分。正式单席不抢占运行中的任务。
+[5.30 五段实测与边界](docs/design/s78-validation.md) · [资源恢复设计](docs/design/s78.md)。显式配置了恢复步骤的隔离仲裁器可以重验配置、复用有效结果，并按依赖仅重做失效部分。正式单席不抢占运行中的任务。
 
 ## 资源中心与原单接续
 
@@ -66,7 +68,9 @@ cargo run --locked -p workflow-host --bin workflow-lab -- s5a
 | 入口 | 当前可用范围 |
 | --- | --- |
 | Rust 本机工作台 | 单工程、清单关联、宿主内串行续领、工单看板、收件、决定、备份与冷恢复 |
-| Codex CLI | 按目标、期限和次数核准，制作与复核使用不同会话，先自检再交件 |
+| Codex CLI | 按目标、期限和次数核准。制作与复核使用不同会话，先自检再交件 |
+| [DeepSeek Harness](docs/design/deepseek-harness.md) | 普通新单首版制作在原单获准且满足条件时优先使用 DeepSeek V4 Pro。复杂处理、自检和独验使用 Codex Astra |
+| [项目协调器](docs/design/project-coordinator.md) | 可选本机程序，按已核准的私有策略调用宿主 API。常驻监督须另行启动 |
 | Antigravity | 通过项目 MCP 或本机备用命令接入专岗。真实图形会话已验证工具发现和握手 |
 | Claude Code 及其他 IDE | 提供适配器示例与[接入向导](docs/extension-kit/workflow-ide-onboard/SKILL.md)。尚未完成真实端验收 |
 
@@ -97,7 +101,9 @@ python -I -B -X utf8 checks/s4_web.py "$env:CARGO_TARGET_DIR/debug/workflow.exe"
 
 **协作与授权**　先核对活动宿主版本。S4a 的“协作看板”按原工单显示进度和目标缺口，“协作收件”管理岗位与名单，“决定与知识”分别核对咨询、必需复核与引用效力。模拟竞争不占用真实设备，决定签认不会代签工单。
 
-**真实派发**　S4b 自动派发只使用已绑定的 Codex CLI。核对订阅与执行能力后，在“入口与通道”设置本机派发次数上限、期限和依据。制作、自检、独验分别预占一次，上限不代表供应商余额。重启后先在待核工单中“核对原操作”，确认原回件后再核准当前代次的上限。结果不明时保留原件，不换号重发。
+**真实派发**　S4b 接入已绑定的 Codex CLI。后续版本按[模型策略](docs/design/s711.md)和[岗位分工](docs/design/s712.md)核对原单执行端。核对订阅与执行能力后，在“入口与通道”设置本机派发次数上限、期限和依据。制作、自检、独验分别预占一次，上限不代表供应商余额。重启后先在待核工单中“核对原操作”，确认原回件后再核准当前代次的上限。结果不明时保留原件，不换号重发。
+
+**接续与停派**　宿主负责单写、预扣、实领和收件。项目协调器的可选 `supervise` 模式 监督一个 `watch` 子进程，由子进程按策略复查原单。协调器的 `STOP` 仅阻止后续提交，已有授权与在途仍须在宿主核查。[费用待核](docs/design/charge-retirement.md)与执行席占用分开查证。
 
 **验证边界**　G5、G6、E4、I2 仅按本机模拟核验。真实 Codex 另列证据。Antigravity 本机专岗已通过[真实图形会话握手](docs/design/antigravity.md)，仅核对接口与工具，未派发业务材料。未启用 ACP、rmcp、Inspector、Conformance。
 
@@ -115,7 +121,7 @@ python -I -B -X utf8 checks/s4_web.py "$env:CARGO_TARGET_DIR/debug/workflow.exe"
 
 ## Rust 主线
 
-工程根目录的 [Cargo.toml](Cargo.toml) 管理五个库包。框架采用 Rust 2024。内存与私有 SQLite 共用工单、复核、证据和收发件事务。[单目标驱动器](crates/workflow-host/src/driver.rs)保留 S3 的验证边界。[本机宿主](crates/workflow-host/src/bootstrap/)复用同一应用服务，按 Web 批准串行调用 Codex CLI，生成候选后先自检，再按复核原号续接。空队列不调用模型。未注册系统计划任务。
+工程根目录的 [Cargo.toml](Cargo.toml) 管理五个库包。框架采用 Rust 2024。内存与私有 SQLite 共用工单、复核、证据和收发件事务。[单目标驱动器](crates/workflow-host/src/driver.rs)保留 S3 的验证边界。[本机宿主](crates/workflow-host/src/bootstrap/)复用同一应用服务，按原单授权串行使用绑定的执行端，生成候选后先自检，再按复核原号续接。空队列不调用模型。未注册系统计划任务。
 
 | 模块 | 核心职责 |
 | --- | --- |
@@ -140,6 +146,8 @@ cargo clippy --workspace --all-targets --offline --locked -- -D warnings
 cargo test --workspace --offline --locked
 cargo test --workspace --release --offline --locked
 ~~~
+
+[项目协调器离线复验](docs/design/project-coordinator.md#offline)使用独立宿主、协调器和合成执行器，覆盖跨 Sprint、局部等待和工作子进程退出后的重启。[桌面与会话复验](docs/design/agent-sessions.md#隔离验收)另需本机浏览器和 Playwright。集成与故障复验的分段范围见[路线图](docs/design/roadmap.md#s722)。
 
 S4 隔离检查另见 [S4a 本机 HTTP](checks/s4_web.py)、[S4b 模拟通道](checks/s4b_web.py)和 [MCP 只读代理](checks/s4_mcp.py)。[真实 Codex 检查](checks/s4_codex.py)会使用账号额度，须单独获准并核对程序摘要，不在上述离线命令内。
 

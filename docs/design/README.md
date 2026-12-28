@@ -1,5 +1,9 @@
 # KMOrchestrator（KanaMemoryOrchestrator）· 多代理与跨 IDE 协作框架第四版设计
 
+**代码与验证入口**　[5.53.0 宿主源码](../../crates/workflow-host/src/bootstrap/mod.rs) · [桌面总览](desktop-parallel.md) · [Agent 会话中心](agent-sessions.md) · [可选项目协调器](project-coordinator.md) · [执行席与费用待核](charge-retirement.md)。宿主独占业务账本。协调器通过本机 API 按项目策略办理，常驻监督只管理自己的工作进程。下文的全局架构与岗位表为设计目标，实际开放范围按各阶段记录核对。
+
+**[S7.13–22 分段记录](roadmap.md#s722)**　[批次复验](s713.md)、[回执查回](s714.md)、[故障观察](s715.md)、[事件收件](s716.md)、[工作树盘点](s717.md)、[处置接续](s718.md)、[集成修订](s719.md)、[独立重测](s720.md)、[工作树重建](s721.md)、[争议回报](s722.md)。本机 Pilot 的合成结果仅覆盖所列场景。
+
 **[S7.13 复验与批次接续](s713.md)**　[分段计划](roadmap.md#s713) · [Rust 接口](rust-modules.md#s713) · [验收矩阵](acceptance.md#s713)。从父单运行回归和批次断线两处入手。先以 API 验证，正式版、控制台及原工单验收分别记录。
 
 **[S7.12 分级上报与模型分工](s712.md)**　[离线原型](index.html#s712) · [分段计划](roadmap.md#s712) · [Rust 边界](rust-modules.md#s712) · [验收矩阵](acceptance.md#s712)。规划由 Astra 负责设计、拆分、协调、复杂修复和独立审查，Sol 与 DeepSeek V4 Pro 承接普通制作。简单修订用 Sol，DeepSeek 仅限获批的单次制作。按原单留证和续办，本轮以本机 API 为操作入口，S7d 仍暂缓。
@@ -8,7 +12,7 @@
 
 [DeepSeek Harness 插件与 API 接入](deepseek-harness.md)　#89 的本机只读岗位、独立配置、付费连通性测试和停用流程。
 
-**[S7.9 评审入口](s79.md)**　[试用离线原型](index.html#s79) · [对照原号与前置](s79-plan.json) · [Rust 接口](rust-modules.md#s79-host) · [逐单验收](acceptance.md#s79-checks) · [独立灾备](s79-recovery.md)。#47–76 只登记，按八轮重排建议评审图形工作流、资源与工单树、灾难恢复、RAG、Sprint 和 Filter。S7d 另行决定。
+**[S7.9 评审入口](s79.md)**　[试用离线原型](index.html#s79) · [对照原号与前置](s79-plan.json) · [Rust 接口](rust-modules.md#s79-host) · [逐单验收](acceptance.md#s79-checks) · [独立灾备](s79-recovery.md)。初始计划登记 #47–76，分轮结果见[验证记录](s79-validation.md)，原单映射见[历史对账](reconciliation.md)。计划覆盖图形工作流、资源与工单树、灾难恢复、RAG、Sprint 和 Filter。S7d 另行决定。
 
 **正式运行范围**　[S4a 协作与看板](s4a-acceptance.md)和 [S4b 入口与通道](s4b-acceptance.md)接入本机工作台。[S7a–c](s7-validation.md)在单工程 Codex 逻辑执行席上支持清单关联、自动续领和有限恢复。[5.8 系列](s75-validation.md)加入需求池、方案比较、基线签认、待批草案和变更影响核对。G5、G6、E4、I2 按本地模拟记录，S5 其余能力与 S6 限[隔离演练](lab-checks.md)。实际程序版本在工作台核对，使用方法见[运行说明](../../README.md)。
 
@@ -39,7 +43,7 @@
 
 评议保留原有 35 项，新增 3 项自托管主题，共 38 项。关闭或刷新前用“导出反馈”保存为 `workflow-design-feedback/v1` 格式的 JSON。反馈只记录评审意见，不改变规则和授权。
 
-[三端接入与开源工具选型](integration-plan.md)按具体入口列出能力和验证条件。宿主自动派发仅限已绑定的 Codex CLI。[Antigravity 本机协作岗](antigravity.md)单独核权，不能自动换岗或唤醒。[便携接入向导](../extension-kit/workflow-ide-onboard/SKILL.md)与[插件和 Skill 设计](plugins.md)供评审，不产生运行授权。
+[三端接入与开源工具选型](integration-plan.md)按具体入口列出能力和验证条件。本机执行端为已绑定的 Codex CLI 与单独获准的 [DeepSeek Harness](deepseek-harness.md)。[Antigravity 本机协作岗](antigravity.md)单独核权，不能自动换岗或唤醒。[便携接入向导](../extension-kit/workflow-ide-onboard/SKILL.md)与[插件和 Skill 设计](plugins.md)供评审，不产生运行授权。
 
 ## 常规开发的缺陷历史
 

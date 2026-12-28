@@ -1,6 +1,6 @@
 # 项目内自主协调
 
-`workflow-coordinate` 作为本机协调进程，使用已运行宿主的主控 API。宿主保持唯一写入权。协调器不读写业务数据库，也不安装定时任务。执行端只有 Codex 订阅终端和 DeepSeek Harness。工作台和只读观察者可以同时使用。
+[S7b](s7.md) 的续领由单写宿主完成。后续新增的 [`workflow-coordinate`](../../crates/workflow-host/src/bin/workflow-coordinate.rs) 是可选的本机客户端，使用已运行宿主的主控 API。宿主保持唯一写入权。协调器不读写业务数据库，也不安装定时任务。执行端只有 Codex 订阅终端和 DeepSeek Harness。工作台和只读观察者可以同时使用。
 
 ## 模块和权限
 
@@ -10,6 +10,8 @@
 | `coord/plan.rs` | 优先签收原队首，检查依赖和现有 Sprint，提升可办目标，创建、冻结、开始、封存目标制 Sprint | 已挂起、范围冲突、他人草稿、在用额度 |
 | `coord/execution.rs` | 逐单申请、启用和核对三阶段回件；独验明确退回时允许原号修订 | 身份交叉、反例与原件不符、模型冲突、旧答复、结果不明或反例重复 |
 | `coord/client.rs` | 仅向已绑定的本机回环地址发请求，提交前复读原版本，先保留操作号再发送 | 拒绝、超时、丢回执时留下 pending，不猜测成功或自动重发 |
+| [routine.rs](../../crates/workflow-host/src/bin/coord/routine.rs) | 每轮按项目策略、原单来源和证据重算可办理范围 | 延期、挂起、取消、未分类或证据不全的工作不自动推进 |
+| [resident.rs](../../crates/workflow-host/src/bin/coord/resident.rs) | `supervise` 观察唯一 `watch` 工作进程的退出状态，按上限重启 | 不重启宿主，不解除人工暂停，不处理业务回件 |
 
 旧版清单仅支持已有单目标原单。项目授权由本地维护者把核准范围制成私有清单，启动时另给预期 SHA-256。摘要用于核对内容，不能证明谁签发了许可。运行目录、策略和证据应由受信维护者控制，不允许候选作者写入。仓库没有附带任何正式凭据、运行身份、项目清单或派发授权。
 
@@ -20,7 +22,8 @@ workflow-coordinate MODE HOME ROOT PORT STATE POLICY SHA256 inventory|preview|on
 ~~~
 
 - 使用绝对路径。`pilot` 仅允许非正式端口。`selfhost` 使用正式端口 17836，STATE 固定为 HOME 的同级目录 `coordinate-v1`，不同策略共用一个未决标记。首次启用前先运行 `preview`。它只读宿主，会申请本地协调锁。
-- `inventory` 只读汇总全部原单。可以在协调器运行时检查。待现场证据的工单放在 `observations` 中，每条绑定 `id`、`group`、`fingerprint` 和 `needs`。它们保持原有状态，不进入授权集合。新增且未分类的工单单列。返回的 `unresolved` 保留待核原操作号。遇到这种情况，运行模式立即退出，宿主按原号监测，不能重新派发。
+- `inventory` 可在协调器运行时只读汇总原单。待现场证据的原单在 `observations` 中绑定 `id`、`group`、`fingerprint` 和 `needs`。未分类工单另列。仅预先获批的证据模板可在补齐实证后触发资格重评。
+- `unresolved` 列出执行未决的原操作。一般情况下，`run` 停止，`watch` 等待原件，不补发。仅有一笔且在获准范围内时，可按[费用待核条件](charge-retirement.md)继续观察或请求解除执行席。费用仍按原操作核对。
 - `once` 推进一个决定。宿主要求未领单先挂起再恢复才能附加交付说明，因此这一步有两次带版本的请求。只有当前进程可立即完成自己的这对操作。中途停机保留挂起，禁止重启后擅自恢复。
 - `run` 在每次状态转换后重读正式投影。只有在途或原许可尚在消费时短暂等待。没有可操作目标、需要核对、连续半小时无进展或达到转换上限便退出。它不会等待任意未来的新工单，也不替代守护进程。
 - 在 STATE 创建 `STOP` 阻止协调器继续提交。宿主已批准的阶段仍由宿主管理，紧急停派须在宿主执行撤销并核清在途。发现 `pending` 时，按操作号核对原回执和账本，保留原始记录。禁止删除标记后盲重试。
@@ -28,7 +31,7 @@ workflow-coordinate MODE HOME ROOT PORT STATE POLICY SHA256 inventory|preview|on
 
 ## 常驻与项目策略
 
-日常模式使用 `supervise`。监督进程不提交工单。它取得独立的单实例锁，启动唯一 `watch` 子进程。子进程以原协调锁排他工作，忙碌时每五秒回读，空闲逐步退避至三十秒。空等不写工作台。每次变更都重新读宿主，空闲期间也重查到件和授权。只有非预期崩溃才按四、八、十六秒恢复，连续超过三次进入停机保护。明确停令、拒绝、策略替换及新入口代次均不能由监督进程自动绕过。未安装系统自启动或计划任务。
+5.53.0 提供可选常驻模式 `supervise`，须显式启用 `routine`。监督进程不提交工单。它取得独立的单实例锁，启动唯一 `watch` 子进程。子进程以原协调锁排他工作，忙碌时每五秒回读，空闲逐步退避至三十秒。空等不写工作台。每次变更都重新读宿主，空闲期间也重查到件和授权。正式模式下，工作进程异常退出后依次等待四、八、十六秒再重启。第四次连续异常退出触发停机保护，单次运行超过五分钟后重置计数。明确停令、拒绝、策略替换及新入口代次均不能由监督进程自动绕过。未安装系统自启动或计划任务。
 
 - 策略的 `routine` 要求版本 `version=1`、显式启用 `enabled`、入口前历史最大编号 `after`、有效截止秒 `until` 和布尔值 `harness`。以启动时另给的摘要绑定策略、根、构建、基线和代次。原单审批理由可追查项目策略编号和原单摘要。通过 STOP 撤销后续签发，已有额度另在宿主停派撤销。更换策略需显式重启。不可把本地摘要当成身份认证。
 - 在经主控认证的 `POST /api/command` 新建单目标时，额外给出 `routine` 字段 `simple` 或 `complex`，明确按项目授权处理这个日常文本或补丁候选。不要填写凭据、跨项目、生产发布、设备或缺少外发权限的工作。没有该字段依旧仅登记。标题、备注、组内子项、历史原单或模型回复不能授予执行权限。未分类单进入只读观察，特殊限制优先。实际签收仅覆盖工单的明确文本交付边界，不证明代码落库或上线。
@@ -36,28 +39,43 @@ workflow-coordinate MODE HOME ROOT PORT STATE POLICY SHA256 inventory|preview|on
 - 自动为合格新单建立目标制 Sprint。其他 Sprint 在等待外部证据时，允许独立的连续工作按原资源条件推进。已结算的待签收单、核实耗尽和已退役的费用未决只允许前移一个无前置冲突的新目标，不改变其他相对顺序。缺资源的任务在条件恢复后重新评估。
 - 私有 pending 在发送前落盘，仅记录编号、动作、版本与摘要，不含正文和认证头。重启后对账只能访问原单或协作回执查询路径，须同构建、同代次、相同请求内容、明确已受理。缺少证明或明确拒绝时停写等核对，不能猜测重发。原入口只读状态仍可用于恢复诊断。
 
-实测入口为 `python -I -B -X utf8 checks/resident_pilot.py HOST FIXTURE COORDINATOR`。脚本仅对自建隔离实例验证，明确终止一次自己的空闲测试工作进程。通过伪造文案、未声明的普通登记、错误证据、手动停令或竞争守护器都不得获得派发。
+[常驻隔离复验](../../checks/resident_pilot.py)覆盖新单到达、跨 Sprint、待人工签收时的独立工作、补证、费用待核和耗尽、竞争监督进程、人工暂停与停令。脚本会终止一次自建的空闲工作进程以验证重启。该场景只验证子进程退出，未模拟宿主或监督进程崩溃、系统重启及进程存活但无响应。
 
 ## 验收规则
 
 清单格式见 [隔离构造器](../../checks/coord_pilot.py)。每个条目绑定组号、原号和标题加换行加正文的 UTF-8 摘要。纯文本交付须明确标为 text_only。实测型条目另外绑定 `proof-N.json` 和 `proof-N.log`，核验工单、原文、宿主构建、场景、结果和日志摘要。证明由本机独立测试产生，不能把模型自述写成证明。已存在的原生验收门仍须通过。功能证据和独立复核的文本候选分别记录，测试范围不得超出实测边界。
 
-每次只启用一个原目标。普通制作使用 Sol 或 DeepSeek Pro，复杂处理、自检与独立复核按标准速度的 Astra 角色策略。按实际启动选择核对，CLI 缺少供应商型号回显时不声称取得回显，非空回显矛盾则拒绝。Harness 只在授权且账户未确认耗尽时参与制作。一次付费操作号不重复发送，自动故障切换只适用于已证实未发出的请求。
+每次只启用一个原目标。普通制作使用 Sol 或 DeepSeek V4 Pro，复杂处理、自检与独立复核按标准速度的 Astra 角色策略。按实际启动选择核对，CLI 缺少供应商型号回显时不声称取得回显，非空回显矛盾则拒绝。Harness 只在授权且账户未确认耗尽时参与制作。一次付费操作号不重复发送，自动故障切换只适用于已证实未发出的请求。
 
 `repair_return` 只覆盖前三次独验各自给出不同的可定位反例、原制作及复核均有回件、旧许可仍在有效期且已结清的目标。接续仍走原号，另核准三个仅 Codex 阶段。对没有明确退回结论的断线、计费不明或模型故障不做修订。两次独验之间必须更换独立会话。停止、撤权和业务延期优先。
 
+<a id="offline"></a>
 ## 离线复验
 
-编译同版宿主、协调器和 `checks/s7_fixture.rs`。仅在隔离实例运行以下命令。
+在仓库根目录用 Windows PowerShell 运行。先按[构建说明](../../README.md#离线验证)备齐依赖。每个源码副本使用全新的仓外目标目录，`s7_fixture` 是合成执行器。下列两组 Pilot 脚本只访问自建实例。
 
-~~~text
+~~~powershell
+$env:CARGO_TARGET_DIR = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
 cargo test --locked --offline -p workflow-host --bin workflow-coordinate
-python -I -B -X utf8 checks/coord_pilot.py HOST FIXTURE COORDINATOR
-node checks/coord_drag.cjs HOST EVIDENCE_DIRECTORY
-node checks/coord_overlay.cjs EVIDENCE_DIRECTORY
+cargo build --locked --offline -p workflow-host --bin workflow --bin workflow-coordinate
+$bin = Join-Path $env:CARGO_TARGET_DIR debug
+$exe = Join-Path $bin workflow.exe
+$fixture = Join-Path $bin s7_fixture.exe
+$coord = Join-Path $bin workflow-coordinate.exe
+rustc --edition 2021 checks/s7_fixture.rs -o $fixture
+python -I -B -X utf8 checks/coord_pilot.py $exe $fixture $coord
+python -I -B -X utf8 checks/resident_pilot.py $exe $fixture $coord
 ~~~
 
-五轮各从空库起步。先验证下面的专项交还，再分别覆盖正常交付、连续两次不同的独验退回，并在这两种场景下分别注入一次付费回件缺失。重新进入不得重复调用。每轮还注入清单漂移、停令、未决和改写日志，要求零派发。浏览器测试记录双页拖放冲突与回读，另用像素对照和真实点击覆盖原采样点盲区。合成回件不证明真实计费，隔离 Git、迁址或换代也不能作为正式上线证明。
+浏览器专项另需 Node.js、Playwright 和本机 Chrome。沿用上面的宿主路径。
+
+~~~powershell
+$evidence = (New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString()))).FullName
+node checks/coord_drag.cjs $exe $evidence
+node checks/coord_overlay.cjs $evidence
+~~~
+
+`coord_pilot.py` 的五轮各从空库起步。先验证下面的专项交还，再分别覆盖正常交付、连续两次不同的独验退回，并在这两种场景下分别注入一次付费回件缺失。重新进入不得重复调用。每轮还注入清单漂移、停令、未决和改写日志，要求零派发。浏览器测试记录双页拖放冲突与回读，另用像素对照和真实点击覆盖原采样点盲区。合成回件不证明真实计费，隔离 Git、迁址或换代也不能作为正式上线证明。
 
 ## 本工程的制作模型偏好
 
