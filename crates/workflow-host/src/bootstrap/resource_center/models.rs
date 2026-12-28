@@ -183,7 +183,15 @@ fn role_context(tx: &dyn Tx, j: &Job) -> R<(Role, Complexity)> {
     Ok((role, complexity))
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(in crate::bootstrap) static LEGACY_DECISIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(in crate::bootstrap) static SPECIALIZED_DECISIONS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 pub(in crate::bootstrap) fn legacy(tx: &dyn Tx, s: &Office, j: &Job) -> R<Pick> {
+    #[cfg(test)]
+    LEGACY_DECISIONS.with(|count| count.set(count.get() + 1));
     if applies(tx, s, &[j.group])? && (s.native.dual.is_some() || !continuing(s, &[j.group])) {
         return Err("任务已进入受模型策略约束的范围，请重新核准".into());
     }
@@ -349,6 +357,8 @@ impl Approved {
         j: &Job,
         cfg: &Config,
     ) -> R<Pick> {
+        #[cfg(test)]
+        SPECIALIZED_DECISIONS.with(|count| count.set(count.get() + 1));
         let c = Center::load(tx).map_err(err)?;
         let keys = scope(j, member(sprint::membership(tx).map_err(err)?.get(&j.id)));
         let bindings = self

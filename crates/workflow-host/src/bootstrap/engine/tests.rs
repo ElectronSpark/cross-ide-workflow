@@ -349,6 +349,154 @@ fn cycle(db: &SqliteLedger, i: usize, status: &str) {
     finish(db, i, &review, status, &thread);
 }
 
+fn grant_preflight_fixture(db: &SqliteLedger, cfg: &Config, specialized: bool) {
+    let input = json!({
+        "op":"new","request":format!("{:036}", 1),"title":"模型预检",
+        "detail":"核对单项模型预检"
+    });
+    command(
+        Path::new("."),
+        cfg,
+        db,
+        &serde_json::to_vec(&input).unwrap(),
+    )
+    .unwrap();
+    let current = Office::snapshot(db).unwrap();
+    assert_eq!(current.items.len(), 1);
+    assert_eq!((current.items[0].id, current.items[0].group), (1, 1));
+    if !specialized {
+        grant_calls(db, "test");
+        return;
+    }
+    db.transact(|tx| {
+        let mut s = Office::get(tx)?;
+        let model_version = resource_center::view(tx, &s, "test")?["models"]["version"]
+            .as_u64()
+            .ok_or(Error::InvalidData)?;
+        let channel_version = s.native.view("test", s.paused, Some(1))["version"]
+            .as_u64()
+            .ok_or(Error::InvalidData)?;
+        let grant = resource_center::models::freeze(
+            tx,
+            &s,
+            &json!({"job":1,"version":model_version,"complexity":"simple","paid_calls":0,
+                "allow_failover":false,"allow_revision":false,"runtime_sha256":""}),
+            &json!(3),
+        )
+        .unwrap();
+        s.native
+            .apply(
+                &json!({"op":"codex_budget","version":channel_version,"limit":3,"until":now()+600,
+                "evidence":"offline model selection fixture","groups":[1]}),
+                "test",
+                now(),
+                &[1],
+            )
+            .unwrap();
+        s.native.models = Some(grant);
+        s.put(tx)
+    })
+    .unwrap();
+}
+
+#[test]
+fn preflight_decides_once_per_phase_for_each_channel() {
+    use resource_center::models::{LEGACY_DECISIONS, SPECIALIZED_DECISIONS};
+
+    for specialized in [false, true] {
+        let (_temp, cfg, db) = setup();
+        grant_preflight_fixture(&db, &cfg, specialized);
+        let mut check_thread = String::new();
+        for (phase, result) in [
+            ("work", "候选"),
+            ("check", "CLEAN"),
+            ("review", "PASS\n已核对候选"),
+        ] {
+            let before = Office::snapshot(&db).unwrap();
+            assert_eq!(before.items[0].phase, phase);
+            LEGACY_DECISIONS.with(|count| count.set(0));
+            SPECIALIZED_DECISIONS.with(|count| count.set(0));
+            let req = db
+                .transact(|tx| dispatch_in_tx(tx, 0, Some("test"), Some(&cfg)))
+                .unwrap()
+                .unwrap();
+            LEGACY_DECISIONS
+                .with(|count| assert_eq!(count.get(), u32::from(u8::from(!specialized))));
+            SPECIALIZED_DECISIONS
+                .with(|count| assert_eq!(count.get(), u32::from(u8::from(specialized))));
+            let pick = req.selection.as_ref().unwrap();
+            assert_eq!(pick.tier, "standard");
+            assert_eq!(pick.executor, "codex");
+            let audit = audit_run(&db, req.run);
+            assert_eq!(audit.len(), 1);
+            assert_eq!(audit[0]["event"], "reserved");
+            assert_eq!(audit[0]["phase"], phase);
+            assert_eq!(audit[0]["facts"]["selection"], json!(pick));
+            assert_eq!(executor_seat(&db).unwrap()["state"], "held");
+            let thread = match phase {
+                "check" => {
+                    check_thread = session(req.run);
+                    check_thread.clone()
+                }
+                "review" => {
+                    assert_eq!(req.resume, check_thread);
+                    check_thread.clone()
+                }
+                _ => session(req.run),
+            };
+            finish(&db, 0, &req, result, &thread);
+        }
+        let after = Office::snapshot(&db).unwrap();
+        assert_eq!(after.items[0].state, "acceptance");
+        assert_eq!(after.native.view("test", false, Some(1))["used"], 3);
+        assert_eq!(after.native.pending(), None);
+    }
+}
+
+#[test]
+fn failed_model_preflight_does_not_reserve() {
+    use resource_center::models::{LEGACY_DECISIONS, SPECIALIZED_DECISIONS};
+
+    let (_temp, cfg, db) = setup();
+    grant_preflight_fixture(&db, &cfg, true);
+    db.transact(|tx| {
+        let mut s = Office::get(tx)?;
+        s.native.models.as_mut().unwrap().role_bindings = None;
+        s.put(tx)
+    })
+    .unwrap();
+
+    let before = Office::snapshot(&db).unwrap();
+    let seat = executor_seat(&db).unwrap();
+    assert_eq!(seat["state"], "free");
+    let audit = || {
+        db.transact(|tx| {
+            let office = Office::get(tx)?;
+            Ok(command_center::view(tx, &office, "test")?["audit"]["operations"].clone())
+        })
+        .unwrap()
+    };
+    let operations = audit();
+    LEGACY_DECISIONS.with(|count| count.set(0));
+    SPECIALIZED_DECISIONS.with(|count| count.set(0));
+    assert!(
+        db.transact(|tx| dispatch_in_tx(tx, 0, Some("test"), Some(&cfg)))
+            .unwrap()
+            .is_none()
+    );
+    LEGACY_DECISIONS.with(|count| assert_eq!(count.get(), 0));
+    SPECIALIZED_DECISIONS.with(|count| assert_eq!(count.get(), 1));
+    let after = Office::snapshot(&db).unwrap();
+    assert_eq!(after.items, before.items);
+    assert_eq!(after.native.pending(), None);
+    let channel = after.native.view("test", false, Some(1));
+    assert_eq!(channel["used"], 0);
+    assert_eq!(channel["remaining"], 0);
+    assert_eq!(executor_seat(&db).unwrap(), seat);
+    assert_eq!(audit(), operations);
+    assert!(after.history[0].message.contains("模型预检未通过，未启动"));
+}
+
 #[test]
 fn legacy_misgroup_requires_explicit_split_then_separate_retry() {
     let (_temp, c, db) = setup();

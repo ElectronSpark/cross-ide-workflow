@@ -207,16 +207,35 @@ fn dispatch(tx: &mut dyn Tx, idx: usize) -> E<Request> {
     dispatch_checked(tx, idx, None)
 }
 fn dispatch_checked(tx: &mut dyn Tx, idx: usize, gate: Option<&str>) -> E<Request> {
-    dispatch_selected(tx, idx, gate, None)
+    dispatch_in_tx(tx, idx, gate, None)?.ok_or(Error::Pending)
 }
-fn dispatch_selected(
+fn dispatch_in_tx(
     tx: &mut dyn Tx,
     idx: usize,
     gate: Option<&str>,
-    selection: Option<workflow_application::model_policy::Pick>,
-) -> E<Request> {
+    preflight: Option<&Config>,
+) -> E<Option<Request>> {
     let mut s = Office::get(tx)?;
-    let mut j = s.items[idx].clone();
+    let original = s.items.get(idx).ok_or(Error::UnknownTask)?;
+    // Use the same queued job and office snapshot for selection and reservation.
+    let selection = if let Some(cfg) = preflight {
+        let pick = match &s.native.models {
+            Some(model) => model.choose(tx, &s, original, cfg),
+            None => resource_center::models::legacy(tx, &s, original),
+        };
+        match pick {
+            Ok(pick) => Some(pick),
+            Err(reason) => {
+                s.native.finish_selection();
+                s.log(format!("模型预检未通过，未启动 · {reason}"));
+                s.put(tx)?;
+                return Ok(None);
+            }
+        }
+    } else {
+        None
+    };
+    let mut j = original.clone();
     if s.paused
         || j.state != "queued"
         || j.plan.held
@@ -252,13 +271,13 @@ fn dispatch_selected(
         .into();
     }
     j.run = next(&mut s).0;
-    if s.native.models.is_some() != selection.is_some() {
-        return Err(Error::Pending);
-    }
-    j.selection = if s.native.models.is_none() && gate.is_some() {
-        Some(resource_center::models::legacy(tx, &s, &s.items[idx]).map_err(|_| Error::Pending)?)
-    } else {
-        selection
+    j.selection = match (selection, &s.native.models, gate) {
+        (Some(pick), _, Some(_)) => Some(pick),
+        (None, None, Some(_)) => Some(
+            resource_center::models::legacy(tx, &s, &s.items[idx]).map_err(|_| Error::Pending)?,
+        ),
+        (None, None, None) => None,
+        _ => return Err(Error::Pending),
     };
     if let Some(approved) = &s.native.models
         && j.selection
@@ -307,7 +326,7 @@ fn dispatch_selected(
     persist(&mut s, idx, j, &event);
     super::scheduler::progress(tx, &s.items[idx])?;
     s.put(tx)?;
-    Ok(request)
+    Ok(Some(request))
 }
 fn may_revise(s: &Office, j: &Job) -> bool {
     if let Some(v) = &s.native.models {
@@ -655,25 +674,7 @@ pub(super) fn pump_epoch(home: &Path, cfg: &Config, db: &SqliteLedger, epoch: &s
             if j.phase == "review" && identities::hold_unproven(tx, idx, j)? {
                 return Ok(None);
             }
-            let current = Office::get(tx)?;
-            let selection = if let Some(model) = &current.native.models {
-                model
-                    .choose(tx, &current, &current.items[idx], cfg)
-                    .map(Some)
-            } else {
-                resource_center::models::legacy(tx, &current, &current.items[idx]).map(|_| None)
-            };
-            let selection = match selection {
-                Ok(v) => v,
-                Err(reason) => {
-                    let mut hold = current;
-                    hold.native.finish_selection();
-                    hold.log(format!("模型预检未通过，未启动 · {reason}"));
-                    hold.put(tx)?;
-                    return Ok(None);
-                }
-            };
-            dispatch_selected(tx, idx, Some(epoch), selection).map(Some)
+            dispatch_in_tx(tx, idx, Some(epoch), Some(cfg))
         })
         .map_err(err)?
     } else {
