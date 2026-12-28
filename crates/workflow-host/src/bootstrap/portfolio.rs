@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod delta;
 mod history;
 mod sources;
+mod supplement;
 
 #[derive(Serialize, Deserialize, Default)]
 struct Links {
@@ -195,6 +196,7 @@ pub(super) fn view(
         );
         let audit: Vec<_> = links.history.iter().filter(|r| r["plan"] == id).collect();
         let preview = delta::preview(id, &groups, s, &turns)?;
+        let notes = supplement::supplements(s, id, &links)?;
         if !preview.is_null() {
             if preview["complete"] != true && !groups.is_empty() {
                 row["progress"] = json!("conflict");
@@ -205,7 +207,15 @@ pub(super) fn view(
         if row["progress"] != "conflict" {
             row["progress"] = json!(state);
         }
-        row["groups"] = json!(groups);
+        // Supplemental references help navigation. They never satisfy planned gates.
+        let mut display = groups;
+        for n in &notes {
+            let g = n["group"].as_u64().ok_or(Error::InvalidData)?;
+            display.insert(g);
+            linked.insert(g);
+        }
+        row["supplements"] = json!(notes);
+        row["groups"] = json!(display);
     }
     let unlinked: Vec<_> = goals
         .iter()

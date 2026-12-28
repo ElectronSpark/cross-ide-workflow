@@ -611,6 +611,16 @@ body:has(dialog[open]){overflow:hidden}
       <button id="findClear">恢复默认条件</button>
     </div>
     <div class="stack">
+      <details class="panel padded stack" id="proofFilters">
+        <summary>按原件筛选 · 批量集成、缺陷与验证</summary>
+        <div class="row">
+         <label>记录来源<select id="proofKind"><option value="batch">批量集成</option><option value="defect">缺陷与故障</option><option value="validation">隔离验证</option></select></label>
+         <label>检索依据<input type="search" id="proofQuery" placeholder="工单号、PR 2、症状或提交"></label>
+         <button id="proofFind">筛选原件</button>
+        </div>
+        <p class="small">按当前版本回查，点击结果查看原件。与下方结构化报表分开，不随其导出。</p>
+        <div id="proofResults" class="stack"></div>
+      </details>
       <div id="findShortcuts" class="row" aria-label="常用查询"></div>
       <div id="savedFilter" class="stack tight"></div>
       <section class="panel padded stack" aria-label="结构化条件">
@@ -817,6 +827,7 @@ body:has(dialog[open]){overflow:hidden}
         <p>从原工单的隔离验证记录追查反例、修订和保护用例。登记依据不会发起退修或重开工单。</p></div>
       <button id="defectRefresh">重新核对</button>
     </div>
+    <div id="fieldFailures" class="panel padded stack"></div>
     <div id="defectNotice" class="notice warn" role="alert" hidden></div>
     <section class="panel padded stack tight">
       <h3>可登记的修前失败</h3>
@@ -841,6 +852,12 @@ body:has(dialog[open]){overflow:hidden}
       <section class="panel padded stack" aria-labelledby="batchTitle" style="overflow-wrap:anywhere;min-width:0">
         <h3 id="batchTitle">多分支集成</h3>
         <p>在独立副本试合并，固定套件确认后导入。只记录本地候选，失败工单按批次去重。</p>
+        <label>筛选集成记录<input id="batchSearch" type="search" placeholder="PR 2、#84、故障 #6 或提交摘要"></label>
+        <p id="batchState" class="small"></p>
+        <details><summary>本地编号、固定测试和收件方式</summary>
+        <p>PR 是提交者提供的本地映射编号，不能证明 GitHub 已合并。本地候选只表示实际受测的临时合并。</p>
+        <p>使用 checks/batch_git.py run 或限时 watch。选择固定测试入口并复核其 SHA-256，需自动回传时再指定本机工作台和工程。入口示例见 docs/design/batch-integration.md。</p>
+        <p>搜索示例为 PR 2、工单 #84、故障 #6。导入工具生成的完整报告，须含 id、report、基线、工单、提交、逐次证据和结论。不要导入未核实来源的文件。</p></details>
         <details><summary>导入本项目的批次报告</summary>
           <label>本地验证报告 JSON<textarea id="batchInput" rows="4" maxlength="58000" spellcheck="false"></textarea></label>
           <button id="batchRecord">核对关联工单</button>
@@ -1068,6 +1085,13 @@ body:has(dialog[open]){overflow:hidden}
       <div class="split pair">
         <div class="panel padded stack">
           <h2>本机服务</h2><dl id="hostFacts" class="facts"></dl>
+          <details class="revision" id="recoverHelp"><summary>备份覆盖与独立恢复指引</summary>
+          <p>最近备份显示账本快照名。当前页面不验证快照和副本完整性。快照不包含源码工作树、模型会话或本机工具。</p>
+          <ol><li>保留运行目录、回执、停机前后水位及受测发行版。核清在途操作，结果不明时不要重发。</li>
+          <li>由维护岗在独立目录使用 checks/verify_snapshot.py 核验回执和副本，再按 docs/design/s79-recovery.md 使用 workflow-recover 演练。</li>
+          <li>核对原件、签收和未决项后再按审批切换。正式页面没有直接覆写或还原操作。</li></ol>
+          <p>启动基线是建库时的提交。受测提交请查隔离验证，候选仅代表一次试合并。</p></details>
+          <div id="reviewGeneration" class="row"></div>
           <small>从私有运行目录的“打开工作台.html”进入，浏览器可保留长期访问权，直到清除站点数据或更换凭据。临时配对仅限本标签页，关闭标签页或服务重启后需重新配对。</small>
         </div>
         <div class="panel padded stack">
@@ -1136,7 +1160,7 @@ body:has(dialog[open]){overflow:hidden}
         <textarea id="detail" rows="6" placeholder="写明目标、需要的输出和验收标准。&#10;执行方使用空白工作区，请贴入必要材料，勿填写凭据。&#10;- 第一项&#10;- 第二项"></textarea>
         <small id="detailCount"></small>
       </div>
-      <label class="notice info permission"><input id="grant" type="checkbox"><span>我批准将本次要求及必要候选交给本机 Codex 执行和独验。模型请求可能联网并使用当前账号额度。任务限于空白只读工作区，仅输出文本或补丁，不改写源码、合入或发布。</span></label>
+      <p class="notice info" id="registrationOnly">仅登记到本地队列。不向模型发送本次要求，不批准联网、执行或独验。若需执行，请在指挥与审批中另行核准目标和额度。</p>
     </div>
     <div class="field" id="reasonField" hidden>
       <label for="reason" id="reasonLabel">原因</label>
@@ -1462,7 +1486,7 @@ function renderWorkDetail(item) {
   for(const r of merges){
     const refs=r.batch.changes.filter(c=>c.jobs.includes(item.id)).map(c=>"PR "+c.pr+" · "+batchState(r,c.pr));
     copy.append(el("p",(refs.join("、")||"集成故障")+" · 候选 "+r.tip.slice(0,12)+(r.issue?" · 故障 #"+r.issue:"")));
-    copy.append(viewButton("查看批次 "+r.id.slice(0,12),()=>{page("validation");$("batchTitle").scrollIntoView()}));
+    copy.append(viewButton("查看批次 "+r.id.slice(0,12),()=>jumpBatch(r.id)));
   }
   if (guidance && !hint) copy.append(el("p",guidance));
   if (hint?.kind==="approval" || hint?.kind==="activate") {
@@ -1514,11 +1538,12 @@ function renderWorkDetail(item) {
   }
   if (state.team?.resource_center) related.append(resourceJobLink(item));
   for(const plan of state.team?.portfolio?.rows || []) if(plan.groups.includes(item.group)) related.append(planLink(plan));
-  if(related.childElementCount) detail.append(related);
+  if (related.childElementCount) detail.append(related);
+  if(state.team)detail.append(linkedEvidence(item));
   if (item.error) detail.append(el("p",item.error,"notice bad"));
   if (item.reason) detail.append(evidence("处理意见",item.reason));
   const revising = item.phase === "work" && item.prior?.length;
-  detail.append(fieldList(["来源",item.origin],["当前负责人",workOwner(item)],["执行次数",item.attempt ? String(item.attempt) : "未领取"],
+  detail.append(fieldList(["来源",item.origin],[item.plan?.held?"领取状态":"当前负责人",item.plan?.held?"主动挂起，未派发":workOwner(item)],["执行次数",item.attempt ? String(item.attempt) : "未领取"],
     ["最近操作号",item.run ? String(item.run) : ""],["执行方",revising ? "" : item.author],
     ["独验方",revising ? "" : item.reviewer]),evidence("任务要求与验收标准",item.detail));
   if(item.plan?.brief) detail.append(evidence("本次候选范围",item.plan.brief));
@@ -1715,7 +1740,7 @@ function renderQueue() {
   const queued = items.filter(item => item.state === "queued" && live(item)).length;
   const checking = items.filter(item => item.state === "reviewing" && item.phase === "check").length;
   text("counts",items.length ? "共 "+items.length+" 项 · 排队 "+queued+" · 执行 "+count("running")+
-    " · 自检 "+checking+" · 独验 "+(count("reviewing")-checking)+" · 已接受 "+count("done") : "当前项目还没有工单");
+    " · 自检 "+checking+" · 独验 "+(count("reviewing")-checking)+" · 主动挂起 "+items.filter(j=>j.plan?.held).length+" · 已接受 "+count("done") : "当前项目还没有工单");
   show("welcome",!items.length);
   show("queue",items.length);
   if (!items.length) return;
@@ -1731,7 +1756,7 @@ function renderQueue() {
   selected = item?.id;
   replaceList("work",rows.map(row => {
     const [label,color] = statusOf(row);
-    return listButton("#"+row.id,row.title,el("span",label,"tag "+color),format(row.updated),row.id === selected,
+    return listButton("#"+row.id,row.title,el("span",label,"tag "+color),[priorityOf(row.id).effective?"有效 "+priorityOf(row.id).effective:"",format(row.updated)].filter(Boolean).join(" · "),row.id === selected,
       () => { selected = row.id; renderQueue(); showDetail("work"); });
   }),"没有符合条件的工单");
   renderWorkDetail(item);
@@ -1752,6 +1777,8 @@ function showRegistration(item) {
   const block=group("stack tight",group("between",el("h3","S7.9 登记核对"),
       badge(reg.complete?"原号已核齐":reg.add?"待确认关联":"存在缺口",reg.complete?"good":"warn")));
   block.id="registrationPreview";
+  block.append(el("small","原号核齐只覆盖初始计划。追加目标 "+ids((item.supplements||[]).map(n=>n.group))+"，按版本清单核对原号、分组及全文摘要，不计入原计划验收。"));
+  if(state.team?.portfolio?.unlinked?.length)block.append(el("small","全项目仍未归类 "+ids(state.team.portfolio.unlinked)));
   block.append(el("small","登记身份和清单关联仅供追溯。签收、实施和派发分别查原件。"));
   for(const row of reg.items) {
     const ops=toolsRow();
@@ -1898,7 +1925,7 @@ function renderPlan(resetPhases=false) {
     const tools = toolsRow();
     for (const [op,label] of [["attach","关联目标"],["detach","解除关联"]]) {
       if(item.registration&&op==="attach") continue;
-      const choices = state.team.board.goals.filter(g=>item.groups.includes(g.group)===(op==="detach"))
+      const choices = state.team.board.goals.filter(g=>!item.supplements?.some(n=>n.group===g.group)&&item.groups.includes(g.group)===(op==="detach"))
         .map(g=>[g.group,"#"+g.group+" · "+state.items.find(i=>i.id===g.group)?.title]);
       if (choices.length) tools.append(teamButton(label,()=>teamForm("portfolio",label,
         "清单 "+item.id+" · 不改变目标、权限或执行顺序。",{op,plan:item.id},
@@ -1968,8 +1995,9 @@ function renderHost() {
   const status = dispatchStatus(state);
   const info = fieldList(["项目",state.project],["运行模式",mode(state.mode)],["派发状态",status],
     ["版本",state.version],["构建",state.build],["进程号",state.pid],["启动时间",format(state.runtime)],
-    ["项目目录",state.root],["基线",state.baseline],
+    ["项目目录",state.root],["启动基线",state.baseline],
     ["记录版本",String(state.revision)],["最近备份",state.last_backup || "暂无"]);
+  $("reviewGeneration").replaceChildren(...(state.team?[viewButton("核对入口代次和权限",()=>page("gateway")),viewButton("核对受测提交和候选",()=>page("validation"))]:[]));
   const schedule = state.scheduler;
   show("scheduler",Boolean(schedule));
   if (schedule) {
@@ -2286,7 +2314,7 @@ function openCommand(op) {
   show("newFields",create);
   show("reasonField",Boolean(reason));
   text("reasonLabel",reason || "");
-  for (const id of ["title","detail","grant","reason"]) {
+  for (const id of ["title","detail","reason"]) {
     const needed = id === "reason" ? Boolean(reason) : create;
     $(id).required = needed;
     $(id).disabled = !needed;
@@ -3295,7 +3323,7 @@ function noticeSummary(model,orders) {
   panel.id="noticeSummary";
   if(!summary) return panel;
   const counts=summary.counts;
-  panel.append(group("row",badge("待办 "+counts.todo,"info"),badge("阻塞 "+counts.blocked,"warn"),
+  panel.append(group("row",badge("待办 "+counts.todo,"info"),badge("阻塞 "+counts.blocked+"（含主动挂起 "+summary.open.filter(r=>r.lane==="blocked"&&state.items.some(j=>j.id===r.job&&j.plan?.held)).length+"）","warn"),
       badge("其中升级 "+counts.escalated,counts.escalated?"bad":""),
       badge("知会 "+counts.info),badge("历史 "+counts.history)),
     el("p","待办与阻塞按当前原单统计，标为已读不会消除事项。知会和历史按原通知统计。","small"));
@@ -3783,6 +3811,7 @@ function boardCard(card,item) {
   const node = group("team-card panel stack",head,title,
     el("p",(card.lane || "默认工作线")+" · "+(workOwner(item) || "待分配")),
     el("small","目标 "+card.group+" · 条款 "+card.clause),tools);
+  node.append(linkedEvidence(item));
   const free = item.state === "queued" && !item.task && !item.attempt && !item.run;
   if (free && mutableColumns.includes(card.column)) {
     node.draggable = true;
@@ -3888,6 +3917,10 @@ function goalRow(goal) {
   row.id = "plan-target-board-"+goal.group;
   if(report) row.append(showDelivery(report,goal.group));
   else row.append(el("small",scope?"交付依据失效，暂不能关单。":"旧口径 · 只计已建工单的签收。实际集成、实测和发布须另查原件。"));
+  for(const j of state.items.filter(i=>i.group===goal.group)){
+    const links=linkedEvidence(j);
+    if(links.childElementCount)row.append(links);
+  }
   if (goal.closable && !goal.closed && !goal.conflict && (!scope||report)) {
     row.append(toolsRow(teamButton("关闭目标",() => teamForm("board","关闭目标 "+goal.group,
       (scope?"确认本版全部条款及适用阶段均已留证。":"按原有工单签收口径关闭，不证明外部集成或实测。")+"此操作不发布成果。",{op:"close",group:goal.group},[],"确认关闭"))));
@@ -5127,7 +5160,7 @@ function renderResources() {
   }
   const {seat,budget,totals} = model;
   resourceActions($("resourceCreate"),null,null);
-  $("resourceTotals").replaceChildren(...[["资源池",totals.pools],["在线",totals.online],["占用中租约",totals.held],["受阻工单",totals.blocked]]
+  $("resourceTotals").replaceChildren(...[["资源池",totals.pools],["在线",totals.online],["占用中租约",totals.held],["资源受阻工单",totals.blocked]]
     .map(([k,v])=>group("",el("dt",k),el("dd",v))));
   text("resourceBudget",seat.name+" · "+(seat.pending == null ? "无在途操作" : "在途操作 "+seat.pending)+
     " · 原通道已用 "+budget.used+" 次 · "+(budget.remaining == null ? "额度待核准" : "剩余 "+budget.remaining+" 次")+
@@ -5148,7 +5181,7 @@ function renderResources() {
       .some(v=>v.toLowerCase().includes(term))));
   const linked = new Set(pools.flatMap(r=>[...r.jobs]));
   const queue = model.queue.filter(row=>!term || matchJob(row.job) || (exact===null && linked.has(row.job)));
-  text("resourceMatches","匹配 "+pools.length+" 条资源 · "+queue.length+" 张在办工单");
+  text("resourceMatches","匹配 "+pools.length+" 条资源 · "+queue.length+" 张未结（含主动挂起 "+queue.filter(r=>state.items.some(j=>j.id===r.job&&j.plan?.held)).length+"）");
   resourceJobPanel(model,exact ? orders.get(exact) : null);
   const active = pools.find(r=>r.name === selectedResource) || pools[0];
   selectedResource = active?.name;
@@ -6149,8 +6182,27 @@ function checkWorkflowVersion(data){
     notice("wfStatus","原件已变化。刷新版本后再预演或操作。");
   }
 }
-function wfPath(plan){
-  return el("p",plan?.nodes?.length?"执行路径 · "+plan.nodes.join(" → "):"路径尚未确定","mono");
+function wfPath(plan,definition,facts){
+  const box=group("stack tight");
+  if(!plan?.nodes?.length){
+    const needed=[...new Set((definition?.nodes||[]).map(n=>n.fact).filter(k=>k&&facts?.[k]===undefined))];
+    box.append(el("p","路径尚未确定。"+(needed.length?"请在预演事实中提供 "+needed.map(k=>wfFacts[k]||k).join("、")+"。":"请先在预演事实中选择适用的值，并核对校验提示。")));
+    return box;
+  }
+  const edges=plan.edges||[],pending=new Set(plan.nodes),layers=[];
+  while(pending.size){
+    const ready=[...pending].filter(id=>!edges.some(e=>e.to===id&&pending.has(e.from)));
+    if(!ready.length)return el("p","路径有环，请复核连线。","notice warn");
+    layers.push(ready);for(const id of ready)pending.delete(id);
+  }
+  const parallel=layers.some(l=>l.length>1);
+  box.append(el("p",(parallel?"拓扑层次 · ":"执行路径 · ")+layers.map(l=>l.length===1?l[0]:"并行〔"+l.join(" ∥ ")+"〕").join(" → "),"mono"));
+  if(parallel)box.append(el("small","同层没有先后依赖。实际前置以连线为准，同时运行还需资源和授权。"));
+  for(const id of plan.nodes){
+    const parents=edges.filter(e=>e.to===id).map(e=>e.from);
+    if(parents.length>1)box.append(el("small",id+" 等待 "+parents.join("、")+" 汇合"));
+  }
+  return box;
 }
 function wfCard(item){
   const elTitle=el("strong","实例 #"+item.instance+" · 原单 #"+item.job);
@@ -6291,10 +6343,13 @@ $("wfCompare").onclick=async()=>{
     const p=await wfRequest(body);
     if(serial!==wfTask)return;
     const box=$("wfComparison"),diff=p.diff||{};
-    box.append(badge(p.ok?"校验通过":"需修订",p.ok?"good":"bad"),wfIssue(p.issues),wfPath(p.plan));
+    box.append(badge(p.ok?"校验通过":"需修订",p.ok?"good":"bad"),wfIssue(p.issues),wfPath(p.plan,p.new,wfDraft.facts));
     const describe=a=>Array.isArray(a)?a.map(v=>typeof v==="object"?JSON.stringify(v):v).join("、")||"无":JSON.stringify(a??"无");
-    for(const [label,key] of [["新增","added"],["移除","removed"],["修改","changed"],["边","edges"],["顺序","order"]])
+    for(const [label,key] of [["新增","added"],["移除","removed"],["修改","changed"]])
       box.append(el("small",label+" · "+describe(diff[key])));
+    const edges=rows=>rows?.map(e=>e.from+" → "+e.to+(e.when==="always"?"":"（"+(wfWhen[e.when]||e.when)+"）")).join("、")||"无";
+    box.append(el("small","新增连线 · "+edges(diff.edges?.added)),el("small","移除连线 · "+edges(diff.edges?.removed)),
+      el("small","节点排列（不等于执行顺序） · "+(diff.order?.before?.join("、")||"空")+" 改为 "+(diff.order?.after?.join("、")||"空")));
     box.append(el("p","影响范围 · "+describe((p.affected||[]).map(i=>"工单 #"+i.job+" 的实例 #"+i.instance+"（v"+i.version+"，保持原版）"))),el("p","必需核对 · "+describe(p.required)));
     if(p.ok&&p.preview){
       wfProof={...body,op:"publish",preview:p.preview};
@@ -6801,7 +6856,8 @@ $("valPreview").onclick=async()=>{
 };
 
 function valApproval(a){
-  const status=a.revoked?"已撤销":a.ticket?"已占用":a.active?"待验证":"已失效";
+  const run=valRecord?.runs?.find(r=>r.approval===a.approval);
+  const status=a.revoked?"已撤销":run?.ended?"已使用 · 已结算":run?.status==="running"?"验证中":a.ticket?"已分配 · 待核实":a.active?"待验证":"已失效";
   const box=record(group("between",el("strong","批准 #"+a.approval+" · 原单 #"+a.job),badge(status)),
     el("p",a.reason),el("small","截止 "+format(a.until)+" · 限时 "+a.timeout_secs+" 秒 · 验证号 "+(a.ticket||"待分配")),
     valDetails("原单、模板和执行范围",a));
@@ -6842,7 +6898,7 @@ function clearDefects(){
   clearTimeout(defectTimer);
   defectLoad++;
   defectCatalog=null;
-  for(const id of ["defectFailures","defectList","defectDetail"])$(id).replaceChildren();
+  for(const id of ["fieldFailures","defectFailures","defectList","defectDetail"])$(id).replaceChildren();
   notice("defectNotice","");
 }
 async function loadDefects(){
@@ -6921,13 +6977,14 @@ function renderDefectList(){
   box.replaceChildren();
   const q=$("defectSearch").value.trim().toLowerCase(),exact=/^#?(\d+)$/.exec(q);
   const order=/^工单\s*#?(\d+)$/.exec(q);
+  renderOtherFailures(q);
   const filtered=defectCatalog.rows.filter(d=>{
     const f=d.original;
     if(order)return f.job===Number(order[1]);
     return exact?d.id===Number(exact[1]):[f.symptom,f.cause,f.guard,f.failed_plan,"工单 #"+f.job,"缺陷 #"+d.id].some(v=>v.toLowerCase().includes(q));
   });
   const d=filtered.find(r=>r.id===defectFocus)||filtered.at(-1);
-  if(!d){box.append(el("p","没有符合条件的缺陷记录。"));return}
+  if(!d){box.append(el("p","没有符合条件的受控验证缺陷。宿主和集成故障请查上方独立记录。"));return}
   defectFocus=d.id;
   for(const item of filtered.slice().reverse()){
     const b=viewButton("缺陷 #"+item.id+" · "+item.original.symptom,()=>{defectFocus=item.id;renderDefectList()});
@@ -7235,13 +7292,103 @@ async function extraSuggest(checks){
   }catch(e){if(gen===extraGeneration)notice("extraIssue",e.message)}
 }
 
+function fieldReports(){
+  return (state?.team?.portfolio?.rows||[]).flatMap(r=>r.supplements||[]);
+}
+function incidentReferences(){
+  const records=fieldReports().filter(n=>n.symptom).map(n=>({...n,source:"宿主实测"}));
+  for(const r of state?.team?.integration||[])if(r.issue)records.push({source:"批量集成",group:r.issue,
+    title:"集成故障 "+r.id.slice(0,12),symptom:"最小复现组合 "+r.diagnosis.map(g=>g.join(" + ")).join("、"),
+    related:r.affected,check:"候选 "+r.tip+" · 固定套件 "+r.suite});
+  return records;
+}
+function referenceCard(n){
+  const card=group("fragment stack tight",el("strong",n.source+" · 工单 #"+n.group+" · "+n.title),el("p",n.symptom),el("small","核查依据 · "+n.check));
+  const actions=toolsRow();
+  for(const id of [n.group,...n.related]){
+    const job=state.items.find(j=>j.id===id);
+    if(job)actions.append(viewButton((id===n.group?"查看原单":"关联工单")+" #"+id,()=>jumpToOrder(job)));
+  }
+  card.append(actions);return card;
+}
+function linkedEvidence(item){
+ const refs=incidentReferences().filter(n=>n.group===item.group||n.related.includes(item.group));
+ const buttons=toolsRow();
+ for(const n of refs){
+   const b=viewButton(n.source+" #"+n.group+" · "+n.title,()=>defectForJob(n.group));
+   b.dataset.incident=n.group;buttons.append(b);
+ }
+ for(const r of state.team?.integration||[]){
+  const prs=r.batch.changes.filter(c=>c.jobs.includes(item.id));
+  if(prs.length||r.issue===item.id)buttons.append(viewButton("本地候选 "+r.tip.slice(0,12),()=>jumpBatch(r.id)));
+ }
+ return buttons;
+}
+function jumpBatch(id){
+ $("batchSearch").value=id;
+ page("validation");renderBatches(state.team?.integration);
+ $("batchTitle").scrollIntoView({block:"start"});
+}
+function evidenceMatches(q,job,label){
+ const exact=/^(?:工单\s*)?#?(\d+)$/.exec(q);
+ return exact?job===Number(exact[1]):("工单 #"+job+" "+label).toLowerCase().includes(q);
+}
+function renderOtherFailures(q){
+ const rows=incidentReferences().filter(n=>evidenceMatches(q,n.group,[n.title,n.symptom,n.check,n.source].join(" "))||
+ n.related.some(j=>evidenceMatches(q,j,"")));
+ const panel=$("fieldFailures");
+ panel.replaceChildren(el("h3","宿主与集成故障 · "+rows.length),
+ el("small","按审核过的版本清单或已登记批次回查。与受控测试反例分列，不产生验证凭据或重开工单。"),...rows.map(referenceCard));
+}
+function matchBatch(r,q){
+ if(!q)return true;
+ const pr=/^(?:本地\s*)?pr\s*#?(\d+)$/.exec(q);
+ const issue=/^故障\s*#?(\d+)$/.exec(q);
+ if(pr)return r.batch.changes.some(c=>c.pr===Number(pr[1]));
+ if(issue)return r.issue===Number(issue[1]);
+ if(/^(?:工单\s*)?#?\d+$/.test(q))return [r.issue,...r.batch.changes.flatMap(c=>c.jobs)].filter(Boolean).some(id=>evidenceMatches(q,id,""));
+ return [r.id,r.tip,r.suite,r.reason,r.batch.base,...r.batch.changes.map(c=>c.head),r.issue?"故障":"通过"].join(" ").toLowerCase().includes(q);
+}
+$("batchSearch").oninput=()=>renderBatches(state.team?.integration);
+let searchSerial=0;
+function forgetEvidenceResults(){
+ searchSerial++;$("proofResults").replaceChildren();
+}
+$("proofFind").onclick=async()=>{
+ forgetEvidenceResults();
+ const seq=searchSerial,q=$("proofQuery").value.trim().toLowerCase(),source=$("proofKind").value,out=$("proofResults");
+ const rev=state.team?.version;
+ const rows=[];
+ try{
+  if(source==="batch"){
+   for(const r of state.team.integration||[])if(matchBatch(r,q))rows.push(viewButton("本地批次 "+r.id.slice(0,12)+" · "+(r.issue?"故障 #"+r.issue:"通过"),()=>jumpBatch(r.id)));
+  }else if(source==="defect"){
+   const cat=await filterRequest("defect_query",{op:"catalog"});
+   if(cat.revision!==rev)throw Error("原件已变化，请重新查询。");
+   for(const d of cat.rows)if(evidenceMatches(q,d.original.job,"缺陷 #"+d.id+" "+d.original.symptom+" "+d.original.guard))
+     rows.push(viewButton("缺陷 #"+d.id+" · 工单 #"+d.original.job,()=>defectForJob(d.original.job)));
+   for(const n of incidentReferences())if(evidenceMatches(q,n.group,n.title+" "+n.symptom+" "+n.check))rows.push(referenceCard(n));
+  }else{
+   const cat=await valRead({op:"catalog"});
+   if(cat.revision!==rev)throw Error("原件已变化，请重新查询。");
+   for(const r of cat.runs)if(evidenceMatches(q,r.job,"验证 #"+r.id+" "+r.commit+" "+r.status))
+     rows.push(viewButton("验证 #"+r.id+" · 工单 #"+r.job+" · "+r.status,()=>{$("valJob").value=String(r.job);page("validation")}));
+  }
+  if(seq!==searchSerial||rev!==state.team?.version||$("finder").hidden)return;
+  out.replaceChildren(el("small","匹配 "+rows.length+" 项 · 当前版本 "+rev),...rows);
+ }catch(e){if(seq===searchSerial)out.replaceChildren(el("p",e.message,"notice warn"))}
+};
+$("proofQuery").oninput=$("proofKind").onchange=forgetEvidenceResults;
 function renderBatches(rows) {
+  const q=$("batchSearch").value.trim().toLowerCase();
+  $("batchState").textContent="本地验证报告 "+(rows?.length||0)+" 份"+(rows?.length?" · 最近收件 "+format(rows[0].at):"")+"。仅凭回执无法确认外部监听器仍在线。";
+  rows=rows?.filter(r=>matchBatch(r,q));
   const list=$("batchList");
   list.replaceChildren();
-  if(!rows?.length){list.append(el("p","还没有集成记录。"));return}
+  if(!rows?.length){list.append(el("p","没有匹配的本地集成记录。"));return}
   for(const r of rows){
     const box=group("stack tight",el("h4","批次 "+r.id.slice(0,12)+" · "+(r.issue?"失败后重试通过":"全部通过")));
-    box.append(el("p","已通过 PR "+(r.passed.join("、")||"无")+" · 等待调整 "+(r.excluded.join("、")||"无")+" · 实测 "+r.probes+" 次"));
+    box.append(el("p","已通过本地 PR "+(r.passed.join("、")||"无")+" · 等待调整 "+(r.excluded.join("、")||"无")+" · 实测 "+r.probes+" 次"));
     const link=id=>viewButton("工单 #"+id,()=>jumpToOrder(state.items.find(j=>j.id===id)));
     if(r.issue){
       box.append(group("row",el("strong","故障跟踪"),link(r.issue)));
@@ -7271,6 +7418,7 @@ $("batchRecord").onclick=()=>{
   }catch{notice("batchError","请粘贴本工程完整的本地 JSON 报告，并核对关联工单。")}
 };
 function renderTeam() {
+  forgetEvidenceResults();
   renderBatches(state.team?.integration);
   if(!state.team)clearDefects();
   else if(!$("defects").hidden&&defectCatalog?.revision!==state.team.version)loadDefects();

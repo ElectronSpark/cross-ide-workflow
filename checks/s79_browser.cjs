@@ -18,6 +18,23 @@ const scenarios={
     assert.match(await ui('#batchList').innerText(),/故障跟踪/);
     await ui('#batchList button').filter({hasText:'工单 #6'}).first().click();
     await ui('#workDetail').getByText(/故障 #6/).first().waitFor();
+    await ui('#workDetail [data-incident="6"]').first().click();
+    await ui('#fieldFailures').getByText(/批量集成 · 工单 #6/).waitFor();
+    await ui('[data-page=finder]').click();
+    await ui('#proofFilters summary').click();
+    await ui('#proofQuery').fill('故障 #6');
+    await ui('#proofFind').click();
+    await ui('#proofResults button').first().click();
+    assert.equal(await ui('#batchSearch').inputValue(),id);
+    assert.match(await ui('#batchList').innerText(),/本地 PR/);
+    await ui('[data-page=ops]').click();
+    await ui('#recoverHelp summary').click();
+    assert.match(await ui('#recoverHelp').innerText(),/核验回执/);
+    await ui('[data-page=work]').click();
+    await ui('[data-op=new]:visible').first().click();
+    await ui('#registrationOnly').waitFor();
+    assert.equal(await ui('#grant').count(),0);
+    await ui('#cancel').click();
   },
   race: async({page,ui})=>{
     await ui('[data-page=validation]').waitFor();

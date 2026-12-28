@@ -1,0 +1,91 @@
+[
+  {
+    "plan": "S79G",
+    "group": 77,
+    "sha": "ee1c1bfa574a8fcc58acb374d48c6fb7b5f1481645465abe48a49d5884568006",
+    "title": "调度并行受阻",
+    "symptom": "调度器串行等待独立验证，空闲执行席无法推进另一已批准目标。",
+    "check": "checks/s79_overlap.py，分别验证并行开关和原单顺序。",
+    "related": [
+      61
+    ]
+  },
+  {
+    "plan": "S79G",
+    "group": 78,
+    "sha": "193086c88ae81b0a7be4b6a80744f30cc9fa1072909807c28f4004bd563b9c0c",
+    "title": "验证处置卡",
+    "symptom": "",
+    "check": "",
+    "related": [
+      61
+    ]
+  },
+  {
+    "plan": "S79G",
+    "group": 80,
+    "sha": "292fec565f5d16afb1606db29aa2e1ed5cc001754859d0e6a8d54725a3097a30",
+    "title": "三阶段操作审计",
+    "symptom": "",
+    "check": "",
+    "related": [
+      61
+    ]
+  },
+  {
+    "plan": "S79G",
+    "group": 81,
+    "sha": "7b84554bbc316fa28061223ccb6cde75ee148b1b9e18b546bc6e56a1c664b186",
+    "title": "验证页跨版本补读",
+    "symptom": "查询跨修订时未自动补读。",
+    "check": "checks/s79_validation_race.py，延迟首次响应并检查两种视口。",
+    "related": [
+      78
+    ]
+  },
+  {
+    "plan": "S79G",
+    "group": 82,
+    "sha": "32eabcf412e62f42c9b7060c94757332cc427b2ddae5dbac52bdb4c4207836d4",
+    "title": "验证目录回收",
+    "symptom": "相邻集成验证在清理阶段失败。仅回收归属明确的目录，复测两种视口。",
+    "check": "checks/s79_validation_ui.py，检查授权、九步验证、目录回收。",
+    "related": [
+      58,
+      81
+    ]
+  },
+  {
+    "plan": "S79G",
+    "group": 83,
+    "sha": "81ecc1eeb0d339c398330fc72bafba90b4304bd6ff254dc4e7a037f8c4633042",
+    "title": "多分支集成",
+    "symptom": "",
+    "check": "",
+    "related": [
+      61
+    ]
+  },
+  {
+    "plan": "S79G",
+    "group": 87,
+    "sha": "fe2df68ada67eec60a6d724e1055f28924ba0e5688f9fbb1910b1c8ab0855467",
+    "title": "首末证据绑定",
+    "symptom": "宿主全量测试发现首观察的基线对象可被替换。四分支试合并通过，本项不改写该结果。",
+    "check": "batch::tests::binds_every_attempt，原失败用例和相邻回归均通过。",
+    "related": [
+      83
+    ]
+  },
+  {
+    "plan": "S79G",
+    "group": 88,
+    "sha": "7bb0751944f74cd45b8183dabeb7f3a9b79d934ee673fc50523d75dfecc5b01b",
+    "title": "工作台实操反馈",
+    "symptom": "并行显示、原单回链、清单增量、统计口径、集成检索和恢复指引。",
+    "check": "checks/s79_editor_ui.cjs、checks/smoke.py 与正式 Web 复验。",
+    "related": [
+      87
+    ]
+  }
+]

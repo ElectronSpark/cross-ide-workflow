@@ -109,7 +109,7 @@ async function create(page, inspect, first, parts) {
   const count = await page.locator('#detailCount').innerText();
   assert(count.includes('预计 ' + unique.length + ' 项') && count.includes('合并'));
   await inspect(first - 1);
-  await page.locator('#grant').check();
+  await page.locator('#registrationOnly').waitFor();
   await submit(page, 'new');
   const total = first - 1 + unique.length;
   await page.locator('#workList button').nth(total - 1).waitFor();

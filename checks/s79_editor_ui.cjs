@@ -37,6 +37,9 @@ module.exports=async({ui,page,submit})=>{
   await go('Cancel');
   await go('Parallel');
   const initial=await body();
+  assert.notEqual(initial.nodes.find(n=>n.id==='verify').label,initial.nodes.find(n=>n.id==='second').label);
+  await compare(true);
+  assert.match(await ui('#wfComparison').innerText(),/预演事实/);
   await node('verify').dragTo(node('second'));
   let moved=await body();
   assert.notDeepEqual(moved.nodes,initial.nodes);
@@ -45,6 +48,10 @@ module.exports=async({ui,page,submit})=>{
   assert.deepEqual(await body(),initial);
   await ui('#wfFact-requires_review').selectOption('true');
   assert((await compare(true)).plan.nodes.includes('second'));
+  const preview=await ui('#wfComparison').innerText();
+  assert.match(preview,/并行〔(verify ∥ second|second ∥ verify)〕/);
+  assert.match(preview,/join 等待/);
+  assert.doesNotMatch(preview,/verify → second|second → verify|"before"|"from"/);
   await node('join').click();
   await go('Remove');
   await compare(false);

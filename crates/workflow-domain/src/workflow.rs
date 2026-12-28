@@ -166,6 +166,7 @@ pub fn parallel_example() -> WorkflowDefinition {
     d.name = "并行核对".into();
     d.nodes[2] = node("parallel", "gate");
     d.nodes.insert(4, node("verify", "second"));
+    d.nodes[4].label = "第二路独验绑定核对".into();
     d.edges.splice(
         2..4,
         [

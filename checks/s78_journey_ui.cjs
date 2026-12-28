@@ -159,7 +159,7 @@ async function journey(browser, origin, call, work) {
   await click('#work [data-op="new"]');
   await ui('#title').fill('两项合成验收');
   await ui('#detail').fill('- S7-A1\n- S7-A2');
-  await ui('#grant').check();
+  await ui('#registrationOnly').waitFor();
   await fit(360);
   await submit('new', true);
   const original = await quiet();
