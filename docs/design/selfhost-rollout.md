@@ -1,5 +1,21 @@
 # 自托管升级与受控试运行
 
+## 5.54.0 · WindowsApps 原包更新后的冷换绑
+
+只适用于本工程 17836 端口的 selfhost，且原文件已经消失。先停协调器，检查授权、占用、未决、原操作和费用，按下节安全停止，核实宿主与监听均已退出、最新快照和独立冷备可用。原配置、初始摘要与最近有效摘要要分别保留。确认安装来自本机原包族 `OpenAI.Codex_…_x64__2p2nqsd0c76g0`，人工核准更高四段版本及 SHA-256。禁止用 PATH 兜底或直接编辑配置。
+
+~~~text
+workflow status DIR
+workflow rebind-codex DIR ROOT BASELINE HEAD CURRENT_SHA256 NEW_EXE NEW_SHA256
+workflow status DIR
+~~~
+
+ROOT 是已知工程根绝对路径，BASELINE 是建库提交，HEAD 是上次离线 status 的 head，CURRENT_SHA256 是核对过的有效 codex_digest。NEW_EXE 必须为原包族在 WindowsApps 下的绝对路径。宿主持原库独占锁，核验原账、执行席、在途与有效余额，校验程序摘要后提交一笔变更。水位和协作版本各增加一，记录位于 office/codex_rebind_v1。原配置与绑定、凭据、历史、停令、通道和 Sprint 不动。冷开后核对 status 的 codex、codex_digest 及 team.gateway.codex_binding_sha256，再按原单核准。摘要仅说明绑定内容，实际启动前仍核验程序文件。
+
+提交结果不明先离线核对最新水位和绑定，不补写。若需恢复初始绑定，在同样的冷停条件下执行 `workflow revert-codex DIR ROOT BASELINE HEAD CURRENT_SHA256 ORIGINAL_SHA256`，另记一笔。原安装缺失时仍须停派。首次换绑后旧读者不能再打开新账，撤销也不允许回退账本或旧版写入。
+
+隔离测试显式给定已核对的 KM_TEST_CODEX_PATH 和 KM_TEST_CODEX_SHA256，在新的仓外 Cargo 目标目录执行 `cargo test --offline -p workflow-host --lib codex_rebind -- --include-ignored`。仅在临时库使用合成旧路径和凭据，读取本机程序校验，不执行模型。
+
 ## 第一阶段 · 保全与回退准备
 
 仅操作已核对工程根目录、运行模式、端口和程序摘要的单个实例。不要给其他工程发停令。仓外分开保存旧程序、配置、正式备份和校验结果，保护同用户私有目录中的凭据。不要把运行目录放进 Git。旧版和新版都必须使用各自经过测试的独立版本目录。

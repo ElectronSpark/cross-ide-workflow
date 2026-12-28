@@ -103,11 +103,16 @@ pub(super) fn launch(home: &Path, cfg: &Config, req: &Request) -> R<u32> {
     save(&dir.join("input.json"), &input)?;
     let mut c = Command::new(std::env::current_exe().map_err(err)?);
     hidden(&mut c);
-    let mut child = c
-        .arg("agent")
+    let original = Config::load(home)?;
+    let rebound = original.codex != cfg.codex || original.codex_digest != cfg.codex_digest;
+    c.arg("agent")
         .arg(home)
         .arg(req.run.to_string())
-        .arg(fingerprint(cfg, &input)?)
+        .arg(fingerprint(cfg, &input)?);
+    if rebound {
+        c.arg(&cfg.codex).arg(&cfg.codex_digest);
+    }
+    let mut child = c
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -121,8 +126,11 @@ pub(super) fn launch(home: &Path, cfg: &Config, req: &Request) -> R<u32> {
     });
     Ok(pid)
 }
-pub(super) fn agent(home: &Path, run: u64, expected: &str) -> R<()> {
-    let cfg = Config::load(home)?;
+pub(super) fn agent(home: &Path, run: u64, expected: &str, binding: &[String]) -> R<()> {
+    let mut cfg = Config::load(home)?;
+    if let [path, digest] = binding {
+        codex_rebind::apply(&mut cfg, Path::new(path), digest)?;
+    }
     let dir = home.join("runs").join(run.to_string());
     regular_root(&dir)?;
     let input = fs::read(dir.join("input.json")).map_err(err)?;

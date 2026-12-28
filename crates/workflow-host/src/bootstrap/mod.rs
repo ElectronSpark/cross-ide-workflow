@@ -15,6 +15,7 @@ mod agents;
 mod antigravity;
 mod batches;
 mod codex;
+mod codex_rebind;
 mod command_center;
 mod deepseek;
 mod defects;
@@ -46,7 +47,7 @@ pub fn controller_digest(team_command: bool, bytes: &[u8]) -> Result<String, Str
 }
 
 const PROJECT: &str = "workflow-35";
-const BUILD: &str = "5.53.0";
+const BUILD: &str = "5.54.0";
 const REPLAY_DISPUTE_REASON: &str = "重测摘要不一致，暂停新领取";
 const REPLAY_DISPUTE_ACTION: &str = "保留原回报和两份报告，先核对差异，禁止重复派发";
 const ORDER_FLOOR: &[u8] = b"1+order";
@@ -292,6 +293,9 @@ fn reader_features(tx: &dyn Tx, trust: bool, delivery: bool, stages: bool) -> Re
         }
         features.push("cost-pending-v1");
     }
+    if tx.get("office", codex_rebind::KEY)?.is_some() {
+        features.push("codex-rebind-v1");
+    }
     Ok(if features.is_empty() {
         Value::Null
     } else {
@@ -366,6 +370,9 @@ impl Office {
             )?;
         }
         sprint::refresh(tx, self, now())?;
+        self.write_revision(tx)
+    }
+    fn write_revision(&mut self, tx: &mut dyn Tx) -> Result<(), Error> {
         self.revision = self
             .revision
             .checked_add(1)
@@ -611,7 +618,12 @@ pub fn run(a: Vec<String>) -> R<()> {
     }
     match a[0].as_str() {
         "trust-validation" if a.len() == 3 => validation::prepare(home, &a[2]),
-        "agent" if a.len() == 4 => codex::agent(home, a[2].parse().map_err(err)?, &a[3]),
+        "agent" if matches!(a.len(), 4 | 6) => {
+            codex::agent(home, a[2].parse().map_err(err)?, &a[3], &a[4..])
+        }
+        "rebind-codex" | "revert-codex" => {
+            codex_rebind::change(home, &a[2..], a[0] == "revert-codex")
+        }
         "init" if a.len() == 7 => {
             init(home, &a[2], &a[3], &a[4], a[5].parse().map_err(err)?, &a[6])
         }
@@ -634,9 +646,10 @@ pub fn run(a: Vec<String>) -> R<()> {
         "status" => {
             let db = open(home)?;
             let s = Office::snapshot(&db)?;
+            let cfg = codex_rebind::effective(home, &db)?;
             println!(
                 "{}",
-                json!({"head":db.head().map_err(err)?.revision,"paused":s.paused,"tasks":s.items.len(),"backlog":s.backlog.len(),"build":BUILD})
+                json!({"head":db.head().map_err(err)?.revision,"paused":s.paused,"tasks":s.items.len(),"backlog":s.backlog.len(),"build":BUILD,"codex":cfg.codex,"codex_digest":cfg.codex_digest})
             );
             Ok(())
         }
@@ -657,8 +670,9 @@ pub fn run(a: Vec<String>) -> R<()> {
             }
         }
         "serve" => {
-            let cfg = Config::load(home)?;
-            let again = web::serve(home, cfg, open(home)?)?;
+            let db = open(home)?;
+            let cfg = codex_rebind::effective(home, &db)?;
+            let again = web::serve(home, cfg, db)?;
             if again {
                 std::process::exit(75)
             }
