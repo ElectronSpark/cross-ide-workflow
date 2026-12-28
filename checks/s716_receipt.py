@@ -119,8 +119,8 @@ def checkpoint_drift(p, batch, repo, root, accepted, denied):
     preserved = pr_receipt.wire(dict(initial, receipts=updated))
 
     for operation in ('confirm', 'sweep'):
-        directory = root / f'drift-{operation}'
-        directory.mkdir()
+        directory = root / f'drift-{operation}' / 'receipts'
+        directory.mkdir(parents=True)
         checkpoint = directory / pr_receipt.CHECKPOINT
         lock = directory / pr_receipt.LOCK
         checkpoint.write_bytes(pr_receipt.wire(initial))
@@ -215,6 +215,24 @@ def exercise(p, engine, root):
     assert p.p.pid != process_a.pid and p.token != token_a
     after_restart = status(p, batch)
     assert after_restart[1:] == ledger[1:] and projections(p, batch)[key] == row
+    pending = {path.name: path.read_bytes() for path in directory.iterdir()}
+    retained = directory.with_name('retained-local-receipts')
+    directory.rename(retained)
+    directory.mkdir()
+    diverted = request(p, 'observe_pr', binding=key, event=dict(opened, delivery=809))
+    try:
+        pr_receipt.confirm(directory, instance, diverted, query=query, send=no_send)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('empty replacement receipt directory admitted another delivery')
+    assert list(directory.iterdir()) == []
+    assert {path.name: path.read_bytes() for path in retained.iterdir()} == pending
+    assert confirmed_queries == [] and wire_sends == [original]
+    expected_receipt(p, diverted, found=False, accepted=None)
+    assert status(p, batch) == after_restart
+    directory.rmdir()
+    retained.rename(directory)
     assert pr_receipt.confirm(directory, instance, original, query=query, send=no_send) == 'confirmed'
     assert wire_sends == [original] and confirmed_queries == [original]
     assert status(p, batch) == after_restart
@@ -265,7 +283,7 @@ def exercise(p, engine, root):
     expected_receipt(p, unseen, found=False, accepted=None)
     assert status(p, batch) == before_rejection and before_rejection[1] == baseline[1]
     local_record = (directory / 'pr-receipts.json').read_text(encoding='utf8')
-    assert (directory / 'pr-receipts.lock').read_bytes() == b'1'
+    assert (directory / 'pr-receipts.lock').read_bytes() == b'2'
     checkpoint = json.loads(local_record)
     assert set(checkpoint) == {'version', 'instance_sha256', 'receipts'}
     assert checkpoint['version'] == 1 and checkpoint['instance_sha256'] == sha256(instance.encode()).hexdigest()
@@ -379,6 +397,7 @@ def main():
     print('S7.16d 通过 · 批量查效冷重开保留终态，不新增投递')
     print('S7.16e 通过 · 首次原信封复核拒绝串回的 200 和 409，无重发')
     print('S7.16l 通过 · 查效期间检查点漂移拒写，保留原件并停止查效，无重发')
+    print('S7.16n 通过 · 收件目录换位拒绝重发，原址恢复只查原件')
 
     return 0
 

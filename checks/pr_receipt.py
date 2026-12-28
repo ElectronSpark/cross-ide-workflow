@@ -178,7 +178,7 @@ def load(path, lock, instance_sha256, *, initialize=True):
     if initialize and marker == b'' and not exists:
         require(all(item.name == LOCK for item in path.parent.iterdir()), 'use an empty PR checkpoint directory')
         return dict(version=1, instance_sha256=instance_sha256, receipts={})
-    require(marker == b'1' and exists, 'the original PR checkpoint is missing or incomplete')
+    require(marker in (b'1', b'2') and exists, 'the original PR checkpoint is missing or incomplete')
     data = read_json(path)
     require(shape(data, {'version', 'instance_sha256', 'receipts'}) and type(data['version']) is int
             and data['version'] == 1 and digest(data['instance_sha256'], 64)
@@ -210,11 +210,96 @@ def _check_lock(path, lock):
         raise ReceiptConflict('original PR checkpoint lock changed')
 
 
-def _read_locked(path, lock, instance_sha256, *, initialize=False):
+def _intent_path(root, fingerprint):
+    return root.parent / f'.pr-{fingerprint}.intent'
+
+
+def _directory_binding(root):
+    workspace(root.parent)
+    workspace(root)
+    for path in (root, *root.parents):
+        require(not os.path.lexists(path / '.git')
+                and not all(os.path.lexists(path / entry) for entry in ('HEAD', 'objects', 'refs')),
+                'PR checkpoint must be outside Git directories')
+    directory = root.stat()
+    parent = root.parent.stat()
+    require(directory.st_ino != 0 and parent.st_ino != 0, 'PR directory identity unavailable')
+    return (parent.st_dev, parent.st_ino), (directory.st_dev, directory.st_ino)
+
+
+def _intent_bytes(path, lock, fingerprint, directories, marker):
+    held = os.fstat(lock.fileno())
+    require(held.st_ino != 0, 'PR lock identity unavailable')
+    binding = dict(version=1, marker=marker.decode('ascii'), instance_sha256=fingerprint,
+                   directory=path.parent.name, physical=directories, lock=(held.st_dev, held.st_ino))
+    return sha256(wire(binding)).hexdigest().encode('ascii')
+
+
+def _guard(path, lock, fingerprint, marker):
+    intent = _intent_path(path.parent, fingerprint)
+    directories = _directory_binding(path.parent)
+    if not physical(intent, stat.S_ISREG, optional=True):
+        raise ReceiptConflict('original PR checkpoint intent is missing')
+    before = intent.lstat()
+    with intent.open('rb') as stream:
+        held = os.fstat(stream.fileno())
+        recorded = stream.read(65)
+    physical(intent, stat.S_ISREG)
+    after = intent.lstat()
+    if (not held.st_ino or not os.path.samestat(before, held)
+            or not os.path.samestat(held, after)):
+        raise ReceiptConflict('original PR checkpoint intent file changed')
+    _check_lock(path, lock)
+    if (_directory_binding(path.parent) != directories
+            or recorded != _intent_bytes(path, lock, fingerprint, directories, marker)):
+        raise ReceiptConflict('original PR checkpoint intent changed')
+
+
+def _persist_intent(path, lock, fingerprint, directories, marker):
+    intent = _intent_path(path.parent, fingerprint)
+    try:
+        with intent.open('xb') as stream:
+            stream.write(_intent_bytes(path, lock, fingerprint, directories, marker))
+            stream.flush()
+            os.fsync(stream.fileno())
+    except FileExistsError:
+        raise ReceiptConflict('original PR checkpoint intent already exists') from None
+    if os.name != 'nt':
+        fd = os.open(intent.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _reserve(path, lock, fingerprint, directories):
+    require(_directory_binding(path.parent) == directories, 'PR checkpoint directory changed')
+    _check_lock(path, lock)
+    lock.seek(0, os.SEEK_END)
+    require(lock.tell() == 0 and not os.path.lexists(path),
+            'original PR checkpoint appeared before reservation')
+    _persist_intent(path, lock, fingerprint, directories, b'2')
+    _guard(path, lock, fingerprint, b'2')
+    lock.seek(0, os.SEEK_END)
+    require(lock.tell() == 0 and not os.path.lexists(path), 'PR checkpoint changed before first write')
+    lock.write(b'2')
+    lock.flush()
+    os.fsync(lock.fileno())
+    _guard(path, lock, fingerprint, b'2')
+
+
+def _read_locked(path, lock, instance_sha256, *, initialize=False, guard_required=False):
     _check_lock(path, lock)
     # Invalidate buffered marker bytes before revalidating the held file.
     lock.seek(0, os.SEEK_END)
     data = load(path, lock, instance_sha256, initialize=initialize)
+    lock.seek(0)
+    marker = lock.read(2)
+    has_intent = os.path.lexists(_intent_path(path.parent, instance_sha256))
+    if marker == b'2' or (marker == b'1' and (has_intent or guard_required)):
+        _guard(path, lock, instance_sha256, marker)
+    elif has_intent:
+        raise ReceiptConflict('original PR checkpoint marker changed')
     _check_lock(path, lock)
     return data
 
@@ -298,11 +383,17 @@ def confirm(directory, instance, original, *, query, send):
     event = original['body']['event']
     delivery = f"{event['repo_id']}/{event['delivery']}"
 
-    with exclusive(root / LOCK) as lock:
+    has_checkpoint = os.path.lexists(path)
+    if not has_checkpoint and os.path.lexists(_intent_path(root, instance_sha256)):
+        raise ReceiptConflict('original PR checkpoint is missing')
+    directories = _directory_binding(root) if not has_checkpoint else None
+    with exclusive(root / LOCK, existing=has_checkpoint) as lock:
         data = _read_locked(path, lock, instance_sha256, initialize=True)
 
+        guard_required = os.path.lexists(_intent_path(root, instance_sha256))
+
         def read():
-            return _read_locked(path, lock, instance_sha256)
+            return _read_locked(path, lock, instance_sha256, guard_required=guard_required)
 
         rows = data['receipts']
         row = rows.get(delivery)
@@ -315,13 +406,15 @@ def confirm(directory, instance, original, *, query, send):
             rows[delivery] = row
             reserve_terminal_space(data, sum(entry['state'] == 'pending' for entry in rows.values()))
             if first:
-                # Mark only after validation: the nonempty marker fails closed
-                # if the process stops before the first checkpoint is durable.
+                require(directories is not None, 'original PR checkpoint disappeared')
+                _reserve(path, lock, instance_sha256, directories)
+                guard_required = True
+            else:
                 lock.seek(0)
-                lock.write(b'1')
-                lock.flush()
-                os.fsync(lock.fileno())
+                require(lock.read(2) == b'2', 'historical PR checkpoint cannot send new observations')
+                _guard(path, lock, instance_sha256, b'2')
             atomic_json(path, data)
+            _require_unchanged(read, data)
             status, response = invoke(send, json.loads(encoded))
             _require_unchanged(read, data)
             sent_result = sent(status, response, original['body'])
@@ -332,6 +425,13 @@ def confirm(directory, instance, original, *, query, send):
                 raise ReceiptConflict('delivery differs from the original checkpoint')
             if row['state'] == 'pending':
                 reserve_terminal_space(data, 1)
+            lock.seek(0)
+            if lock.read(2) == b'1' and not os.path.lexists(_intent_path(root, instance_sha256)):
+                directories = _directory_binding(root)
+                _require_unchanged(read, data)
+                _persist_intent(path, lock, instance_sha256, directories, b'1')
+                guard_required = True
+                _require_unchanged(read, data)
         status, response = invoke(query, dict(area='receipt_query', body=json.loads(encoded)))
         _require_unchanged(read, data)
         result = queried(status, response, request)
@@ -354,8 +454,13 @@ def _checkpoint_reader(directory, instance):
     fingerprint = sha256(instance.encode('ascii')).hexdigest()
     require(physical(root / LOCK, stat.S_ISREG, optional=True), 'no original PR checkpoint')
     with exclusive(root / LOCK, existing=True) as lock:
+        guard_required = os.path.lexists(_intent_path(root, fingerprint))
+
         def read():
-            return _read_locked(path, lock, fingerprint)
+            nonlocal guard_required
+            data = _read_locked(path, lock, fingerprint, guard_required=guard_required)
+            guard_required = guard_required or os.path.lexists(_intent_path(root, fingerprint))
+            return data
 
         yield path, read
 

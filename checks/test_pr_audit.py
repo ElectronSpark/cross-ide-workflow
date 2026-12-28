@@ -151,7 +151,7 @@ class PrAuditTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             audit(self.directory, INSTANCE, [a, b], query=query)
         query.assert_called_once_with(dict(area='receipt_query', body=a))
-        self.assertEqual(self.contents(), dict(before, **{LOCK: b'1X'}))
+        self.assertEqual(self.contents(), dict(before, **{LOCK: b'2X'}))
 
 
 if __name__ == '__main__':

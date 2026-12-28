@@ -138,13 +138,20 @@ class ContinuitySuite(unittest.TestCase):
                 'PASS Pilot repair handoff: missing revision preserves only its PR without writes',
             ],
         })
+        if phase.name == 's716-receipt':
+            return ('初始化完成 pilot · http://127.0.0.1:55716\n'
+                    'S7.16b 通过 · 单次发送、断线后原回执查效与冷重开，无派发\n'
+                    'S7.16d 通过 · 批量查效冷重开保留终态，不新增投递\n'
+                    'S7.16e 通过 · 首次原信封复核拒绝串回的 200 和 409，无重发\n'
+                    'S7.16l 通过 · 查效期间检查点漂移拒写，保留原件并停止查效，无重发\n'
+                    'S7.16n 通过 · 收件目录换位拒绝重发，原址恢复只查原件\n', '')
         if phase.name == 's716-audit':
             return ('初始化完成 pilot · http://127.0.0.1:55716\n'
                     'S7.16f 通过 · 历史回执逐条只读核对，无重发\n', '')
         if phase.name == 's716-pages':
             return ('初始化完成 pilot · http://127.0.0.1:55716\n'
                     'S7.16k 通过 · 双进程按页接续，冷启后核齐 33 条并保留末条冲突，无重发\n', '')
-        test_counts = {'batch-resume-tests': 11, 'pr-receipt-tests': 17, 'pr-process-tests': 2,
+        test_counts = {'batch-resume-tests': 11, 'pr-receipt-tests': 20, 'pr-process-tests': 2,
                        'repair-receipt-tests': 6, 'repair-handoff-tests': 9, 'pr-audit-tests': 5,
                        'pr-sweep-tests': 9, 'pr-pages-tests': 9, 'replay-relay-tests': 10}
         if phase.name in test_counts:
@@ -236,7 +243,7 @@ class ContinuitySuite(unittest.TestCase):
                 good_stdout, good_stderr = self.alter(self.current, good_stdout, good_stderr)
             if self.current.name in (*REPLAY, *REPORT):
                 return int(self.current.name == self.exit_fail), good_stdout, good_stderr
-            if self.current.test_count or self.current.name in (*REPAIR[-3:], *RECOVERY[-5:]):
+            if self.current.test_count or self.current.name in (*REPAIR[-3:], *RECOVERY[-6:]):
                 return 0, good_stdout, good_stderr
             return 0, good_stdout + PRIVATE + '\n', good_stderr + PRIVATE + '\n'
 
@@ -599,7 +606,7 @@ class ContinuitySuite(unittest.TestCase):
 
     def test_legacy_unittest_groups_require_complete_clean_output(self):
         groups = {
-            'batch-resume-tests': 11, 'pr-receipt-tests': 17,
+            'batch-resume-tests': 11, 'pr-receipt-tests': 20,
             'pr-process-tests': 2, 'repair-receipt-tests': 6,
         }
         for suite in ('recovery', 'repair'):
@@ -643,14 +650,21 @@ class ContinuitySuite(unittest.TestCase):
     def test_recovery_requires_sweep_exact_receipt_and_checkpoint_drift_evidence(self):
         markers = ('S7.16d 通过 · 批量查效冷重开保留终态，不新增投递',
                    'S7.16e 通过 · 首次原信封复核拒绝串回的 200 和 409，无重发',
-                   'S7.16l 通过 · 查效期间检查点漂移拒写，保留原件并停止查效，无重发')
-        for change in ('omit', 'repeat'):
+                   'S7.16l 通过 · 查效期间检查点漂移拒写，保留原件并停止查效，无重发',
+                   'S7.16n 通过 · 收件目录换位拒绝重发，原址恢复只查原件')
+        for change in ('omit', 'repeat', 'reorder'):
             for marker in markers:
                 def corrupt_sweep(phase, stdout, stderr):
                     if phase.name == 's716-receipt':
                         self.assertEqual(stdout.splitlines().count(marker), 1)
-                        replacement = '' if change == 'omit' else marker + '\n' + marker + '\n'
-                        stdout = stdout.replace(marker + '\n', replacement)
+                        if change == 'reorder':
+                            startup, first, *later = stdout.splitlines(keepends=True)
+                            marked = marker + '\n'
+                            later.remove(marked)
+                            stdout = startup + marked + first + ''.join(later)
+                        else:
+                            replacement = '' if change == 'omit' else marker + '\n' + marker + '\n'
+                            stdout = stdout.replace(marker + '\n', replacement)
                     return stdout, stderr
 
                 with self.subTest(change=change, marker=marker):
@@ -667,7 +681,7 @@ class ContinuitySuite(unittest.TestCase):
     def test_recovery_rejects_receipt_and_sweep_counts_from_before_the_drift_fix(self):
         def stale_count(phase, stdout, stderr):
             if phase.name == 'pr-receipt-tests':
-                stderr = stderr.replace('Ran 17 tests', 'Ran 14 tests')
+                stderr = stderr.replace('.' * 20, '.' * 17).replace('Ran 20 tests', 'Ran 17 tests')
             if phase.name == 'pr-sweep-tests':
                 stderr = f".......\n{'-' * 70}\nRan 7 tests in 0.230s\n\nOK\n"
             return stdout, stderr

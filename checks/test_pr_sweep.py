@@ -108,9 +108,11 @@ class ReceiptSweepTests(unittest.TestCase):
         payload = original(1)
         self.seed(payload)
         pending_size = self.checkpoint.stat().st_size
-        self.checkpoint.unlink()
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.directory = root / 'capacity'
+        self.directory.mkdir()
+        self.checkpoint = self.directory / pr_receipt.CHECKPOINT
         lock = self.directory / pr_receipt.LOCK
-        lock.unlink()
         send, query = Mock(side_effect=OSError('lost reply')), Mock()
         with patch.object(pr_receipt, 'MAX_SIZE', pending_size + 1):
             with self.assertRaises(ValueError):

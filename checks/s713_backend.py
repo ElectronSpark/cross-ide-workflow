@@ -170,6 +170,11 @@ def launch(command, directory, env, timeout):
         return process.returncode, stdout.decode('utf-8', errors='replace'), stderr.decode('utf-8', errors='replace')
 
 
+def pilot_startup(line):
+    match = re.fullmatch(r'初始化完成 pilot · http://127\.0\.0\.1:([1-9][0-9]{0,4})', line)
+    return match is not None and int(match[1]) <= 65535
+
+
 @dataclass(frozen=True)
 class Phase:
     name: str
@@ -187,14 +192,18 @@ class Phase:
 
     def verified(self, stdout, stderr):
         if self.exact_markers:
-            return not stderr and stdout.replace('\r\n', '\n') == '\n'.join((*self.markers, ''))
+            stdout = stdout.replace('\r\n', '\n')
+            if self.pilot_start:
+                first, _, stdout = stdout.partition('\n')
+                if not pilot_startup(first):
+                    return False
+            return not stderr and stdout == '\n'.join((*self.markers, ''))
         lines = stdout.splitlines()
         if self.terminal_marker:
             if self.pilot_start:
                 if len(lines) != 2:
                     return False
-                start = re.fullmatch(r'初始化完成 pilot · http://127\.0\.0\.1:([1-9][0-9]{0,4})', lines[0])
-                if start is None or int(start[1]) > 65535:
+                if not pilot_startup(lines[0]):
                     return False
                 lines = lines[1:]
             return lines == [self.terminal_marker] and not stderr
@@ -359,7 +368,7 @@ def recovery_phases(checks, programs, version):
               )),
         Phase('s716-inbox', (*python, checks / RECOVERY_SCRIPTS[2], host, *inbox_args),
               inbox_inputs, markers=inbox_markers, timeout=600),
-        Phase('pr-receipt-tests', (*python, checks / RECOVERY_SCRIPTS[3]), (), test_count=17),
+        Phase('pr-receipt-tests', (*python, checks / RECOVERY_SCRIPTS[3]), (), test_count=20),
         Phase('pr-process-tests', (*python, checks / RECOVERY_SCRIPTS[4]), (), test_count=2),
         Phase('s716-receipt', (*python, checks / RECOVERY_SCRIPTS[5], host), ('host', 'batch'),
               markers=(
@@ -367,7 +376,8 @@ def recovery_phases(checks, programs, version):
                   'S7.16d 通过 · 批量查效冷重开保留终态，不新增投递',
                   'S7.16e 通过 · 首次原信封复核拒绝串回的 200 和 409，无重发',
                   'S7.16l 通过 · 查效期间检查点漂移拒写，保留原件并停止查效，无重发',
-              ), timeout=600),
+                  'S7.16n 通过 · 收件目录换位拒绝重发，原址恢复只查原件',
+              ), exact_markers=True, pilot_start=True, timeout=600),
         Phase('pr-audit-tests', (*python, checks / RECOVERY_SCRIPTS[6]), (),
               test_count=5),
         Phase('s716-audit', (*python, checks / RECOVERY_SCRIPTS[7], host, '--expected-version', version),

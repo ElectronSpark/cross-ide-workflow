@@ -102,9 +102,26 @@ class PrProcessTest(unittest.TestCase):
             pending = self.checkpoint.read_bytes()
             with self.assertRaises(pr_receipt.ReceiptBusy):
                 pr_receipt.confirm(self.directory, INSTANCE, original(), query=query, send=send)
+            sibling = self.root / 'sibling'
+            sibling.mkdir()
+            with self.assertRaises(ValueError):
+                pr_receipt.confirm(sibling, INSTANCE, original(), query=query, send=send)
+            self.assertEqual(list(sibling.iterdir()), [])
             query.assert_not_called()
             send.assert_not_called()
             self.assertEqual(self.checkpoint.read_bytes(), pending)
+
+        retained = self.directory.with_name('retained')
+        self.directory.rename(retained)
+        self.directory.mkdir()
+        with self.assertRaises(ValueError):
+            pr_receipt.confirm(self.directory, INSTANCE, original(), query=query, send=send)
+        self.assertEqual(list(self.directory.iterdir()), [])
+        self.assertEqual((retained / pr_receipt.CHECKPOINT).read_bytes(), pending)
+        query.assert_not_called()
+        send.assert_not_called()
+        self.directory.rmdir()
+        retained.rename(self.directory)
 
         query.side_effect = None
         query.return_value = reply()
@@ -119,7 +136,7 @@ class PrProcessTest(unittest.TestCase):
         with hold_child(self.root):
             self.assertTrue(self.checkpoint.is_file())
         self.checkpoint.unlink()
-        self.assertEqual((self.directory / pr_receipt.LOCK).read_bytes(), b'1')
+        self.assertEqual((self.directory / pr_receipt.LOCK).read_bytes(), b'2')
         query, send = Mock(), Mock()
         with self.assertRaises(ValueError):
             pr_receipt.confirm(self.directory, INSTANCE, original(), query=query, send=send)

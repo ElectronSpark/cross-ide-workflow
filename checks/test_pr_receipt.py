@@ -5,6 +5,7 @@ python -I -B -X utf8 checks/test_pr_receipt.py
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from contextlib import contextmanager
+from hashlib import sha256
 from http.client import IncompleteRead, RemoteDisconnected
 import json
 from pathlib import Path
@@ -18,6 +19,7 @@ from unittest.mock import Mock, patch
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pr_receipt
+from pr_audit import audit
 
 
 REQUEST = '00000000-0000-4000-8000-000000000001'
@@ -54,7 +56,8 @@ class PrReceiptTest(unittest.TestCase):
         self.query = Mock(side_effect=AssertionError('unexpected receipt query'))
 
     def fresh_case(self, label):
-        self.directory = self.directory.parent / str(label)
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.directory = root / str(label)
         self.directory.mkdir()
         self.checkpoint = self.directory / 'pr-receipts.json'
 
@@ -398,7 +401,7 @@ class PrReceiptTest(unittest.TestCase):
                 held[0].truncate(0)
                 held[0].flush()
             else:
-                lock_path.write_bytes(b'1')
+                lock_path.write_bytes(b'2')
             return reply()
 
         query = Mock(side_effect=invalidate)
@@ -407,9 +410,9 @@ class PrReceiptTest(unittest.TestCase):
         query.assert_called_once_with(dict(area='receipt_query', body=original()))
         self.assertEqual(self.checkpoint.read_bytes(), checkpoint)
         displaced = lock_path.with_name('retained-lock')
-        self.assertEqual(lock_path.read_bytes(), b'1' if displaced.exists() else b'')
+        self.assertEqual(lock_path.read_bytes(), b'2' if displaced.exists() else b'')
         if displaced.exists():
-            self.assertEqual(displaced.read_bytes(), b'1')
+            self.assertEqual(displaced.read_bytes(), b'2')
 
         with self.subTest(marker='trailing byte on the same inode'):
             self.fresh_case('lock-trailing-byte')
@@ -431,8 +434,134 @@ class PrReceiptTest(unittest.TestCase):
             query.assert_called_once_with(dict(area='receipt_query', body=original()))
             no_send.assert_not_called()
             self.assertTrue(samestat(identity, lock_path.stat()))
-            self.assertEqual(lock_path.read_bytes(), b'1X')
+            self.assertEqual(lock_path.read_bytes(), b'2X')
             self.assertEqual(self.checkpoint.read_bytes(), before)
+
+
+    def intent(self):
+        digest = sha256(INSTANCE.encode('ascii')).hexdigest()
+        return self.directory.parent / f'.pr-{digest}.intent'
+
+    def next_delivery(self):
+        message = original()
+        message['request'] = OTHER_REQUEST
+        message['body']['event']['delivery'] += 1
+        return message
+
+    def test_directory_replacement_and_sibling_cannot_restart_send(self):
+        self.assertEqual(self.confirm(), 'pending')
+        directory = self.directory
+        original_bytes = self.checkpoint.read_bytes()
+        intent = self.intent()
+        saved_intent = intent.read_bytes()
+        retained = directory.with_name('retained')
+        directory.rename(retained)
+        directory.mkdir()
+        sibling = directory.with_name('sibling')
+        sibling.mkdir()
+        send, query = Mock(), Mock()
+        for wrong in (directory, sibling):
+            with self.subTest(wrong=wrong.name), self.assertRaises(ValueError):
+                pr_receipt.confirm(wrong, INSTANCE, self.next_delivery(), query=query, send=send)
+            self.assertEqual(list(wrong.iterdir()), [])
+        query.assert_not_called()
+        send.assert_not_called()
+        self.assertEqual((retained / self.checkpoint.name).read_bytes(), original_bytes)
+        self.assertEqual(intent.read_bytes(), saved_intent)
+        directory.rmdir()
+        retained.rename(directory)
+        query.return_value = reply()
+        self.assertEqual(self.confirm(query=query, send=send), 'confirmed')
+        query.assert_called_once_with(dict(area='receipt_query', body=original()))
+        send.assert_not_called()
+
+    def test_missing_or_damaged_intent_cannot_be_recreated(self):
+        malformed = b'{"broken":true}'
+        for damage in ('missing', 'damaged'):
+            with self.subTest(damage=damage):
+                self.fresh_case(damage)
+                self.assertEqual(self.confirm(), 'pending')
+                before = self.checkpoint.read_bytes()
+                lock = self.directory / pr_receipt.LOCK
+                self.assertEqual(lock.read_bytes(), b'2')
+                intent = self.intent()
+                if damage == 'missing':
+                    intent.unlink()
+                else:
+                    intent.write_bytes(malformed)
+                query, send = Mock(), Mock()
+                for payload in (original(), self.next_delivery()):
+                    with self.assertRaises(ValueError):
+                        self.confirm(payload, query=query, send=send)
+                self.assertEqual(self.checkpoint.read_bytes(), before)
+                self.assertEqual(lock.read_bytes(), b'2')
+                if damage == 'missing':
+                    self.assertFalse(intent.exists())
+                else:
+                    self.assertEqual(intent.read_bytes(), malformed)
+                query.assert_not_called()
+                send.assert_not_called()
+
+        with self.subTest(damage='downgraded v2 lock'):
+            self.fresh_case('downgraded')
+            self.assertEqual(self.confirm(), 'pending')
+            before = self.checkpoint.read_bytes()
+            intent = self.intent().read_bytes()
+            lock = self.directory / pr_receipt.LOCK
+            lock.write_bytes(b'1')
+            query, send = Mock(), Mock()
+            for payload in (original(), self.next_delivery()):
+                with self.assertRaises(ValueError):
+                    self.confirm(payload, query=query, send=send)
+            with self.assertRaises(ValueError):
+                audit(self.directory, INSTANCE, [original()], query=query)
+            query.assert_not_called()
+            send.assert_not_called()
+            self.assertEqual(self.checkpoint.read_bytes(), before)
+            self.assertEqual(self.intent().read_bytes(), intent)
+            self.assertEqual(lock.read_bytes(), b'1')
+
+    def test_legacy_v1_pending_can_be_queried_but_cannot_send_new_delivery(self):
+        fingerprint = sha256(INSTANCE.encode('ascii')).hexdigest()
+        original_digest = sha256(pr_receipt.envelope(original())).hexdigest()
+        record = dict(version=1, instance_sha256=fingerprint, receipts={
+            '808/701': dict(request=REQUEST, envelope_sha256=original_digest, state='pending'),
+        })
+        self.checkpoint.write_bytes(pr_receipt.wire(record))
+        lock = self.directory / pr_receipt.LOCK
+        lock.write_bytes(b'1')
+        before = self.checkpoint.read_bytes()
+        read_only = Mock(return_value=reply())
+        self.assertEqual(audit(self.directory, INSTANCE, [original()], query=read_only), [
+            dict(repo_id=808, delivery=701, state='pending', conclusion='reconcile'),
+        ])
+        read_only.assert_called_once_with(dict(area='receipt_query', body=original()))
+        self.assertEqual(self.checkpoint.read_bytes(), before)
+        self.assertFalse(self.intent().exists())
+
+        send = Mock()
+        query = Mock(return_value=reply())
+        self.assertEqual(self.confirm(query=query, send=send), 'confirmed')
+        self.entry('confirmed')
+        confirmed = self.checkpoint.read_bytes()
+        intent = self.intent().read_bytes()
+        sibling = self.directory.with_name('legacy-sibling')
+        sibling.mkdir()
+        with self.assertRaises(ValueError):
+            pr_receipt.confirm(sibling, INSTANCE, original(), query=query, send=send)
+        self.assertEqual(list(sibling.iterdir()), [])
+        query.assert_called_once_with(dict(area='receipt_query', body=original()))
+
+        self.assertEqual(self.confirm(query=query, send=send), 'confirmed')
+        with self.assertRaises(ValueError):
+            self.confirm(self.next_delivery(), query=query, send=send)
+        self.assertEqual(self.checkpoint.read_bytes(), confirmed)
+        self.assertEqual(lock.read_bytes(), b'1')
+        self.assertEqual(self.intent().read_bytes(), intent)
+        self.assertEqual([call.args for call in query.call_args_list],
+                         [(dict(area='receipt_query', body=original()),)] * 2)
+        send.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()
