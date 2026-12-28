@@ -627,6 +627,12 @@ fn handle(
     if read_only {
         return Err("该凭据仅限收件计数".into());
     }
+    if cmd.area == "integration_query" {
+        if actor != 1 || !pilot {
+            return Err("仅 Pilot 主控可查询集成修订清单".into());
+        }
+        return batches::repair_plan(db, bytes);
+    }
     if cmd.area == "defect_query" {
         if actor != 1 {
             return Err("非主控岗位".into());
@@ -975,3 +981,26 @@ fn handle(
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod integration_query_tests {
+    use super::*;
+
+    #[test]
+    fn repair_plan_query_requires_the_pilot_controller() {
+        let home = tempfile::tempdir().unwrap();
+        let db = SqliteLedger::init(&home.path().join("db"), PROJECT).unwrap();
+        let body = json!({"area":"integration_query","body":{
+            "op":"repair_plan","id":"a".repeat(64),"report_sha256":"b".repeat(64),"issue":7
+        }});
+        let wire = serde_json::to_vec(&body).unwrap();
+        let before = db.head().unwrap();
+        for (actor, pilot) in [(2, true), (1, false)] {
+            assert_eq!(
+                handle(&db, actor, &wire, "isolated", pilot, false, None).unwrap_err(),
+                "仅 Pilot 主控可查询集成修订清单"
+            );
+        }
+        assert_eq!(db.head().unwrap(), before);
+    }
+}

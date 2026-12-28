@@ -1,11 +1,12 @@
 """S7.18a repair actors reconcile original envelopes on disposable Pilot hosts.
 
-python -I -B -X utf8 checks/s718_receipt.py ABS_WORKFLOW [--baseline ABS_5_47_0]
+python -I -B -X utf8 checks/s718_receipt.py ABS_WORKFLOW [--baseline ABS_5_47_0] [--expected-version X.Y.Z]
 """
 import argparse
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 from subprocess import CalledProcessError
 import sys
 import time
@@ -157,7 +158,7 @@ def baseline_case(p):
     idle(p)
 
 
-def offline_previous_reader(p, current_digest, previous, previous_digest):
+def offline_previous_reader(p, current_digest, previous, previous_digest, *, current_version):
     assert sha256(p.exe.read_bytes()).hexdigest() == current_digest
     assert sha256(previous.read_bytes()).hexdigest() == previous_digest
     active = p.path / 'ledger' / 'active'
@@ -169,14 +170,14 @@ def offline_previous_reader(p, current_digest, previous, previous_digest):
 
     before = offline(p, p.exe)
     assert active.read_bytes() == witness
-    assert before['build'] == '5.48.0'
+    assert before['build'] == current_version
     assert type(before['head']) is int and before['head'] == revision
     assert type(before['tasks']) is int and before['tasks'] == 0
     assert type(before['backlog']) is int and before['backlog'] >= 0
     assert type(before['paused']) is bool
 
     try:
-        # The previous executable only receives status for the stopped 5.48.0 ledger.
+        # The previous executable only receives status for the stopped candidate ledger.
         older = offline(p, previous)
     except CalledProcessError as exc:
         if exc.stderr and b'InvalidData' in exc.stderr and b'Busy' not in exc.stderr:
@@ -205,7 +206,7 @@ def run(exe, version, scenario, *, expected_digest=None, previous=None):
         p.action('stop')
         assert p.p.wait(15) == 0
         if previous is not None:
-            offline_previous_reader(p, digest, *previous)
+            offline_previous_reader(p, digest, *previous, current_version=version)
     assert sha256(exe.read_bytes()).hexdigest() == digest
 
 
@@ -213,9 +214,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('exe', type=Path)
     parser.add_argument('--baseline', type=Path)
+    parser.add_argument('--expected-version', default='5.48.0', metavar='X.Y.Z')
     args = parser.parse_args()
     if not __debug__ or not args.exe.is_absolute() or (args.baseline and not args.baseline.is_absolute()):
         parser.error('须启用断言并指定受信程序绝对路径')
+    if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', args.expected_version):
+        parser.error('--expected-version must be X.Y.Z')
     try:
         exe = args.exe.resolve(strict=True)
         baseline = args.baseline.resolve(strict=True) if args.baseline else None
@@ -226,14 +230,14 @@ def main():
             assert baseline != exe and baseline_digest != expected_digest
             run(baseline, '5.47.0', baseline_case, expected_digest=baseline_digest)
             previous = (baseline, baseline_digest)
-        run(exe, '5.48.0', worker_case, expected_digest=expected_digest, previous=previous)
+        run(exe, args.expected_version, worker_case, expected_digest=expected_digest, previous=previous)
         print('S7.18a 处置岗通过 · 断线原号查效，同号分岗隔离，退回后接续', flush=True)
-        run(exe, '5.48.0', reviewer_case, expected_digest=expected_digest)
+        run(exe, args.expected_version, reviewer_case, expected_digest=expected_digest)
         print('S7.18a 复验岗通过 · 断线原号查效，冷重开及换证隔离', flush=True)
         if previous is not None:
             assert sha256(previous[0].read_bytes()).hexdigest() == previous[1]
             print('S7.18a 旧版对照通过 · 5.47.0 本岗只支持按号查回执', flush=True)
-            print('S7.18a 跨版只读通过 · 5.47.0 回读已停机的 5.48.0 账本，原件与水位不变', flush=True)
+            print(f'S7.18a 跨版只读通过 · 5.47.0 回读已停机的 {args.expected_version} 账本，原件与水位不变', flush=True)
         else:
             print('S7.18a 旧版对照跳过 · 未提供受信 5.47.0 宿主', flush=True)
     except Exception as exc:

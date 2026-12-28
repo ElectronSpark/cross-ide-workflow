@@ -532,6 +532,7 @@ fn wakes_scheduler(route: &Route) -> bool {
                         | "proposal_query"
                         | "proposal"
                         | "defect_query"
+                        | "integration_query"
                         | "retrieval_query"
                         | "retrieval"
                         | "defects"
@@ -713,6 +714,14 @@ mod tests {
         assert!(wakes_scheduler(&call("ballot")));
         assert!(wakes_scheduler(&call("activate")));
         assert!(wakes_scheduler(&Route::Command(vec![])));
+    }
+
+    #[test]
+    fn reading_an_integration_repair_plan_does_not_wake_dispatch() {
+        let query = br#"{"area":"integration_query","body":{"op":"repair_plan","id":"batch","report_sha256":"digest","issue":7}}"#;
+        assert!(!wakes_scheduler(&Route::Team(None, query.to_vec())));
+        let write = br#"{"area":"integration","body":{"op":"link_repair"}}"#;
+        assert!(wakes_scheduler(&Route::Team(None, write.to_vec())));
     }
 
     #[test]

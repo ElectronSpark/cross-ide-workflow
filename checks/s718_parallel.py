@@ -1,11 +1,12 @@
 """S7.18b two incident receipts without resending an unobserved command.
 
-python -I -B -X utf8 checks/s718_parallel.py ABS_WORKFLOW_5_48_0
+python -I -B -X utf8 checks/s718_parallel.py ABS_WORKFLOW [--expected-version X.Y.Z]
 """
 import argparse
 from http.client import HTTPConnection
 import json
 from pathlib import Path
+import re
 import sys
 import time
 
@@ -170,14 +171,17 @@ def simultaneous_reviews(p):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('exe', type=Path)
+    parser.add_argument('--expected-version', default='5.48.0', metavar='X.Y.Z')
     args = parser.parse_args()
+    if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', args.expected_version):
+        parser.error('--expected-version must be X.Y.Z')
     if not __debug__ or not args.exe.is_absolute():
-        parser.error('须启用断言并指定受信 5.48.0 宿主绝对路径')
+        parser.error(f'须启用断言并指定受信 {args.expected_version} 宿主绝对路径')
     try:
         exe = args.exe.resolve(strict=True)
-        run(exe, '5.48.0', parallel)
+        run(exe, args.expected_version, parallel)
         print('S7.18b 通过 · 同岗双故障分别查效，原查无未重发，两池分步恢复，无派发', flush=True)
-        run(exe, '5.48.0', simultaneous_reviews)
+        run(exe, args.expected_version, simultaneous_reviews)
         print('S7.18b 双票通过 · 原票独立，新版本逐案复验与批量查效，无派发', flush=True)
     except Exception as exc:
         trace = exc.__traceback__

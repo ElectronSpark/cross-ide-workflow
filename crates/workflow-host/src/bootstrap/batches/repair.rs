@@ -1,13 +1,16 @@
 //! Link already imported reports as evidence on the original fault.
 use super::{Entry, REPAIR_KEY, Report, load};
-use crate::batch::is_digest;
+use crate::batch::{Change, is_digest};
 use crate::bootstrap::{Error, Office, R, Tx, now, team};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) mod plan;
+
 pub(super) type Entries<'a> = BTreeMap<String, &'a Entry>;
+const LINK_SOURCE: &str = "controller_linked_evidence";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -55,16 +58,7 @@ pub(super) fn index(entries: &[Entry]) -> Result<Entries<'_>, Error> {
     Ok(indexed)
 }
 
-fn resolve<'a>(
-    s: &Office,
-    entries: &Entries<'a>,
-    old_id: &str,
-    next_id: &str,
-    issue: u64,
-) -> R<(&'a Entry, &'a Entry)> {
-    let (Some(&old), Some(&next)) = (entries.get(old_id), entries.get(next_id)) else {
-        return Err("请先登记原批次和修订批次的报告".into());
-    };
+fn check_source(s: &Office, entries: &Entries<'_>, old: &Entry, old_id: &str, issue: u64) -> R<()> {
     let origin = format!("批量集成 · {old_id}");
     let mut source = s
         .items
@@ -72,7 +66,6 @@ fn resolve<'a>(
         .filter(|job| job.id == issue || job.origin == origin);
     if issue == 0
         || old.issue != Some(issue)
-        || next.issue.is_some()
         || !source
             .next()
             .is_some_and(|job| job.id == issue && job.group == issue && job.origin == origin)
@@ -85,16 +78,38 @@ fn resolve<'a>(
     {
         return Err("故障原号或来源不唯一，须核对原批次故障工单".into());
     }
-    if [&old.report, &next.report].into_iter().any(|report| {
-        report
-            .batch
-            .changes
-            .iter()
-            .flat_map(|change| &change.jobs)
-            .any(|id| !s.items.iter().any(|job| job.id == *id))
-    }) {
-        return Err("批次关联工单不存在".into());
+    Ok(())
+}
+
+fn check_jobs(s: &Office, report: &Report) -> R<()> {
+    for id in report.batch.changes.iter().flat_map(|change| &change.jobs) {
+        let mut matches = s.items.iter().filter(|job| job.id == *id);
+        if matches.next().is_none() {
+            return Err("批次关联工单不存在".into());
+        }
+        if matches.next().is_some() {
+            return Err("批次关联工单号不唯一".into());
+        }
     }
+    Ok(())
+}
+
+fn resolve<'a>(
+    s: &Office,
+    entries: &Entries<'a>,
+    old_id: &str,
+    next_id: &str,
+    issue: u64,
+) -> R<(&'a Entry, &'a Entry)> {
+    let (Some(&old), Some(&next)) = (entries.get(old_id), entries.get(next_id)) else {
+        return Err("请先登记原批次和修订批次的报告".into());
+    };
+    check_source(s, entries, old, old_id, issue)?;
+    if next.issue.is_some() {
+        return Err("故障原号或来源不唯一，须核对原批次故障工单".into());
+    }
+    check_jobs(s, &old.report)?;
+    check_jobs(s, &next.report)?;
     validate_repair(&old.report, &next.report)
         .map_err(|reason| format!("修订批次与原故障证据不一致（{reason}）"))?;
     let tip = next.report.tip.as_deref().ok_or("修订批次缺少最终候选")?;
@@ -123,18 +138,31 @@ pub(super) fn fingerprint(report: &Report) -> Result<String, Error> {
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
-fn project(link: &Link, old: &Report) -> Value {
-    let affected = old.affected();
-    let excluded_jobs: BTreeSet<_> = old
+fn excluded_changes(report: &Report) -> impl Iterator<Item = &Change> {
+    report
         .batch
         .changes
         .iter()
-        .filter(|change| old.excluded.contains(&change.pr))
+        .filter(|change| report.excluded.contains(&change.pr))
+}
+
+fn retry_needs<'a>(change: &'a Change, passed: &'a BTreeSet<u64>) -> impl Iterator<Item = &'a u64> {
+    change.needs.iter().filter(|&pr| !passed.contains(pr))
+}
+
+fn job_scopes(report: &Report) -> (BTreeSet<u64>, BTreeSet<u64>) {
+    let affected = report.affected();
+    let dependency_only = excluded_changes(report)
         .flat_map(|change| change.jobs.iter().copied())
         .filter(|job| !affected.contains(job))
         .collect();
+    (affected, dependency_only)
+}
+
+fn project(link: &Link, old: &Report) -> Value {
+    let (affected, dependency_only) = job_scopes(old);
     json!({"old":link.old,"next":link.next,"issue":link.issue,"reason":link.reason,"at":link.at,
-        "source":"controller_linked_evidence","affected":affected,"dependency_only":excluded_jobs})
+        "source":LINK_SOURCE,"affected":affected,"dependency_only":dependency_only})
 }
 
 fn read_links(tx: &dyn Tx) -> Result<Vec<Link>, Error> {
@@ -269,7 +297,6 @@ pub(super) fn validate_repair(old: &Report, next: &Report) -> Result<(), &'stati
         return Err("empty repair batch");
     }
 
-    let excluded: BTreeSet<_> = old.excluded.iter().copied().collect();
     let passed: BTreeSet<_> = old.passed.iter().copied().collect();
     let mut heads: BTreeSet<_> = old
         .batch
@@ -281,12 +308,7 @@ pub(super) fn validate_repair(old: &Report, next: &Report) -> Result<(), &'stati
     heads.insert(next.batch.base.as_str());
 
     let mut repaired = next.batch.changes.iter();
-    for previous in old
-        .batch
-        .changes
-        .iter()
-        .filter(|change| excluded.contains(&change.pr))
-    {
+    for previous in excluded_changes(old) {
         let current = repaired.next().ok_or("missing repair change")?;
         if previous.pr != current.pr {
             return Err("repair PR mismatch");
@@ -294,8 +316,7 @@ pub(super) fn validate_repair(old: &Report, next: &Report) -> Result<(), &'stati
         if previous.jobs != current.jobs {
             return Err("repair jobs mismatch");
         }
-        let expected_needs = previous.needs.iter().filter(|&pr| !passed.contains(pr));
-        if !expected_needs.eq(current.needs.iter()) {
+        if !retry_needs(previous, &passed).eq(current.needs.iter()) {
             return Err("repair dependencies mismatch");
         }
         if !heads.insert(current.head.as_str()) {

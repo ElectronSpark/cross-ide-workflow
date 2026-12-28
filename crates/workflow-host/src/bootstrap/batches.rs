@@ -4,6 +4,7 @@ use crate::batch::Report;
 use crate::batch::remote::{Binding, Event};
 pub(super) mod pr_inbox;
 mod repair;
+pub(super) use repair::plan::query as repair_plan;
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
