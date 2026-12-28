@@ -122,6 +122,14 @@ class FixedSuiteTests(unittest.TestCase):
             self.assertEqual(error.exception.code, 2)
         self.process.assert_not_called()
 
+    def test_baseline_without_close_race_is_blocked(self):
+        with patch.object(Path, 'is_file', autospec=True, return_value=False) as exists, \
+                self.assertRaises(SystemExit) as error:
+            suite.run_pilots(Path('host.exe'), Path('fixture.exe'))
+        exists.assert_called_once_with(Path('checks/coord_close_race.py'))
+        self.assertEqual(error.exception.code, 2)
+        self.process.assert_not_called()
+
     def test_gui_requires_node_and_working_browser_before_build(self):
         for node in (False, True):
             with self.subTest(node=node), patch.object(
@@ -176,8 +184,11 @@ class FixedSuiteTests(unittest.TestCase):
                     scripts = [cmd[len(suite.PYTHON):] if cmd[0] == sys.executable else cmd[1:] for cmd in commands]
                     self.assertIn(('checks/s4_web.py', host), scripts)
                     self.assertIn(('checks/smoke.py', host, fixture, *(['--gui'] if gui else [])), scripts)
-                    for name in ('coord_pilot', 'resident_pilot'):
-                        self.assertIn((f'checks/{name}.py', host, fixture, coordinator), scripts)
+                    self.assertEqual(scripts[2:5], [
+                        (f'checks/{name}.py', host, fixture, coordinator)
+                        for name in ('coord_pilot', 'resident_pilot', 'coord_close_race')
+                    ])
+                    self.assertEqual(sum(cmd[0] == 'checks/coord_close_race.py' for cmd in scripts), 1)
                     self.assertIn(('checks/agent_host_sessions.py', host, fixture,
                                    *(['--browser'] if gui else [])), scripts)
                     self.assertEqual(sum(cmd[0] == 'checks/agent_host_sessions.py' for cmd in scripts), 1)
@@ -189,7 +200,7 @@ class FixedSuiteTests(unittest.TestCase):
                             self.assertIn(('checks/' + name, host), scripts)
                     else:
                         api.assert_called_once_with(trial.return_value.__enter__.return_value)
-                        self.assertEqual(len(scripts), 5)
+                        self.assertEqual(len(scripts), 6)
             with self.assertRaises(InvalidInput):
                 suite.run_pilots(host, host)
             self.process.assert_not_called()

@@ -14,6 +14,38 @@ from coord_pilot import write
 from s7_native import MARKER, trial, calls, native
 
 
+def last_poll(state, d, log):
+    """Only emit lifecycle fields, never requests, free text or raw log lines."""
+    def fields(row, *keys):
+        return {key: row.get(key) for key in keys}
+
+    summary = {}
+    if state:
+        team = state['team']
+        summary.update(revision=state['revision'], audit=team['command_center']['audit']['ok'],
+                       seat=state['executor_seat']['state'],
+                       schedule=fields(state['scheduler'], 'state', 'item', 'run'),
+                       jobs=[fields(j, 'id', 'state', 'attempt', 'run') for j in state['items']],
+                       sprints=[fields(r, 'id', 'state', 'pending', 'cost_pending')
+                                for r in team['sprint']['rows']])
+    try:
+        marker = json.loads((d / 'pending').read_bytes())
+        summary['pending'] = fields(marker, 'area', 'op', 'expected')
+    except FileNotFoundError:
+        summary['pending'] = None
+    except (OSError, ValueError):
+        summary['pending'] = 'unreadable'
+    for line in reversed(log.read_bytes().splitlines()):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and ('watch' in event or event.get('op')):
+            summary['controller'] = fields(event, 'revision', 'area', 'op', 'watch')
+            break
+    return summary
+
+
 def watch(p, binary, fn, prepare=None):
     (p.work / 'release-first').touch()
     d = p.work / 'observer'
@@ -34,24 +66,30 @@ def watch(p, binary, fn, prepare=None):
     with log.open('wb') as sink:
         guard = subprocess.Popen([*args, 'supervise'], stdout=sink, stderr=sink)
 
+    state, stage = None, 'startup'
+
     def until(predicate, what, timeout=65):
+        nonlocal state, stage
+        stage = what
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             state = p.status()
-            assert not state['issue'], state['issue']
+            assert not state['issue'], f'host issue during {what}'
             if predicate(state):
                 return state
             if guard.poll() is not None:
                 raise RuntimeError(f'guard exited during {what}')
             time.sleep(.25)
-        print('stalled', [(j['id'], j['state'], j['run'], j.get('error')) for j in state['items']],
-              state['scheduler'], state['team']['planning'], state['team']['resource_center']['queue'][:2])
         raise TimeoutError(what)
 
     try:
         fn(until, d, args, log, guard)
     except Exception:
-        print(log.read_text('utf8')[-2600:])
+        try:
+            report = json.dumps(last_poll(state, d, log))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            report = 'incomplete snapshot or journal'
+        print('last poll:', stage, report, flush=True)
         raise
     finally:
         (d / 'STOP').touch()
@@ -222,16 +260,37 @@ def exhausted(p, binary):
 def pending(p, binary):
     (p.path / 'cost-missing').touch()
     def probe(until, d, args, log, guard):
+        def closed(s, count):
+            # Acceptance precedes a separate versioned Sprint close. Injecting a
+            # new ticket mid-close can leave an unconfirmed controller request.
+            rows = s['team']['sprint']['rows']
+            if (len(rows) != count or any(r['state'] != 'closed' for r in rows)
+                    or (d / 'pending').exists()):
+                return False
+            assert [r['jobs'] for r in rows] == [[i + 1] for i in range(count)]
+            records = (json.loads(f.read_bytes()) for f in d.glob('action-*.json'))
+            return sum(r['area'] == 'sprint' and r['op'] == 'close' for r in records) == count
+
         p.action('new', title='S7-A1', detail='S7-A1', routine='simple')
-        s = until(lambda s: s['items'][0]['state'] == 'done', 'loss of paid reply', 50)
+        s = until(lambda s: s['items'][0]['state'] == 'done' and closed(s, 1),
+                  'lost paid reply: first job done and Sprint 1 close archived', 50)
         assert native(s)['deepseek_used'] == 1
-        assert sum(op['event'] == 'cost_pending' for op in
-                   s['team']['command_center']['audit']['operations']) == 1
+        hold, = [op for op in s['team']['command_center']['audit']['operations']
+                 if op['event'] == 'cost_pending']
+        assert hold['job'] == 1 and hold['facts']['provider']['charge'] == 'pending'
         (p.path / 'cost-missing').unlink()
         p.action('new', title='S7-A1', detail='S7-A1 next ticket', routine='simple')
-        s = until(lambda s: s['items'][1]['state'] == 'done', 'next paid job', 32)
+        s = until(lambda s: s['items'][1]['state'] == 'done' and closed(s, 2),
+                  'next paid job done and Sprint 2 close archived', 32)
         assert native(s)['deepseek_used'] == 2 and len(calls(p)) == 5
         assert s['items'][0]['attempt'] == 2 and s['items'][1]['attempt'] == 1
+        audit = s['team']['command_center']['audit']
+        assert audit['ok'] and [op for op in audit['operations']
+                                if op['event'] == 'cost_pending'] == [hold]
+        assert [op['event'] for op in audit['operations'] if op['run'] == hold['run']] == [
+            'reserved', 'launched', 'uncertain', 'cost_pending']
+        assert [(r['cost_pending'], r['pending']) for r in s['team']['sprint']['rows']] == [
+            (1, 0), (0, 0)]
         print('PASS: pending charge retained, then one distinct paid grant on next ticket')
     watch(p, binary, probe)
 

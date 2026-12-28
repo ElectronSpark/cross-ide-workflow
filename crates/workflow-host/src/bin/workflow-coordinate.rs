@@ -248,7 +248,7 @@ fn bind(c: &client::Client, dir: &Path, s: &Value, p: &Value, id: u64) -> Result
         ));
     }
     clear(dir)?;
-    c.submit(dir,&next,&json!({"api":"team","area":"board","body":{"op":"move","id":id,"version":j["plan"]["version"],"column":"todo","brief":brief}}))
+    c.submit(dir,&next,&json!({"api":"team","area":"board","body":{"op":"move","id":id,"version":j["plan"]["version"],"column":"todo","brief":brief}}), false).map(|_| ())
 }
 
 fn run() -> Result<(), String> {
@@ -447,18 +447,27 @@ fn run() -> Result<(), String> {
         if read(Path::new(manifest), pin).is_err() {
             return Err("authorization changed".into());
         }
-        if let Err(error) = c.submit(dir, &s, &a) {
-            if resident && fs::symlink_metadata(dir.join("pending")).is_ok() {
-                continue;
-            }
-            if resident
-                && clear(dir).is_ok()
-                && c.status().is_ok_and(|now| now["revision"] != s["revision"])
-            {
+        match c.submit(dir, &s, &a, resident) {
+            Ok(client::Submission::Confirmed) => {}
+            Ok(client::Submission::StaleClose) => {
+                // The original rejection is already proven and archived.
+                // Re-enter the regular read loop even if the host goes offline.
                 monitor.sleep(dir, mode == "pilot", "changed", &s);
                 continue;
             }
-            return Err(error);
+            Err(error) => {
+                if resident && fs::symlink_metadata(dir.join("pending")).is_ok() {
+                    continue;
+                }
+                if resident
+                    && clear(dir).is_ok()
+                    && c.status().is_ok_and(|now| now["revision"] != s["revision"])
+                {
+                    monitor.sleep(dir, mode == "pilot", "changed", &s);
+                    continue;
+                }
+                return Err(error);
+            }
         }
         if a["area"] == "board" {
             bind(&c, dir, &s, &p, a["body"]["id"].as_u64().ok_or("job")?)?

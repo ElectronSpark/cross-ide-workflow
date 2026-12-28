@@ -29,6 +29,12 @@ pub struct Client {
     config: Config,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Submission {
+    Confirmed,
+    StaleClose,
+}
+
 pub fn open(home: &Path, root: &Path, mode: &str, port: u16) -> Result<Client, String> {
     if !(matches!((mode, port), ("selfhost", FORMAL_PORT))
         || mode == "pilot" && port >= 1024 && port != FORMAL_PORT)
@@ -64,7 +70,13 @@ impl Client {
         self.read_status().map(|(snapshot, _token)| snapshot)
     }
 
-    pub fn submit(&self, dir: &Path, s: &Value, action: &Value) -> Result<(), String> {
+    pub fn submit(
+        &self,
+        dir: &Path,
+        s: &Value,
+        action: &Value,
+        watch: bool,
+    ) -> Result<Submission, String> {
         plain_dir(dir)?;
         let pending = dir.join("pending");
         match fs::symlink_metadata(&pending) {
@@ -76,14 +88,14 @@ impl Client {
         let (fresh, token) = self.read_status()?;
         let version = preflight(s, &fresh, area, op, &action["body"])?;
         let request = request_id()?;
-        let payload = if let Some(area) = area {
+        let envelope = if let Some(area) = area {
             json!({"request": request, "area": area, "expected": version, "body": action["body"]})
         } else {
             let mut body = action["body"].clone();
             body["request"] = json!(request);
             body
         };
-        let payload = serde_json::to_vec(&payload).map_err(|_| "本机动作编码失败")?;
+        let payload = serde_json::to_vec(&envelope).map_err(|_| "本机动作编码失败")?;
         if payload.len() > MAX_BODY {
             return Err("本机动作内容过长".into());
         }
@@ -99,19 +111,52 @@ impl Client {
         drop(file);
         sync_dir(dir).map_err(|_| UNCONFIRMED)?;
 
-        if fs::symlink_metadata(dir.join("STOP")).is_ok() {
+        if !absent(&dir.join("STOP")) {
             return Err(UNCONFIRMED.into());
         }
-        let reply = self
-            .call(path, Some((&token, &payload)))
+        let response = self
+            .exchange(path, Some((&token, &payload)))
             .map_err(|_| UNCONFIRMED)?;
-        let confirmed = if area.is_some() {
-            reply.get("result").is_some() && reply["result"]["replay"] != true
+        let watch_close = watch && area == Some("sprint") && op == "close";
+        if watch_close {
+            if fresh["build"] != s["build"]
+                || fresh["baseline"] != s["baseline"]
+                || fresh["pid"] != s["pid"]
+            {
+                return Err(UNCONFIRMED.into());
+            }
+            if let Ok((409, rejection)) = decode_response(&response) {
+                self.archive_stale_close(dir, &fresh, &envelope, &audit, rejection)
+                    .map_err(|_| UNCONFIRMED)?;
+                return Ok(Submission::StaleClose);
+            }
+            let id = envelope["body"]["id"]
+                .as_u64()
+                .filter(|id| *id > 0)
+                .ok_or(UNCONFIRMED)?;
+            let version = envelope["body"]["version"]
+                .as_u64()
+                .and_then(|v| v.checked_add(1))
+                .ok_or(UNCONFIRMED)?;
+            let event = fresh["team"]["sprint"]["events"]
+                .as_array()
+                .ok_or(UNCONFIRMED)?
+                .len()
+                + 1;
+            let expected = json!({"ok":true, "result":{"id":id,"version":version,"event":event}});
+            if !exact_success(&response, &expected) || !can_confirm(dir, &request, &audit) {
+                return Err(UNCONFIRMED.into());
+            }
         } else {
-            reply["action"].as_str().is_some()
-        };
-        if reply["ok"] != true || !confirmed {
-            return Err(UNCONFIRMED.into());
+            let reply = decode_success(&response).map_err(|_| UNCONFIRMED)?;
+            let confirmed = if area.is_some() {
+                reply.get("result").is_some() && reply["result"]["replay"] != true
+            } else {
+                reply["action"].as_str().is_some()
+            };
+            if reply["ok"] != true || !confirmed {
+                return Err(UNCONFIRMED.into());
+            }
         }
 
         // Link the confirmed record before removing the cross-process send gate.
@@ -119,7 +164,84 @@ impl Client {
         let record = dir.join(format!("action-{request}.json"));
         fs::hard_link(&pending, record).map_err(|_| UNCONFIRMED)?;
         sync_dir(dir).map_err(|_| UNCONFIRMED)?;
+        if watch_close && !can_confirm(dir, &request, &audit) {
+            return Err(UNCONFIRMED.into());
+        }
         fs::remove_file(pending).map_err(|_| UNCONFIRMED)?;
+        Ok(Submission::Confirmed)
+    }
+
+    // Only the live POST can prove WHY a matching negative receipt exists.
+    // A restart, lost response or digest-only lookup cannot supply that proof.
+    fn archive_stale_close(
+        &self,
+        dir: &Path,
+        before: &Value,
+        envelope: &Value,
+        audit: &[u8],
+        rejection: &str,
+    ) -> Result<(), String> {
+        let (now, token) = self.read_status()?;
+        let current = preflight(&now, &now, Some("sprint"), "close", &envelope["body"])?;
+        let expected = envelope["expected"].as_u64().ok_or(UNCONFIRMED)?;
+        let request = envelope["request"].as_str().ok_or(UNCONFIRMED)?;
+        let error =
+            json!({"ok":false,"error":format!("版本冲突，当前版本 {current}，请核对最新状态")});
+        let wire_error = error.to_string();
+        if current <= expected
+            || now["revision"] != current
+            || before["revision"] != expected
+            || before["issue"] != ""
+            || now["issue"] != ""
+            || now["runtime"] != before["runtime"]
+            || now["pid"].as_u64().is_none_or(|pid| pid == 0)
+            || now["pid"] != before["pid"]
+            || now["build"].as_str().is_none_or(str::is_empty)
+            || now["build"] != before["build"]
+            || !now["baseline"].is_string()
+            || now["baseline"] != before["baseline"]
+            || now["team"]["gateway"]["epoch"] != before["team"]["gateway"]["epoch"]
+            || now["items"]
+                .as_array()
+                .is_none_or(|items| items.iter().any(|j| j["state"] == "uncertain"))
+            || envelope["body"]["id"].as_u64().is_none_or(|id| id == 0)
+            || !envelope["body"]["version"].is_u64()
+            || rejection != wire_error
+        {
+            return Err(UNCONFIRMED.into());
+        }
+        let query = json!({"area":"receipt_query","body":envelope});
+        let bytes = self.exchange(
+            "POST /api/team",
+            Some((&token, query.to_string().as_bytes())),
+        )?;
+        let receipt = json!({"ok":true,"result":{"request":request,"found":true,"accepted":false}});
+        // Compare the host's exact JSON encoding, including the complete set
+        // of fields. Duplicate, missing or ambiguous values must not qualify.
+        if !exact_success(&bytes, &receipt) {
+            return Err(UNCONFIRMED.into());
+        }
+        let intent: Value = serde_json::from_slice(audit).map_err(|_| UNCONFIRMED)?;
+        let record = json!({"audit":intent, "envelope":{"id":envelope["body"]["id"],
+            "version":envelope["body"]["version"]}, "rejection":error, "receipt":receipt});
+        let file = dir.join(format!("rejected-stale-{request}.json"));
+        let pending = dir.join("pending");
+        let check =
+            || unchanged_pending(dir, audit) && absent(&dir.join(format!("action-{request}.json")));
+        if !check() {
+            return Err(UNCONFIRMED.into());
+        }
+        let bytes = record.to_string();
+        let mut out = File::create_new(&file).map_err(|_| UNCONFIRMED)?;
+        out.write_all(bytes.as_bytes())
+            .and_then(|()| out.sync_all())
+            .and_then(|()| sync_dir(dir))
+            .map_err(|_| UNCONFIRMED)?;
+        if fs::read(&file).map_err(|_| UNCONFIRMED)? != bytes.as_bytes() || !check() {
+            return Err(UNCONFIRMED.into());
+        }
+        fs::remove_file(pending).map_err(|_| UNCONFIRMED)?;
+        sync_dir(dir).map_err(|_| UNCONFIRMED)?;
         Ok(())
     }
 
@@ -155,12 +277,12 @@ impl Client {
             "command"
         };
         let q = json!({"area":"receipt_query","body":{"request":request,"ledger":ledger,"digest":digest}});
-        let reply = self.call(
+        let reply = self.exchange(
             "POST /api/team",
             Some((&token, &serde_json::to_vec(&q).map_err(|_| UNCONFIRMED)?)),
         )?;
-        let result = &reply["result"];
-        if reply["ok"] != true || result["request"] != request || result["matched"] != true {
+        let expected = json!({"ok":true,"result":{"request":request,"matched":true}});
+        if !exact_success(&reply, &expected) || !can_confirm(dir, request, &bytes) {
             return Ok(false);
         }
         let dst = dir.join(format!("action-{request}.json"));
@@ -168,7 +290,7 @@ impl Client {
             fs::hard_link(&file, &dst).map_err(|_| UNCONFIRMED)?;
             sync_dir(dir).map_err(|_| UNCONFIRMED)?
         }
-        if fs::read(&dst).ok() != Some(bytes.clone()) || fs::read(&file).ok() != Some(bytes) {
+        if fs::read(&dst).map_err(|_| UNCONFIRMED)? != bytes || !can_confirm(dir, request, &bytes) {
             return Err(UNCONFIRMED.into());
         }
         fs::remove_file(file).map_err(|_| UNCONFIRMED)?;
@@ -193,6 +315,10 @@ impl Client {
     }
 
     fn call(&self, path: &str, post: Option<(&str, &[u8])>) -> Result<Value, String> {
+        decode_success(&self.exchange(path, post)?)
+    }
+
+    fn exchange(&self, path: &str, post: Option<(&str, &[u8])>) -> Result<Vec<u8>, String> {
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, self.config.port));
         let deadline = Instant::now() + TIMEOUT;
         let mut stream =
@@ -225,8 +351,23 @@ impl Client {
             }
             response.extend_from_slice(&chunk[..read]);
         }
-        decode_response(&response)
+        Ok(response)
     }
+}
+
+fn absent(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn unchanged_pending(dir: &Path, audit: &[u8]) -> bool {
+    let pending = dir.join("pending");
+    absent(&dir.join("STOP"))
+        && metadata(&pending).is_ok_and(|m| m.is_file() && m.len() == audit.len() as u64)
+        && fs::read(pending).is_ok_and(|bytes| bytes == audit)
+}
+
+fn can_confirm(dir: &Path, request: &str, audit: &[u8]) -> bool {
+    absent(&dir.join(format!("rejected-stale-{request}.json"))) && unchanged_pending(dir, audit)
 }
 
 fn metadata(path: &Path) -> Result<fs::Metadata, String> {
@@ -519,15 +660,31 @@ fn remaining(deadline: Instant) -> Result<Duration, String> {
         .ok_or_else(|| "本机工作台请求超时".into())
 }
 
-fn decode_response(bytes: &[u8]) -> Result<Value, String> {
+fn exact_success(bytes: &[u8], expected: &Value) -> bool {
+    let wire = expected.to_string();
+    bytes.starts_with(b"HTTP/1.1 200 OK\r\n")
+        && matches!(decode_response(bytes), Ok((200, body)) if body == wire)
+}
+
+fn decode_success(bytes: &[u8]) -> Result<Value, String> {
+    let (status, body) = decode_response(bytes)?;
+    if status != 200 {
+        return Err(INVALID.into());
+    }
+    serde_json::from_str(body).map_err(|_| INVALID.into())
+}
+
+fn decode_response(bytes: &[u8]) -> Result<(u16, &str), String> {
     let (header, body) = std::str::from_utf8(bytes)
         .ok()
         .and_then(|s| s.split_once("\r\n\r\n"))
         .ok_or(INVALID)?;
     let mut lines = header.split("\r\n");
-    if !lines.next().is_some_and(|s| s.starts_with("HTTP/1.1 200 ")) {
-        return Err(INVALID.into());
-    }
+    let status = match lines.next() {
+        Some("HTTP/1.1 409 Conflict") => 409,
+        Some(s) if s.starts_with("HTTP/1.1 200 ") => 200,
+        _ => return Err(INVALID.into()),
+    };
     let mut length = None;
     let mut json = false;
     for line in lines {
@@ -554,7 +711,7 @@ fn decode_response(bytes: &[u8]) -> Result<Value, String> {
     if !json || length != Some(body.len()) {
         return Err(INVALID.into());
     }
-    serde_json::from_str(body).map_err(|_| INVALID.into())
+    Ok((status, body))
 }
 
 #[cfg(test)]
@@ -668,6 +825,16 @@ mod tests {
     }
 
     fn respond(stream: &mut TcpStream, expected: &str, token: bool, reply: &Value) -> Value {
+        respond_with_status(stream, expected, token, "200 OK", reply)
+    }
+
+    fn respond_with_status(
+        stream: &mut TcpStream,
+        expected: &str,
+        token: bool,
+        status: &str,
+        reply: &Value,
+    ) -> Value {
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();
@@ -694,12 +861,253 @@ mod tests {
         assert_eq!(has_token, token);
         let mut incoming = vec![0; length];
         reader.read_exact(&mut incoming).unwrap();
-        let body = reply.to_string();
-        write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        let body = reply
+            .as_str()
+            .map_or_else(|| reply.to_string(), str::to_owned);
+        write!(reader.get_mut(), "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         if incoming.is_empty() {
             Value::Null
         } else {
             serde_json::from_slice(&incoming).unwrap()
+        }
+    }
+
+    #[test]
+    fn watch_close_requires_exact_success_or_live_conflict_with_matching_negative_receipt() {
+        for case in [
+            "closed",
+            "null",
+            "wrong-event",
+            "wrong-version",
+            "wrong-id",
+            "lookup",
+            "duplicate",
+            "stale",
+            "refused",
+            "paused",
+            "epoch",
+            "occupied",
+            "unsettled",
+            "missing",
+            "different",
+            "success",
+            "stop",
+            "changed-marker",
+            "non-watch",
+            "other-op",
+        ] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().to_owned();
+            let client = Client {
+                config: Config {
+                    format: 1,
+                    root: "fixture".into(),
+                    mode: "pilot".into(),
+                    port: listener.local_addr().unwrap().port(),
+                    access: "a".repeat(64),
+                },
+            };
+            let mut before = snapshot();
+            before["revision"] = json!(20);
+            before["issue"] = json!("");
+            before["pid"] = json!(1);
+            before["build"] = json!("fixture-build");
+            before["baseline"] = json!("fixture-baseline");
+            before["team"]["sprint"] = json!({"events":[{"id":1}]});
+            let mut status = before.clone();
+            status["token"] = json!("b".repeat(64));
+            let server = thread::spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                let next = || {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                stream.set_nonblocking(false).unwrap();
+                                break stream;
+                            }
+                            Err(e)
+                                if e.kind() == std::io::ErrorKind::WouldBlock
+                                    && Instant::now() < deadline =>
+                            {
+                                thread::sleep(Duration::from_millis(5))
+                            }
+                            _ => panic!("missing request for {case}"),
+                        }
+                    }
+                };
+                respond(&mut next(), "GET /api/status", false, &status);
+                let direct = match case {
+                    "closed" => Some(json!({"ok":true,"result":{"id":7,"version":4,"event":2}})),
+                    "null" => Some(json!({"ok":true,"result":null})),
+                    "wrong-event" => {
+                        Some(json!({"ok":true,"result":{"id":7,"version":4,"event":3}}))
+                    }
+                    "wrong-version" => {
+                        Some(json!({"ok":true,"result":{"id":7,"version":3,"event":2}}))
+                    }
+                    "wrong-id" => Some(json!({"ok":true,"result":{"id":8,"version":4,"event":2}})),
+                    "lookup" => {
+                        Some(json!({"ok":true,"result":{"request":"other","matched":true}}))
+                    }
+                    "duplicate" => Some(json!(
+                        r#"{"ok":false,"ok":true,"result":{"event":2,"id":7,"version":4}}"#
+                    )),
+                    _ => None,
+                };
+                if let Some(ok) = direct {
+                    let sent = respond(&mut next(), "POST /api/team", true, &ok);
+                    return sent["request"].as_str().unwrap().to_owned();
+                }
+                let error = if case == "refused" {
+                    "请求号冲突"
+                } else {
+                    "版本冲突，当前版本 22，请核对最新状态"
+                };
+                let sent = respond_with_status(
+                    &mut next(),
+                    "POST /api/team",
+                    true,
+                    "409 Conflict",
+                    &json!({"ok":false,"error":error}),
+                );
+                let request = sent["request"].as_str().unwrap();
+                if matches!(case, "non-watch" | "other-op") {
+                    return request.to_owned();
+                }
+                status["revision"] = json!(22);
+                status["team"]["version"] = json!(22);
+                match case {
+                    "paused" => status["paused"] = json!(true),
+                    "epoch" => status["team"]["gateway"]["epoch"] = json!("new-epoch"),
+                    "occupied" => status["team"]["gateway"]["codex"]["pending"] = json!(9),
+                    "unsettled" => status["items"][0]["state"] = json!("uncertain"),
+                    _ => {}
+                }
+                respond(&mut next(), "GET /api/status", false, &status);
+                if matches!(
+                    case,
+                    "refused" | "paused" | "epoch" | "occupied" | "unsettled"
+                ) {
+                    return request.to_owned();
+                }
+                let mut response =
+                    json!({"ok":true,"result":{"request":request,"found":true,"accepted":false}});
+                match case {
+                    "missing" => response["result"]["found"] = json!(false),
+                    "different" => response["result"]["request"] = json!("other"),
+                    "success" => response["result"]["accepted"] = json!(true),
+                    "stop" => fs::write(path.join("STOP"), "").unwrap(),
+                    "changed-marker" => fs::write(path.join("pending"), "other").unwrap(),
+                    _ => {}
+                }
+                let query = respond(&mut next(), "POST /api/team", true, &response);
+                assert_eq!(query, json!({"area":"receipt_query","body":sent}));
+                request.to_owned()
+            });
+            let op = if case == "other-op" {
+                "freeze"
+            } else {
+                "close"
+            };
+            let action = json!({"api":"team","area":"sprint","body":{"op":op,"id":7,"version":3,"reason":"private-text"}});
+            let result = client.submit(dir.path(), &before, &action, case != "non-watch");
+            let request = server.join().unwrap();
+            match case {
+                "stale" => assert_eq!(result, Ok(Submission::StaleClose)),
+                "closed" => assert_eq!(result, Ok(Submission::Confirmed)),
+                _ => assert!(result.is_err(), "{case}"),
+            }
+            assert_eq!(
+                dir.path().join(format!("action-{request}.json")).exists(),
+                case == "closed"
+            );
+            assert_eq!(
+                dir.path().join("pending").exists(),
+                !matches!(case, "stale" | "closed"),
+                "{case}"
+            );
+            let archive = dir.path().join(format!("rejected-stale-{request}.json"));
+            assert_eq!(archive.exists(), case == "stale", "{case}");
+            if case == "stale" {
+                let text = fs::read_to_string(archive).unwrap();
+                assert!(!text.contains("private-text") && !text.contains(&"b".repeat(64)));
+                let value: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(value["audit"]["request"], request);
+                assert_eq!(value["audit"]["expected"], 20);
+                assert_eq!(value["envelope"], json!({"id":7,"version":3}));
+                assert_eq!(value["receipt"]["result"]["accepted"], false);
+            }
+        }
+    }
+
+    #[test]
+    fn digest_recovery_requires_an_unambiguous_positive_receipt_and_open_gate() {
+        for case in ["confirmed", "mixed", "duplicate", "stop", "rejected"] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let client = Client {
+                config: Config {
+                    format: 1,
+                    root: "fixture".into(),
+                    mode: "pilot".into(),
+                    port: listener.local_addr().unwrap().port(),
+                    access: "a".repeat(64),
+                },
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().to_owned();
+            let request = "12345678-1234-4234-8234-123456789abc";
+            let pending = path.join("pending");
+            let rec = json!({"request":request, "digest":"c".repeat(64), "area":"sprint", "op":"close",
+                "build":"test", "epoch":"fixture-epoch"});
+            fs::write(&pending, rec.to_string()).unwrap();
+            let server = thread::spawn(move || {
+                let mut status = snapshot();
+                status["token"] = json!("b".repeat(64));
+                status["build"] = json!("test");
+                respond(
+                    &mut listener.accept().unwrap().0,
+                    "GET /api/status",
+                    false,
+                    &status,
+                );
+                let mut reply = json!({"ok":true,"result":{"request":request,"matched":true}});
+                match case {
+                    "mixed" => reply["result"]["accepted"] = json!(false),
+                    "duplicate" => {
+                        reply = json!(
+                            reply
+                                .to_string()
+                                .replace(r#""matched":true"#, r#""matched":false,"matched":true"#)
+                        )
+                    }
+                    "stop" => fs::write(path.join("STOP"), "").unwrap(),
+                    "rejected" => {
+                        fs::write(path.join(format!("rejected-stale-{request}.json")), "{}")
+                            .unwrap()
+                    }
+                    _ => {}
+                }
+                let query = respond(
+                    &mut listener.accept().unwrap().0,
+                    "POST /api/team",
+                    true,
+                    &reply,
+                );
+                assert_eq!(
+                    query,
+                    json!({"area":"receipt_query","body":{"ledger":"team","request":request,"digest":"c".repeat(64)}})
+                );
+            });
+            let confirmed = case == "confirmed";
+            assert_eq!(client.reconcile(dir.path()), Ok(confirmed), "{case}");
+            server.join().unwrap();
+            assert_eq!(pending.exists(), !confirmed);
+            assert_eq!(
+                dir.path().join(format!("action-{request}.json")).exists(),
+                confirmed
+            );
         }
     }
 
@@ -749,13 +1157,16 @@ mod tests {
             assert!(s.get("token").is_none());
             let action = json!({"api": "command", "body": {"op":"accept","id":4,"attempt":1,
                 "run":9,"reason":"fixture-reason"}});
-            assert_eq!(client.submit(dir.path(), &s, &action).is_ok(), confirmed);
+            assert_eq!(
+                client.submit(dir.path(), &s, &action, true).is_ok(),
+                confirmed
+            );
             let record = server.join().unwrap();
             assert_eq!(dir.path().join(record).is_file(), confirmed);
             assert_eq!(dir.path().join("pending").is_file(), !confirmed);
             if !confirmed {
                 assert_eq!(
-                    client.submit(dir.path(), &s, &action),
+                    client.submit(dir.path(), &s, &action, true),
                     Err(UNCONFIRMED.into())
                 );
             }

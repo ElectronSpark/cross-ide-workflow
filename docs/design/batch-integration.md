@@ -23,7 +23,7 @@ python -I -B -X utf8 checks/fixed_suite.py
 python -I -B -X utf8 checks/fixed_suite.py --gui
 ~~~
 
-批量集成会用同一固定检查器先测基线，再测候选。脚本从各自的被测工作树读取，因此基线也必须已包含 `checks/agent_host_sessions.py` 的 `pending_charge` 和 `same_case` 两个场景。任一缺失时返回 2，停止归责。
+批量集成会用同一固定检查器先测基线，再测候选。脚本从各自的被测工作树读取，因此基线也必须已包含 `checks/coord_close_race.py` 以及 `checks/agent_host_sessions.py` 的 `pending_charge` 和 `same_case` 两个场景。任一缺失时返回 2，停止归责。
 
 每次使用新的仓外临时目录。构建前检查 rustfmt 和 Clippy 组件，并用 `rustc -vV` 的本机目标过滤 `cargo metadata --locked --offline`，核对锁文件与离线依赖。预检失败返回 2，保留诊断，不输出依赖清单。
 
@@ -31,6 +31,7 @@ python -I -B -X utf8 checks/fixed_suite.py --gui
 
 - 本机 Web 基础检查与上文的批量集成冒烟。
 - [协调器](project-coordinator.md)的清单核对、故障续办、常驻等待、跨 Sprint、新单、局部阻塞、费用待核与耗尽、人工暂停和 STOP。重启场景会终止该 Pilot 自己的空闲测试工作进程。
+- 在 Sprint 关闭预检后插入合成新单，验证版本冲突与拒绝回执均已核实时可以重新关闭，请求未送达、409 响应丢失或回执查询响应丢失时保留原件等待，不重发。
 - [会话中心](agent-sessions.md)的登记 API、重放与冷开、执行三阶段、封存恢复、重复升级和补证续办。宿主会话检查复用完整的 [费用待核](charge-retirement.md) 场景，核对迟到回件、原单接续和后续领取。无需重复编译夹具或再跑独立费用入口。
 
 `--gui` 还会运行批量集成的宽窄屏检查、会话中心轮询和原件回链、[桌面总览、导航和五项并行场景](desktop-parallel.md)。预检要求 Node 能从 `checks/` 解析 Playwright，并成功启动本机无头 Chrome。外置模块可在当前进程设置 `NODE_PATH`。缺依赖时返回环境阻塞，不下载工具或跳过检查。固定入口不保留截图。

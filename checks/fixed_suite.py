@@ -80,6 +80,9 @@ def check_gui():
 
 def run_pilots(host, fixture, gui=False):
     import agent_host_sessions
+    if not Path('checks/coord_close_race.py').is_file():
+        print('Missing Sprint close race Pilot in the tested checkout', file=sys.stderr)
+        raise SystemExit(2)
     if not all(callable(getattr(agent_host_sessions, name, None)) for name in ('pending_charge', 'same_case')):
         print('Missing cost or escalation Pilot in the tested checkout', file=sys.stderr)
         raise SystemExit(2)
@@ -92,6 +95,7 @@ def run_pilots(host, fixture, gui=False):
     run(*PYTHON, 'checks/smoke.py', host, fixture, *(['--gui'] if gui else []))
     run(*PYTHON, 'checks/coord_pilot.py', host, fixture, coordinator)
     run(*PYTHON, 'checks/resident_pilot.py', host, fixture, coordinator)
+    run(*PYTHON, 'checks/coord_close_race.py', host, fixture, coordinator)
     # Includes the full cost_pending.scenario with this build's fixture.
     run(*PYTHON, 'checks/agent_host_sessions.py', host, fixture, *(['--browser'] if gui else []))
     if gui:

@@ -9,7 +9,7 @@
 | `workflow-coordinate.rs` | 校验项目、版本、入口代次、清单和证据摘要；持有实例级文件锁 | 停令、改件、代次变化、缺证或异常在途 |
 | `coord/plan.rs` | 优先签收原队首，检查依赖和现有 Sprint，提升可办目标，创建、冻结、开始、封存目标制 Sprint | 已挂起、范围冲突、他人草稿、在用额度 |
 | `coord/execution.rs` | 逐单申请、启用和核对三阶段回件；独验明确退回时允许原号修订 | 身份交叉、反例与原件不符、模型冲突、旧答复、结果不明或反例重复 |
-| `coord/client.rs` | 仅向已绑定的本机回环地址发请求，提交前复读原版本，先保留操作号再发送 | 拒绝、超时、丢回执时留下 pending，不猜测成功或自动重发 |
+| [client.rs](../../crates/workflow-host/src/bin/coord/client.rs) | 仅向已绑定的本机回环地址发请求，提交前复读原版本，先保留请求号再发送 | 拒绝、超时、丢回执时保留 `pending`，仅下述已核实的关期版本冲突可单独归档 |
 | [routine.rs](../../crates/workflow-host/src/bin/coord/routine.rs) | 每轮按项目策略、原单来源和证据重算可办理范围 | 延期、挂起、取消、未分类或证据不全的工作不自动推进 |
 | [resident.rs](../../crates/workflow-host/src/bin/coord/resident.rs) | `supervise` 观察唯一 `watch` 工作进程的退出状态，按上限重启 | 不重启宿主，不解除人工暂停，不处理业务回件 |
 
@@ -37,9 +37,19 @@ workflow-coordinate MODE HOME ROOT PORT STATE POLICY SHA256 inventory|preview|on
 - 在经主控认证的 `POST /api/command` 新建单目标时，额外给出 `routine` 字段 `simple` 或 `complex`，明确按项目授权处理这个日常文本或补丁候选。不要填写凭据、跨项目、生产发布、设备或缺少外发权限的工作。没有该字段依旧仅登记。标题、备注、组内子项、历史原单或模型回复不能授予执行权限。未分类单进入只读观察，特殊限制优先。实际签收仅覆盖工单的明确文本交付边界，不证明代码落库或上线。
 - `routine.verification` 可提供预先批准的原观察单证据模板，沿用原单指纹和证据验收字段。绑定测试回执与实际日志之前只列出缺口。回执与日志补齐后自动重评，不给协调器任意运行命令的权限。原始审批、资源许可、身份独立及验收门不变。
 - 自动为合格新单建立目标制 Sprint。其他 Sprint 在等待外部证据时，允许独立的连续工作按原资源条件推进。已结算的待签收单、核实耗尽和已退役的费用未决只允许前移一个无前置冲突的新目标，不改变其他相对顺序。缺资源的任务在条件恢复后重新评估。
-- 私有 pending 在发送前落盘，仅记录编号、动作、版本与摘要，不含正文和认证头。重启后对账只能访问原单或协作回执查询路径，须同构建、同代次、相同请求内容、明确已受理。缺少证明或明确拒绝时停写等核对，不能猜测重发。原入口只读状态仍可用于恢复诊断。
+- 私有 `pending` 在发送前落盘，仅记录编号、动作、版本与摘要，不含正文和认证头。重启后对账只能访问原单或协作回执查询路径，须同构建、同代次、相同请求内容、明确已受理。缺少证明或明确拒绝时停写等核对，不能猜测重发。原入口只读状态仍可用于恢复诊断。
 
 [常驻隔离复验](../../checks/resident_pilot.py)覆盖新单到达、跨 Sprint、待人工签收时的独立工作、补证、费用待核和耗尽、竞争监督进程、人工暂停与停令。脚本会终止一次自建的空闲工作进程以验证重启。该场景只验证子进程退出，未模拟宿主或监督进程崩溃、系统重启及进程存活但无响应。
+
+### Sprint 关期遇到版本冲突（源码修订）
+
+仅常驻 `watch` 可以在本次 `sprint/close` 提交中核实拒绝原因。归档前须同时满足以下条件。
+
+1. 关期 POST 直接收到 HTTP 409，版本冲突原文与复读的当前版本精确相符。协作版本已前进，提交前后各自与宿主记录版本一致。
+2. 运行标识、进程号、构建、基线与入口代次均未变。宿主未暂停，审计和调度正常，执行席空闲，无在途或执行未决。
+3. 用完整原请求信封查询回执，精确返回同一请求号、`found=true` 和 `accepted=false`。本次 `pending` 原样保留，无停令或同号成功记录。
+
+协调器将拒绝和回执写入 `rejected-stale-<请求号>.json`，回读一致并复查停令与原件后才移除本次 `pending`。原请求不记成功。下一轮重读宿主，重新判断是否仍应关期。超时、丢失响应、其他拒绝、停令及既有未决均不能按此路径放行，重启后仅凭摘要也不能补认拒绝原因。
 
 ## 验收规则
 
@@ -52,7 +62,7 @@ workflow-coordinate MODE HOME ROOT PORT STATE POLICY SHA256 inventory|preview|on
 <a id="offline"></a>
 ## 离线复验
 
-在仓库根目录用 Windows PowerShell 运行。先按[构建说明](../../README.md#离线验证)备齐依赖。每个源码副本使用全新的仓外目标目录，`s7_fixture` 是合成执行器。下列两组 Pilot 脚本只访问自建实例。
+在仓库根目录用 Windows PowerShell 运行。先按[构建说明](../../README.md#离线验证)备齐依赖。每个源码副本使用全新的仓外目标目录，`s7_fixture` 是合成执行器。下列 Pilot 脚本只访问自建实例。
 
 ~~~powershell
 $env:CARGO_TARGET_DIR = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
@@ -65,7 +75,10 @@ $coord = Join-Path $bin workflow-coordinate.exe
 rustc --edition 2021 checks/s7_fixture.rs -o $fixture
 python -I -B -X utf8 checks/coord_pilot.py $exe $fixture $coord
 python -I -B -X utf8 checks/resident_pilot.py $exe $fixture $coord
+python -I -B -X utf8 checks/coord_close_race.py $exe $fixture $coord
 ~~~
+
+[关期并发反例](../../checks/coord_close_race.py)在预检与提交之间插入新单。仅完整证实版本冲突时，才按新版本另发关期请求。原请求未送达、409 响应丢失或回执查询响应丢失时，均须保留原 `pending`，不重复提交或启动新单。
 
 浏览器专项另需 Node.js、Playwright 和本机 Chrome。沿用上面的宿主路径。
 
