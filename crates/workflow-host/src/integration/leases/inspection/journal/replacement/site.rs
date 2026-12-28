@@ -76,7 +76,13 @@ fn points_to(pointer: &Path, prefix: &str, target: &Path) -> Check<()> {
     )
 }
 
-fn registered(repo: &Repository, fixture: &Path, target: &Path, base: &str) -> Check<bool> {
+fn registered(
+    repo: &Repository,
+    fixture: &Path,
+    target: &Path,
+    base: &str,
+    source_only: bool,
+) -> Check<bool> {
     let fixture = key(fixture)?;
     let target = key(target)?;
     let output = repo.run(&[
@@ -112,7 +118,7 @@ fn registered(repo: &Repository, fixture: &Path, target: &Path, base: &str) -> C
         require(seen.insert(path), "duplicate Git worktree registration")?;
     }
     require(
-        seen.contains(&fixture.join("source")),
+        seen.contains(&fixture.join("source")) && (!source_only || seen.len() == 1),
         "missing source registration",
     )?;
     Ok(seen.contains(&target))
@@ -231,7 +237,12 @@ fn index_projection(index: &[u8], oid_bytes: usize) -> Check<(String, String)> {
     Ok((projection, cache_tree_oid(records, entries, oid_bytes)?))
 }
 
-fn inspect(repo: &Repository, number: usize, base: &str) -> Check<ReplacementSite> {
+fn inspect(
+    repo: &Repository,
+    number: usize,
+    base: &str,
+    first_claim: bool,
+) -> Check<ReplacementSite> {
     require(
         number > 0 && matches!(base.len(), 40 | 64) && is_digest(base, base.len()),
         "invalid replacement position or base",
@@ -245,6 +256,15 @@ fn inspect(repo: &Repository, number: usize, base: &str) -> Check<ReplacementSit
     let admin = worktrees.join(name);
     physical(&source, true)?;
     physical(&git, true)?;
+    if first_claim && !directory_present(&worktrees)? {
+        require(
+            number == 1
+                && !directory_present(&tree)?
+                && !registered(repo, &fixture, &tree, base, true)?,
+            "first claim absence does not match its Git site",
+        )?;
+        return Ok(ReplacementSite::Absent);
+    }
     physical(&worktrees, true)?;
     let tree_present = directory_present(&tree)?;
     let admin_present = directory_present(&admin)?;
@@ -260,7 +280,7 @@ fn inspect(repo: &Repository, number: usize, base: &str) -> Check<ReplacementSit
         None
     };
     require(
-        registered(repo, &fixture, &tree, base)? == tree_present,
+        registered(repo, &fixture, &tree, base, false)? == tree_present,
         "replacement directories and Git registration disagree",
     )?;
     Ok(if let Some((projection, cache_tree)) = projection {
@@ -280,5 +300,9 @@ fn inspect(repo: &Repository, number: usize, base: &str) -> Check<ReplacementSit
 }
 
 pub(super) fn observe(repo: &Repository, number: usize, base: &str) -> ReplacementSite {
-    inspect(repo, number, base).unwrap_or(ReplacementSite::Retain)
+    inspect(repo, number, base, false).unwrap_or(ReplacementSite::Retain)
+}
+
+pub(super) fn observe_first_claim(repo: &Repository, base: &str) -> ReplacementSite {
+    inspect(repo, 1, base, true).unwrap_or(ReplacementSite::Retain)
 }

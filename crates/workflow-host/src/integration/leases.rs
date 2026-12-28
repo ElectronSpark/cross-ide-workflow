@@ -489,6 +489,11 @@ pub(super) fn exercise(repo: &mut Repository, branch: &str) -> Check<()> {
             == inspection::journal::ReplacementSite::RegisteredAtBase,
         "replacement checkout was not observed at its planned base",
     )?;
+    require(
+        journal.claim_site(next_lab.repo, next.generation, &replacement())?
+            == Some(inspection::journal::ReplacementSite::RegisteredAtBase),
+        "registered lease site was not observed at its base",
+    )?;
     next_lab.write(next, 1, edit(&before, b"8\n"))?;
     require(
         journal.replacement_site(next_lab.repo, &ticket, 1)?

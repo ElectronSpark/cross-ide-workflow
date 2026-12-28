@@ -1,4 +1,5 @@
 //! Recover a registered claim when its write authority never reaches the parent.
+use super::super::ReplacementSite;
 use super::*;
 
 const MAIN: &str = "refs/heads/main";
@@ -164,6 +165,37 @@ fn claim_crash(stage: &str) -> Check<()> {
         }
         let proposal = independent(&base);
         assert!(journal.registered_ticket(generation, &proposal).is_err());
+        assert_eq!(
+            journal.claim_site(&repo, generation, &proposal)?,
+            Some(if has_tree {
+                ReplacementSite::RegisteredAtBase
+            } else {
+                ReplacementSite::Absent
+            })
+        );
+        let mut wrong = independent(&base);
+        wrong.owner += 1;
+        assert!(journal.claim_site(&repo, generation, &wrong).is_err());
+        assert_eq!(
+            journal.claim_site(&repo, initial.generation, &proposal)?,
+            None
+        );
+        if has_tree {
+            let backlink = root.join("source/.git/worktrees/tree-2/gitdir");
+            let original = fs::read(&backlink).map_err(io_error)?;
+            fs::write(&backlink, b"retained invalid pointer\n").map_err(io_error)?;
+            assert_eq!(
+                journal.claim_site(&repo, generation, &proposal)?,
+                Some(ReplacementSite::Retain)
+            );
+            assert_eq!(
+                fs::read(&backlink).map_err(io_error)?,
+                b"retained invalid pointer\n"
+            );
+            assert_eq!(head(&journal)?, stable);
+            assert!(journal.registered_ticket(generation, &proposal).is_err());
+            fs::write(backlink, original).map_err(io_error)?;
+        }
         let mut later = Lab::new(&mut repo)?;
         for (job, branch) in [(5, LATER), (7, INDEPENDENT)] {
             let mut duplicate = independent(&base);
@@ -210,6 +242,10 @@ fn claim_crash(stage: &str) -> Check<()> {
     );
 
     let proposal = independent(&base);
+    assert_eq!(
+        journal.claim_site(&repo, generation, &proposal)?,
+        Some(ReplacementSite::Retain)
+    );
     let ticket = journal
         .registered_ticket(generation, &proposal)?
         .ok_or("claim ticket was lost")?;

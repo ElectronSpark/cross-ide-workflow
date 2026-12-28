@@ -66,13 +66,19 @@ struct Intent {
     generation: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
     snapshot: Snapshot,
     ticket: Ticket,
     intent: Option<Intent>,
     finding: Option<Finding>,
+}
+
+#[derive(PartialEq, Eq)]
+enum ClaimRecord {
+    Pending { intent: Pending, first: bool },
+    Registered(Box<Entry>),
 }
 
 struct State {
@@ -569,12 +575,12 @@ impl Journal {
         self.transact(|tx, mut state| state.register_snapshot(tx, &self.anchor, snapshot))
     }
 
-    /// Locate historical inspection evidence. The write deadline has no bearing on lookup.
-    pub(in crate::integration::leases) fn registered_ticket(
+    /// Match exactly one historical allocation. The write deadline is irrelevant.
+    fn lookup_claim(
         &self,
         generation: u64,
         claim: &Claim<'_>,
-    ) -> super::Check<Option<Ticket>> {
+    ) -> super::Check<Option<ClaimRecord>> {
         let parts = requested_parts(claim);
         require(
             generation != 0
@@ -587,32 +593,72 @@ impl Journal {
             "invalid registered lease lookup",
         )?;
         self.transact(|_, state| {
-            if state.meta.pending.iter().any(|intent| {
-                intent.generation == generation
-                    && (intent.job == claim.job || intent.branch == claim.branch)
-            }) {
-                return Err(Error::InvalidData);
-            }
-            let mut matches = state.rows.into_iter().filter(|row| {
-                let allocation = &row.snapshot.allocation;
-                allocation.generation == generation
-                    && (allocation.job == claim.job || allocation.branch == claim.branch)
-            });
-            let Some(row) = matches.next() else {
-                return Ok(None);
+            let matches = |epoch, job, branch: &str| {
+                epoch == generation && (job == claim.job || branch == claim.branch)
             };
-            let original = &row.snapshot.allocation;
-            if matches.next().is_some()
-                || original.job != claim.job
-                || original.owner != claim.owner
-                || original.branch != claim.branch
-                || original.base != claim.base
-                || original.parts != parts
+            let exact = |job, owner, branch: &str, base: &str, mask| {
+                job == claim.job
+                    && owner == claim.owner
+                    && branch == claim.branch
+                    && base == claim.base
+                    && mask == parts
+            };
+            let first = state.meta.pending.len() == 1
+                && state.rows.is_empty()
+                && state.replacements.is_empty();
+            let mut pending = state
+                .meta
+                .pending
+                .into_iter()
+                .filter(|a| matches(a.generation, a.job, &a.branch));
+            let mut registered = state.rows.into_iter().filter(|row| {
+                let a = &row.snapshot.allocation;
+                matches(a.generation, a.job, &a.branch)
+            });
+            let intent = pending.next();
+            let row = registered.next();
+            if pending.next().is_some()
+                || registered.next().is_some()
+                || (intent.is_some() && row.is_some())
             {
                 return Err(Error::InvalidData);
             }
-            Ok(Some(row.ticket))
+            if let Some(intent) = intent {
+                if !exact(
+                    intent.job,
+                    intent.owner,
+                    &intent.branch,
+                    &intent.base,
+                    intent.parts,
+                ) {
+                    return Err(Error::InvalidData);
+                }
+                let first = first && intent.tree == 1;
+                return Ok(Some(ClaimRecord::Pending { intent, first }));
+            }
+            if let Some(row) = row {
+                let a = &row.snapshot.allocation;
+                if !exact(a.job, a.owner, &a.branch, &a.base, a.parts) {
+                    return Err(Error::InvalidData);
+                }
+                return Ok(Some(ClaimRecord::Registered(Box::new(row))));
+            }
+            Ok(None)
         })
+    }
+
+    pub(in crate::integration::leases) fn registered_ticket(
+        &self,
+        generation: u64,
+        claim: &Claim<'_>,
+    ) -> super::Check<Option<Ticket>> {
+        match self.lookup_claim(generation, claim)? {
+            Some(ClaimRecord::Pending { .. }) => {
+                Err("lease journal record or credentials do not match".into())
+            }
+            Some(ClaimRecord::Registered(row)) => Ok(Some(row.ticket)),
+            None => Ok(None),
+        }
     }
 
     pub(in crate::integration::leases) fn begin(
@@ -1162,6 +1208,12 @@ mod tests {
         let original = lab.repo.run(&list).unwrap();
         let lookup = claim(1, branch, Part::Left);
         assert!(journal.registered_ticket(generation, &lookup).is_err());
+        let worktrees = lab.repo.fixture_root().join("source/.git/worktrees");
+        assert!(!worktrees.exists());
+        assert_eq!(
+            journal.claim_site(lab.repo, generation, &lookup).unwrap(),
+            Some(ReplacementSite::Absent)
+        );
         assert!(
             journal
                 .claim_new(&mut lab, claim(2, other, Part::Right))
@@ -1192,6 +1244,16 @@ mod tests {
         );
         assert_eq!(journal.db.head().unwrap().revision, reserved.revision + 2);
         assert!(journal.registered_ticket(generation, &lookup).is_err());
+        let after_claim = journal.db.head().unwrap();
+        let displaced = worktrees.with_file_name("retained-worktrees");
+        fs::rename(&worktrees, &displaced).unwrap();
+        let pending_site = journal.claim_site(lab.repo, generation, &lookup);
+        let registered_site =
+            journal.claim_site(lab.repo, next.generation, &claim(2, other, Part::Right));
+        fs::rename(&displaced, &worktrees).unwrap();
+        assert_eq!(pending_site.unwrap(), Some(ReplacementSite::Retain));
+        assert_eq!(registered_site.unwrap(), Some(ReplacementSite::Retain));
+        assert_eq!(journal.db.head().unwrap(), after_claim);
         assert!(
             journal
                 .transact(|_, state| Ok(state.meta.pending == vec![intent]))

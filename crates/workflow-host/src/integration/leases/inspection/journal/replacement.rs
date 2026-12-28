@@ -190,6 +190,42 @@ impl Journal {
         Ok(site)
     }
 
+    /// Observe the original checkout site without returning write authority.
+    pub(in crate::integration::leases) fn claim_site(
+        &self,
+        repo: &Repository,
+        generation: u64,
+        claim: &Claim<'_>,
+    ) -> Check<Option<ReplacementSite>> {
+        let read = || {
+            require(
+                root_id(repo.fixture_root())? == self.anchor.root,
+                "lease journal fixture changed",
+            )?;
+            self.lookup_claim(generation, claim)
+        };
+        let original = read()?;
+        let result = original.as_ref().map(|record| match record {
+            ClaimRecord::Pending {
+                intent,
+                first: true,
+            } => site::observe_first_claim(repo, &intent.base),
+            ClaimRecord::Pending {
+                intent,
+                first: false,
+            } => site::observe(repo, intent.tree, &intent.base),
+            ClaimRecord::Registered(row) => {
+                let a = &row.snapshot.allocation;
+                site::observe(repo, a.tree, &a.base)
+            }
+        });
+        require(
+            read()? == original,
+            "claim record changed during observation",
+        )?;
+        Ok(result)
+    }
+
     pub(in crate::integration::leases) fn replace_once(
         &self,
         lab: &mut Lab<'_>,
