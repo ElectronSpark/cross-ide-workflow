@@ -105,7 +105,7 @@ def query_cases(p, cases, read):
     return result
 
 
-def page_worker(connection, directory, originals, progress_file, progress_dir, hold_after_save):
+def page_worker(connection, directory, originals, progress_file, progress_dir, hold_after_save, sweep):
     with connection:
         progress = None
         current = None
@@ -119,6 +119,24 @@ def page_worker(connection, directory, originals, progress_file, progress_dir, h
                 raise TimeoutError('receipt proxy did not answer')
             return connection.recv()
 
+        if sweep:
+            pending = iter(originals)
+            loaded = []
+
+            def load_original(repo_id, delivery):
+                original = next(pending)
+                assert ids(original) == (repo_id, delivery)
+                loaded.append(original)
+                return original
+
+            result = pr_receipt.sweep_saved(directory, INSTANCE, progress_dir=progress_dir,
+                                            load_original=load_original, query=query)
+            assert loaded == originals
+            if hold_after_save:
+                hold_saved_worker(connection)
+            connection.send(('done', result))
+            return
+
         if progress_dir is None:
             updated = pr_audit.audit_next(directory, INSTANCE, originals, query=query, progress=progress)
             following = pr_audit.resume(directory, INSTANCE, updated)
@@ -126,20 +144,24 @@ def page_worker(connection, directory, originals, progress_file, progress_dir, h
             current = pr_audit.saved_page(directory, INSTANCE, progress_dir=progress_dir)
             updated = pr_audit.audit_saved(directory, INSTANCE, originals, query=query, progress_dir=progress_dir)
             if hold_after_save:
-                # Only a checkpoint signal crosses the pipe. The parent kills this child
-                # before any progress or page descriptor can be returned.
-                connection.send(('saved', None))
-                connection.recv()
-                raise AssertionError('parent did not terminate saved-page worker')
+                hold_saved_worker(connection)
             following = pr_audit.saved_page(directory, INSTANCE, progress_dir=progress_dir)
         connection.send(('done', (current, updated, following)))
 
 
-def separate_page(directory, originals, query, *, progress_file=None, progress_dir=None, hold_after_save=False):
+def hold_saved_worker(connection):
+    # The parent receives a checkpoint signal without any progress or cursor.
+    connection.send(('saved', None))
+    connection.recv()
+    raise AssertionError('parent did not terminate saved-page worker')
+
+
+def separate_page(directory, originals, query, *, progress_file=None, progress_dir=None,
+                  hold_after_save=False, sweep=False):
     context = get_context('spawn')
     parent, child = context.Pipe()
     worker = context.Process(target=page_worker, args=(
-        child, directory, originals, progress_file, progress_dir, hold_after_save,
+        child, directory, originals, progress_file, progress_dir, hold_after_save, sweep,
     ))
     with parent, child:
         worker.start()
@@ -308,6 +330,28 @@ def exercise(p, engine, root, version, host_digest):
     assert read_files(window) == window_before
     assert ledger(p, batch) == before and snapshot(repo, root / 'source') == git_before
 
+    saved_window = root / 'synthetic-saved-window'
+    sweep_progress = root / 'caller-saved-sweep-progress'
+    write_checkpoint(saved_window, window_cases)
+    sweep_progress.mkdir()
+    saved_window_before = read_files(saved_window)
+
+    def sweep_and_interrupt(originals, query):
+        return separate_page(saved_window, originals, query, progress_dir=sweep_progress,
+                             hold_after_save=True, sweep=True)
+
+    assert query_cases(p, window_first, sweep_and_interrupt) is None
+    sweep_before_restart = read_files(sweep_progress)
+    assert set(sweep_before_restart) == {'sweep-progress.json'}
+    persisted_sweep = json.loads(sweep_before_restart['sweep-progress.json'][0])
+    assert persisted_sweep['next_cursor'] is not None
+    assert same_json_value(persisted_sweep, dict(
+        instance_sha256=sha256(INSTANCE.encode()).hexdigest(),
+        next_cursor=persisted_sweep['next_cursor'], missing=[],
+    ))
+    assert read_files(saved_window) == saved_window_before
+    assert ledger(p, batch) == before and snapshot(repo, root / 'source') == git_before
+
     stopped = p.p
     p.action('stop')
     assert stopped.wait(15) == 0
@@ -375,6 +419,30 @@ def exercise(p, engine, root, version, host_digest):
     assert pr_receipt.summary(window, INSTANCE) == completed_window['summary']
     assert pr_receipt.wire([case[0] for case in window_cases]) == window_originals
     assert pr_receipt.wire(restored_cursor) == window_cursor_bytes
+
+    def resume_sweep(originals, query):
+        return separate_page(saved_window, originals, query, progress_dir=sweep_progress, sweep=True)
+
+    assert read_files(sweep_progress) == sweep_before_restart
+    assert read_files(saved_window) == saved_window_before
+    assert same_json_value(query_cases(p, window_last, resume_sweep), completed_window)
+    saved_window_after = read_files(saved_window)
+    assert saved_window_after.keys() == saved_window_before.keys()
+    assert saved_window_after[pr_receipt.LOCK] == saved_window_before[pr_receipt.LOCK]
+    assert same_json_value(json.loads(saved_window_after[pr_receipt.CHECKPOINT][0]), expected_window)
+    assert pr_receipt.summary(saved_window, INSTANCE) == completed_window['summary']
+    sweep_complete = read_files(sweep_progress)
+    assert set(sweep_complete) == {'sweep-progress.json'}
+    assert same_json_value(json.loads(sweep_complete['sweep-progress.json'][0]), dict(
+        instance_sha256=sha256(INSTANCE.encode()).hexdigest(), next_cursor=None, missing=[],
+    ))
+    assert same_json_value(query_cases(p, window_first, resume_sweep), completed_window)
+    assert read_files(saved_window) == saved_window_after
+    sweep_next_round = read_files(sweep_progress)
+    assert sweep_next_round.keys() == sweep_complete.keys()
+    assert sweep_next_round['sweep-progress.json'][0] == sweep_complete['sweep-progress.json'][0]
+    assert pr_receipt.wire([case[0] for case in window_cases]) == window_originals
+
     assert ledger(p, batch) == cold and projections(p, batch)[key] == card
     assert read_files(directory) == file_before and pr_receipt.wire([case[0] for case in cases]) == originals_before
     assert snapshot(repo, root / 'source') == git_before
@@ -407,9 +475,9 @@ def main():
             if trace.tb_frame.f_code.co_filename == __file__:
                 line = trace.tb_lineno
             trace = trace.tb_next
-        print(f'S7.16p 失败 · 第 {line} 行', file=sys.stderr)
+        print(f'S7.16q 失败 · 第 {line} 行', file=sys.stderr)
         return 1
-    print('S7.16p 通过 · 分页落盘冷启保留冲突，未决窗口先查 32 条，冷启只确认末条，无重发')
+    print('S7.16q 通过 · 未决窗口落盘后中断，冷启只确认末条，下一轮从头查，无重发')
     return 0
 
 

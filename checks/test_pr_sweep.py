@@ -360,5 +360,185 @@ class ReceiptSweepTests(unittest.TestCase):
         ))
 
 
+    def make_progress_dir(self):
+        directory = self.directory.with_name('progress')
+        directory.mkdir()
+        return directory, directory / 'sweep-progress.json'
+
+    def test_saved_sweep_resumes_the_round_and_replaces_the_missing_window(self):
+        progress_dir, progress = self.make_progress_dir()
+        records = [original(i) for i in range(1, 34)]
+        self.seed(*reversed(records))
+        missing = {1, 33}
+        def load_original(_, delivery):
+            with self.assertRaises(pr_receipt.ReceiptBusy):
+                pr_receipt.summary(self.directory, INSTANCE)
+            return None if delivery in missing else original(delivery)
+
+        load = Mock(side_effect=load_original)
+        query = Mock(side_effect=lambda wrapper: query_result(wrapper['body'], True))
+
+        first = pr_receipt.sweep_saved(self.directory, INSTANCE, progress_dir=progress_dir,
+                                       load_original=load, query=query)
+        self.assertEqual(load.call_args_list, [call(808, i) for i in range(1, 33)])
+        self.assertEqual(query.call_args_list, [query_call(original(i)) for i in range(2, 33)])
+        self.assertIsNotNone(first['next_cursor'])
+        self.assertEqual(first['missing'], [dict(repo_id=808, delivery=1)])
+        self.assertEqual(first['summary'], pr_receipt.summary(self.directory, INSTANCE))
+        instance_sha256 = json.loads(self.checkpoint.read_bytes())['instance_sha256']
+        self.assertEqual(json.loads(progress.read_bytes()), dict(
+            instance_sha256=instance_sha256, next_cursor=first['next_cursor'], missing=first['missing'],
+        ))
+
+        self.seed(original(34))
+        load.reset_mock()
+        query.reset_mock()
+        second = pr_receipt.sweep_saved(self.directory, INSTANCE, progress_dir=progress_dir,
+                                        load_original=load, query=query)
+        load.assert_called_once_with(808, 33)
+        query.assert_not_called()
+        self.assertEqual(second, dict(
+            summary=pr_receipt.summary(self.directory, INSTANCE),
+            missing=[dict(repo_id=808, delivery=33)], next_cursor=None,
+        ))
+        self.assertEqual(json.loads(progress.read_bytes()), dict(
+            instance_sha256=instance_sha256, next_cursor=None, missing=second['missing'],
+        ))
+
+        missing.clear()
+        load.reset_mock()
+        third = pr_receipt.sweep_saved(self.directory, INSTANCE, progress_dir=progress_dir,
+                                       load_original=load, query=query)
+        self.assertEqual(load.call_args_list, [call(808, i) for i in (1, 33, 34)])
+        self.assertEqual(query.call_args_list, [query_call(original(i)) for i in (1, 33, 34)])
+        self.assertEqual(third, dict(
+            summary=dict(total=34, confirmed=34, rejected=0, pending=0, pending_ids=[]),
+            missing=[], next_cursor=None,
+        ))
+        self.assertEqual(json.loads(progress.read_bytes()), dict(
+            instance_sha256=instance_sha256, next_cursor=None, missing=[],
+        ))
+        self.assertEqual(set(progress_dir.iterdir()), {progress})
+
+    def test_saved_sweep_rejects_bad_cursor_wrong_instance_or_unknown_file_before_callbacks(self):
+        progress_dir, progress = self.make_progress_dir()
+        self.seed(*(original(i) for i in range(1, 34)))
+        pr_receipt.sweep_saved(self.directory, INSTANCE, progress_dir=progress_dir,
+                              load_original=Mock(return_value=None), query=Mock())
+        saved = json.loads(progress.read_bytes())
+        cursor = saved['next_cursor']
+        self.assertIsNotNone(cursor)
+        before = self.checkpoint.read_bytes()
+        unknown = progress_dir / 'unknown'
+        for label, instance, data in (
+            ('invalid cursor', INSTANCE, dict(saved, next_cursor=dict(cursor, last=[808, True]))),
+            ('wrong progress instance', INSTANCE, dict(saved, instance_sha256='0' * 64)),
+            ('wrong checkpoint instance', 'another-instance', saved),
+            ('unknown file', INSTANCE, saved),
+        ):
+            with self.subTest(label=label):
+                payload = pr_receipt.wire(data)
+                progress.write_bytes(payload)
+                if label == 'unknown file':
+                    unknown.write_bytes(b'keep')
+                load, query = Mock(), Mock()
+                with self.assertRaises(ValueError):
+                    pr_receipt.sweep_saved(self.directory, instance, progress_dir=progress_dir,
+                                          load_original=load, query=query)
+                load.assert_not_called()
+                query.assert_not_called()
+                self.assertEqual(self.checkpoint.read_bytes(), before)
+                self.assertEqual(progress.read_bytes(), payload)
+                if label == 'unknown file':
+                    self.assertEqual(unknown.read_bytes(), b'keep')
+
+    def test_saved_sweep_rejects_progress_directories_nested_either_way(self):
+        self.seed(original(1))
+        inner = self.directory / 'progress'
+        inner.mkdir()
+        for progress_dir in (self.directory, self.directory.parent, inner):
+            with self.subTest(progress_dir=progress_dir):
+                load, query = Mock(), Mock()
+                with self.assertRaises(ValueError):
+                    pr_receipt.sweep_saved(self.directory, INSTANCE, progress_dir=progress_dir,
+                                          load_original=load, query=query)
+                load.assert_not_called()
+                query.assert_not_called()
+                self.assertFalse((progress_dir / 'sweep-progress.json').exists())
+
+    def test_saved_sweep_stops_on_progress_drift_without_undoing_prior_confirmation(self):
+        progress_dir, progress = self.make_progress_dir()
+        first, second, third = [original(i) for i in range(1, 4)]
+        self.seed(first, second, third)
+        pr_receipt.sweep_saved(self.directory, INSTANCE, progress_dir=progress_dir,
+                              load_original=Mock(return_value=None), query=Mock())
+        saved = progress.read_bytes()
+        changed = pr_receipt.wire(dict(json.loads(saved), missing=[]))
+
+        def drift_during_load(_, delivery):
+            if delivery == 2:
+                progress.write_bytes(changed)
+            return original(delivery)
+
+        load, query = Mock(side_effect=drift_during_load), Mock()
+        with self.assertRaises(ValueError):
+            pr_receipt.sweep_saved(self.directory, INSTANCE, progress_dir=progress_dir,
+                                  load_original=load, query=query)
+        self.assertEqual(load.call_args_list, [call(808, 1), call(808, 2)])
+        query.assert_not_called()
+        self.assertEqual(progress.read_bytes(), changed)
+        self.assertEqual(pr_receipt.summary(self.directory, INSTANCE)['confirmed'], 0)
+        progress.write_bytes(saved)
+
+        def drift_during_query(wrapper):
+            if wrapper['body'] == second:
+                progress.write_bytes(changed)
+            return query_result(wrapper['body'], True)
+
+        load = Mock(side_effect=lambda _, delivery: original(delivery))
+        query = Mock(side_effect=drift_during_query)
+        with self.assertRaises(ValueError):
+            pr_receipt.sweep_saved(self.directory, INSTANCE, progress_dir=progress_dir,
+                                  load_original=load, query=query)
+        self.assertEqual(query.call_args_list, [query_call(first), query_call(second)])
+        self.assertEqual(progress.read_bytes(), changed)
+        self.assertEqual(pr_receipt.summary(self.directory, INSTANCE), dict(
+            total=3, confirmed=1, rejected=0, pending=2,
+            pending_ids=[dict(repo_id=808, delivery=i) for i in (2, 3)],
+        ))
+
+        query = Mock(side_effect=[query_result(second, True), query_result(third, True)])
+        result = pr_receipt.sweep_saved(self.directory, INSTANCE, progress_dir=progress_dir,
+                                        load_original=load, query=query)
+        self.assertEqual(query.call_args_list, [query_call(second), query_call(third)])
+        self.assertEqual(result['summary']['confirmed'], 3)
+
+    def test_saved_sweep_rejects_callback_replacing_progress_directory(self):
+        progress_dir, progress = self.make_progress_dir()
+        displaced = progress_dir.with_name('original-progress')
+        first, second = original(1), original(2)
+        self.seed(first, second)
+        pr_receipt.sweep_saved(self.directory, INSTANCE, progress_dir=progress_dir,
+                              load_original=Mock(return_value=None), query=Mock())
+        before = progress.read_bytes()
+        checkpoint_before = self.checkpoint.read_bytes()
+
+        def replace(_):
+            progress_dir.rename(displaced)
+            progress_dir.mkdir()
+            progress.write_bytes(before)
+            return query_result(first, True)
+
+        load = Mock(side_effect=[first, second])
+        query = Mock(side_effect=replace)
+        with self.assertRaises(ValueError):
+            pr_receipt.sweep_saved(self.directory, INSTANCE, progress_dir=progress_dir,
+                                  load_original=load, query=query)
+        query.assert_called_once_with(query_call(first).args[0])
+        self.assertEqual(self.checkpoint.read_bytes(), checkpoint_before)
+        self.assertEqual(progress.read_bytes(), before)
+        self.assertEqual((displaced / progress.name).read_bytes(), before)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -503,7 +503,7 @@ def _verify_sweep_original(rows, original, *, expected=None):
     return key, frozen
 
 
-def _sweep_locked(path, read, data, verified, query):
+def _sweep_locked(path, read, data, verified, query, *, check_progress=None):
     rows = data['receipts']
     reserve_terminal_space(data, sum(rows[key]['state'] == 'pending' for key in verified))
     for key, frozen in verified.items():
@@ -516,6 +516,8 @@ def _sweep_locked(path, read, data, verified, query):
             status, response = invoke(query, lookup)
         finally:
             _require_unchanged(read, data)
+            if check_progress is not None:
+                check_progress()
         state = queried(status, response, expected_request)
         if state != 'pending':
             row['state'] = state
@@ -560,6 +562,42 @@ def _window_pair(value):
     return tuple(value)
 
 
+def _progress_store(directory, progress_dir, filename):
+    original = workspace(directory).resolve(strict=True)
+    root = workspace(progress_dir).resolve(strict=True)
+    require(not root.is_relative_to(original) and not original.is_relative_to(root),
+            'progress must be outside the checkpoint directory')
+    path = root / filename
+
+    def ident():
+        workspace(root)
+        meta = root.lstat()
+        require(meta.st_ino != 0, 'progress directory has no physical identity')
+        return meta.st_dev, meta.st_ino
+
+    root_id = ident()
+
+    def stamp():
+        physical(path, stat.S_ISREG)
+        meta = path.lstat()
+        require(meta.st_ino != 0, 'progress file has no physical identity')
+        return meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns
+
+    def read():
+        require(ident() == root_id, 'progress directory changed')
+        names = {entry.name for entry in root.iterdir()}
+        if not names:
+            return None, None
+        require(names == {filename}, 'unexpected files in progress directory')
+        before = stamp()
+        saved = read_json(path)
+        require(type(saved) is dict, 'saved progress must be an object')
+        require(stamp() == before and ident() == root_id, 'progress file changed while reading')
+        return saved, (before, wire(saved))
+
+    return path, read
+
+
 def sweep_window(directory, instance, *, load_original, query, cursor=None):
     """Query one bounded window of pending originals.
 
@@ -569,33 +607,87 @@ def sweep_window(directory, instance, *, load_original, query, cursor=None):
     """
     require(callable(load_original) and callable(query), 'invalid PR sweep callbacks')
     with _checkpoint_reader(directory, instance) as (path, read):
-        data = read()
-        rows = data['receipts']
-        pending = [(row['repo_id'], row['delivery']) for row in disposition(rows)['pending_ids']]
-        if cursor is None:
-            last = (0, 0)
-            upper = pending[-1] if pending else last
+        return _sweep_window(path, read, read(), cursor, load_original, query)
+
+
+def _sweep_window(path, read, data, cursor, load_original, query, *, check_progress=None):
+    rows = data['receipts']
+    pending = [(row['repo_id'], row['delivery']) for row in disposition(rows)['pending_ids']]
+    if cursor is None:
+        last = (0, 0)
+        upper = pending[-1] if pending else last
+    else:
+        require(shape(cursor, {'instance_sha256', 'last', 'upper', 'anchors_sha256'})
+                and digest(cursor['anchors_sha256'], 64)
+                and text_is(cursor['instance_sha256'], data['instance_sha256']),
+                'invalid PR sweep cursor')
+        last, upper = _window_pair(cursor['last']), _window_pair(cursor['upper'])
+        require(last < upper and cursor == _window_cursor(data, last, upper),
+                'PR sweep cursor does not match the checkpoint')
+    eligible = [pair for pair in pending if last < pair <= upper]
+    selected = eligible[:32]
+    next_cursor = _window_cursor(data, selected[-1], upper) if len(eligible) > 32 else None
+    verified, missing = {}, []
+    for repo_id, delivery in selected:
+        try:
+            original = load_original(repo_id, delivery)
+        finally:
+            _require_unchanged(read, data)
+            if check_progress is not None:
+                check_progress()
+        if original is None:
+            missing.append(dict(repo_id=repo_id, delivery=delivery))
         else:
-            require(shape(cursor, {'instance_sha256', 'last', 'upper', 'anchors_sha256'})
-                    and digest(cursor['anchors_sha256'], 64)
-                    and text_is(cursor['instance_sha256'], data['instance_sha256']),
-                    'invalid PR sweep cursor')
-            last, upper = _window_pair(cursor['last']), _window_pair(cursor['upper'])
-            require(last < upper and cursor == _window_cursor(data, last, upper),
-                    'PR sweep cursor does not match the checkpoint')
-        eligible = [pair for pair in pending if last < pair <= upper]
-        selected = eligible[:32]
-        next_cursor = _window_cursor(data, selected[-1], upper) if len(eligible) > 32 else None
-        verified, missing = {}, []
-        for repo_id, delivery in selected:
-            try:
-                original = load_original(repo_id, delivery)
-            finally:
-                _require_unchanged(read, data)
-            if original is None:
-                missing.append(dict(repo_id=repo_id, delivery=delivery))
-            else:
-                key = _window_key((repo_id, delivery))
-                _, verified[key] = _verify_sweep_original(rows, original, expected=key)
-        return dict(summary=_sweep_locked(path, read, data, verified, query),
-                    missing=missing, next_cursor=next_cursor)
+            key = _window_key((repo_id, delivery))
+            _, verified[key] = _verify_sweep_original(rows, original, expected=key)
+    return dict(summary=_sweep_locked(path, read, data, verified, query,
+                                       check_progress=check_progress),
+                missing=missing, next_cursor=next_cursor)
+
+
+def _saved_window_cursor(data, saved):
+    if saved is None:
+        return None
+    require(shape(saved, {'instance_sha256', 'next_cursor', 'missing'})
+            and text_is(saved['instance_sha256'], data['instance_sha256'])
+            and type(saved['missing']) is list and len(saved['missing']) <= 32,
+            'invalid saved PR sweep progress')
+    missing = []
+    for row in saved['missing']:
+        require(shape(row, {'repo_id', 'delivery'}), 'invalid saved PR sweep missing row')
+        pair = _window_pair([row['repo_id'], row['delivery']])
+        require(_window_key(pair) in data['receipts'] and (not missing or missing[-1] < pair),
+                'invalid saved PR sweep missing order or identity')
+        missing.append(pair)
+    cursor = saved['next_cursor']
+    if cursor is not None:
+        require(type(cursor) is dict and 'last' in cursor, 'invalid saved PR sweep cursor')
+        last = _window_pair(cursor['last'])
+        require(not missing or missing[-1] <= last, 'saved missing PR lies beyond its window')
+    return cursor
+
+
+def sweep_saved(directory, instance, *, progress_dir, load_original, query):
+    """Run and save one query-only window under the original checkpoint lock.
+
+    A crash before the progress save may repeat lookups for still-pending rows.
+    Committed outcomes are retained. The lock coordinates cooperating callers;
+    it does not prevent rollback or interference by noncooperating writers.
+    """
+    require(callable(load_original) and callable(query), 'invalid PR sweep callbacks')
+    with _checkpoint_reader(directory, instance) as (path, read):
+        data = read()
+        progress_path, read_progress = _progress_store(directory, progress_dir, 'sweep-progress.json')
+        saved, stamp = read_progress()
+        cursor = _saved_window_cursor(data, saved)
+
+        def check_progress():
+            require(read_progress()[1] == stamp, 'saved PR sweep progress changed')
+
+        result = _sweep_window(path, read, data, cursor, load_original, query,
+                               check_progress=check_progress)
+        _require_unchanged(read, data)
+        check_progress()
+        atomic_json(progress_path, dict(instance_sha256=data['instance_sha256'],
+                                        next_cursor=result['next_cursor'], missing=result['missing']))
+        return result
