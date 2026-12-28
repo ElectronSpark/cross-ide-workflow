@@ -29,7 +29,7 @@ REPAIR = ('batch-resume-pilot', 'batch-resume-tests', 'repair-receipt-tests',
           's718-receipt', 's718-parallel', 's719-plan', 'repair-binding',
           'revision-inspection', 'repair-handoff-tests', 's719-handoff')
 REPLAY = ('s720-packet', 's720-replay', 's720-resume')
-REPORT = ('s722-replay', 's722-dispute')
+REPORT = ('s722-replay', 's722-dispute', 'replay-relay-tests', 's722-relay')
 MARKER = b'WORKFLOW_S7_SYNTHETIC_EXECUTOR_ONLY_V1'
 PRIVATE = 'private-child-output-must-not-leak'
 OLD_VERSION = '5.45.0'
@@ -110,6 +110,9 @@ class ContinuitySuite(unittest.TestCase):
                 f'PASS S7.22b {self.replay_version}: unresolved and different block acceptance, '
                 'matched permits explicit acceptance',
             ],
+            's722-relay': [
+                'PASS S7.22d replay relay: different confirmed, matched pending, restart without resend',
+            ],
             's720-resume': ['PASS Pilot replay receipt: lost final read, cold history and no rerun'],
             's718-parallel': [
                 'S7.18b 通过 · 同岗双故障分别查效，原查无未重发，两池分步恢复，无派发',
@@ -138,7 +141,7 @@ class ContinuitySuite(unittest.TestCase):
             return ('初始化完成 pilot · http://127.0.0.1:55716\n'
                     'S7.16i 通过 · 33 条历史按双号分页，冷启后查到末条冲突，无重发\n', '')
         strict_counts = {'repair-handoff-tests': 7, 'pr-audit-tests': 3, 'pr-sweep-tests': 7,
-                         'pr-pages-tests': 5}
+                         'pr-pages-tests': 5, 'replay-relay-tests': 10}
         if phase.name in strict_counts:
             count = strict_counts[phase.name]
             return '', f"{'.' * count}\n{'-' * 70}\nRan {count} tests in 0.230s\n\nOK\n"
@@ -943,7 +946,10 @@ class ContinuitySuite(unittest.TestCase):
         self.assertEqual(tuple(phase.name for phase in self.commands), REPLAY + REPORT)
         self.assertIn(self.previous_report, self.versions)
         self.assertIn(self.previous_replay, self.versions)
-        report, dispute = self.commands[-2:]
+        report, dispute, unit, relay = self.commands[-4:]
+        self.assertEqual(Path(unit.command[-1]).name, 'test_replay_relay.py')
+        self.assertEqual(relay.command[-4:], (self.host, self.fixture, '--expected-version', self.replay_version))
+        self.assertNotIn(self.previous_report, relay.command)
         self.assertIn(self.previous_report, report.command)
         self.assertNotIn(self.previous_report, dispute.command)
         self.assertNotIn(self.previous_report, self.commands[0].command)
@@ -1000,7 +1006,7 @@ class ContinuitySuite(unittest.TestCase):
         result, output, _ = self.cli('--suite', 'replay', '--previous-report', self.previous_report)
         self.assertEqual(result, 1)
         self.assertEqual(json.loads(output)['report_cross_version'], 'passed')
-        self.assertEqual(tuple(phase.name for phase in self.commands), REPLAY + REPORT)
+        self.assertEqual(tuple(phase.name for phase in self.commands), REPLAY + REPORT[:2])
         self.commands.clear()
         self.exit_fail = 's720-replay'
         result, output, _ = self.cli('--suite', 'replay', '--previous-report', self.previous_report)
@@ -1075,6 +1081,50 @@ class ContinuitySuite(unittest.TestCase):
                 self.assertEqual([row['phase'] for row in json.loads(output)['phases'] if not row['passed']],
                                  [failed])
 
+
+    def test_relay_requires_all_ten_tests_and_exact_pilot_marker(self):
+        self.replay_version = '5.51.0'
+        for defect in ('nine-tests', 'wrong-marker'):
+            with self.subTest(defect=defect):
+                self.commands.clear()
+
+                def alter(phase, stdout, stderr):
+                    if defect == 'nine-tests' and phase.name == REPORT[-2]:
+                        return stdout, stderr.replace('..........', '.........').replace('Ran 10 tests', 'Ran 9 tests')
+                    if defect == 'wrong-marker' and phase.name == REPORT[-1]:
+                        return stdout.replace('matched pending', 'matched confirmed'), stderr
+                    return stdout, stderr
+
+                self.alter = alter
+                result, output, _ = self.cli('--suite', 'replay', '--previous-report', self.previous_report)
+                self.assertEqual(result, 1)
+                self.assertEqual(json.loads(output)['report_cross_version'], 'passed')
+                executed = REPLAY + (REPORT[:-1] if defect == 'nine-tests' else REPORT)
+                self.assertEqual(tuple(phase.name for phase in self.commands), executed)
+
+    def test_relay_dependency_required_only_for_report_comparison(self):
+        entry = self.checks / 's713_backend.py'
+        entry.touch()
+        for name in (*runner.REPLAY_SCRIPTS, *runner.REPLAY_DEPENDENCIES,
+                     *runner.REPORT_SCRIPTS, *runner.REPORT_DEPENDENCIES):
+            (self.checks / name).touch()
+        with patch.object(runner, '__file__', str(entry)):
+            for name in ('test_replay_relay.py', 's722_relay.py', 'repair_replay_relay.py', 's76.py'):
+                with self.subTest(name=name):
+                    path = self.checks / name
+                    self.assertEqual(runner.checks_directory(replay=True, replay_reports=True), self.checks)
+                    path.unlink()
+                    try:
+                        with self.assertRaises(ValueError):
+                            runner.checks_directory(replay=True, replay_reports=True)
+                        self.assertEqual(runner.checks_directory(replay=True), self.checks)
+                    finally:
+                        path.touch()
+
+            entry_only = self.checks / 's4_mcp.py'
+            entry_only.unlink(missing_ok=True)
+            self.assertFalse(entry_only.exists())
+            self.assertEqual(runner.checks_directory(replay=True, replay_reports=True), self.checks)
 
 if __name__ == '__main__':
     unittest.main()

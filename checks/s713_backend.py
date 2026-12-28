@@ -33,8 +33,13 @@ REPAIR_SCRIPTS = ('test_repair_receipt.py', 's718_receipt.py', 's718_parallel.py
 REPAIR_DEPENDENCIES = ('batch_revision_scan.py', 'repair_handoff.py', 'batch_git.py')
 REPLAY_SCRIPTS = ('s720_packet.py', 's720_replay.py', 's720_resume.py')
 REPLAY_DEPENDENCIES = (*REPAIR_DEPENDENCIES, 'repair_replay.py', 'repair_replay_receipt.py', 's719_handoff.py')
-REPORT_SCRIPTS = ('s722_replay.py', 's722_dispute.py')
-REPORT_DEPENDENCIES = ('s712_escalation.py', 'test_revision_inspection.py')
+REPORT_SCRIPTS = ('s722_replay.py', 's722_dispute.py', 'test_replay_relay.py', 's722_relay.py')
+REPORT_DEPENDENCIES = ('s712_escalation.py', 's76.py', 'test_revision_inspection.py', 'repair_replay_relay.py',
+                       's715_boundary.py', 's719_plan.py', 's714_handoff.py', 's715_roles.py',
+                       's77.py', 'smoke.py', 'test_repair_binding.py', 's4_web.py', 's4b_web.py',
+                       's79_roles.py', 's7_native.py', 'rollout_drill.py', 'verify_snapshot.py',
+                       's79_browser.py', 's77_admit.py', 's77_fair.py', 's77_recovery.py',
+                       's77_repair.py', 's77_wake.py')
 PREVIOUS_REPAIR_VERSION = '5.47.0'
 PREVIOUS_REPLAY_VERSION = '5.49.0'
 PREVIOUS_REPORT_VERSION = '5.50.0'
@@ -456,6 +461,11 @@ def replay_phases(checks, programs, version):
             Phase('s722-dispute', (*python, checks / REPORT_SCRIPTS[1], *common), inputs,
                   markers=(f'PASS S7.22b {version}: unresolved and different block acceptance, '
                            'matched permits explicit acceptance',), exact_markers=True, timeout=600),
+            Phase('replay-relay-tests', (*python, checks / REPORT_SCRIPTS[2]), (),
+                  test_count=10, strict_test_output=True),
+            Phase('s722-relay', (*python, checks / REPORT_SCRIPTS[3], *common), inputs,
+                  markers=('PASS S7.22d replay relay: different confirmed, matched pending, restart without resend',),
+                  exact_markers=True, timeout=600),
         )
     return selected
 
