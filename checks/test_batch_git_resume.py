@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -42,9 +43,42 @@ print(json.dumps(dict(id=hashlib.sha256(encoded).hexdigest(), report=report)), f
 '''
 
 
+_EXTENDED = '\\\\?\\'
+
+
+def _local_windows_path(path):
+    drive = path.drive
+    return (path.is_absolute() and len(drive) == 2 and drive[1] == ':'
+            and drive[0].isascii() and drive[0].isalpha())
+
+
+def fixture_directory():
+    if os.name != 'nt':
+        return tempfile.TemporaryDirectory()
+    parent = Path(tempfile.gettempdir())
+    runner.require(_local_windows_path(parent), 'fixture TEMP must be an absolute local drive path')
+    for ancestor in (*reversed(parent.parents), parent):
+        runner.physical(ancestor, stat.S_ISDIR)
+    parent = parent.resolve(strict=True)
+    runner.require(_local_windows_path(parent), 'fixture TEMP must resolve to a local drive path')
+    # Account for mkdtemp's name, both report hashes and a possible ref lock.
+    suffix = Path('tmpXXXXXXXX', 'repo', '.git', 'refs', 'workflow', 'repair-reports',
+                  'x' * 64, 'x' * 64 + '.lock')
+    longest = len(str(parent / suffix).encode('utf-16-le')) // 2
+    if longest >= 260:
+        return tempfile.TemporaryDirectory(dir=_EXTENDED + str(parent))
+    return tempfile.TemporaryDirectory(dir=parent)
+
+
 class ResumeTest(unittest.TestCase):
     def setUp(self):
-        self.local = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        temporary = self.enterContext(fixture_directory())
+        # Windows resolve() retains an explicit extended prefix. Drop only the
+        # prefix we supplied for cleanup before passing the path to Git.
+        visible = temporary.removeprefix(_EXTENDED) if os.name == 'nt' else temporary
+        self.local = Path(visible).resolve(strict=True)
+        if os.name == 'nt':
+            runner.require(_local_windows_path(self.local), 'Git fixture requires a normal local path')
         self.repo = self.local / 'repo'
         self.repo.mkdir()
         runner.git(self.repo, 'init')
