@@ -1,5 +1,10 @@
 # Rust 模块划分与接口约定 · 第四版
 
+<a id="s714"></a>
+## S7.14 [接续与回执核对](s714.md)
+
+写入权沿用 `workflow-store::cutover::Gate`，`workflow-host/tests/cutover_ingress.rs` 验证接收和落账的次序。协作命令和回执仍属于 `bootstrap/team.rs`，进程令牌由 `bootstrap/web.rs` 持有。换代试验不增加生产写入口。
+
 <a id="s713"></a>
 ## S7.13 复验与批次接续
 
