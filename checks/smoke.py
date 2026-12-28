@@ -62,8 +62,9 @@ def exercise(root,engine):
                     "root=Path(__file__).parent\n(root/'started').touch()\n"
                     "for i in range(300):\n if (root/'finished').exists(): break\n time.sleep(.05)\n"
                     "else: raise SystemExit(3)\n"+check.read_text(),encoding='utf8')
+    slow_pin=sha(slow.read_bytes())
     with ThreadPoolExecutor(max_workers=1) as pool:
-        pending=pool.submit(run,rows[:4],base,slow,sha(slow.read_bytes()))
+        pending=pool.submit(run,rows[:4],base,slow,slow_pin)
         until=time.monotonic()+16
         while not start.exists() and time.monotonic()<until and not pending.done():
             time.sleep(.05)
@@ -109,8 +110,32 @@ def exercise(root,engine):
     ok=run(repaired,r['tip'])
     assert ok['report']['passed']==[1,2] and not ok['report']['excluded']
     assert git(repo,'show',ok['report']['tip']+':z')=='3'
+    # Re-author the dependent on the verified old tip while retaining its prerequisite.
+    dependent=root/'repair-4'
+    git(repo,'worktree','add','-b','repair-dependent-4',str(dependent),r['tip'])
+    assert git(dependent,'rev-parse','HEAD')==r['tip']
+    recovered=repaired+[dict(pr=4,jobs=[4],head=save(dependent,'t',7),needs=[1])]
+    new_heads={change['head'] for change in recovered}
+    assert len(new_heads)==3 and new_heads.isdisjoint(change['head'] for change in rows)
+    assert all(git(repo,'merge-base',r['tip'],head)==r['tip'] for head in new_heads)
+    full=run(recovered,r['tip'],slow,slow_pin)
+    report=full['report']
+    assert report['batch']['base']==r['tip'] and report['suite']==r['suite']==slow_pin
+    assert report['batch']['changes'][-1]['needs']==[1]
+    assert report['passed']==[1,2,4] and not report['excluded'] and not report['diagnosis']
+    assert all(attempt['outcome']=='passed' for attempt in report['attempts'])
+    assert [git(repo,'show',report['tip']+':'+name) for name in 'xyzt']==['4','4','3','7']
+
+    # Each negative is backed by a genuinely executed, registrable test report.
+    partial=run(repaired,r['tip'],slow,slow_pin)
+    wrong_suite=run(recovered,r['tip'])
+    no_dependency=run(recovered[:-1]+[dict(recovered[-1],needs=[])],r['tip'],slow,slow_pin)
+    assert partial['report']['passed']==[1,2] and partial['report']['suite']==slow_pin
+    assert wrong_suite['report']['passed']==[1,2,4] and wrong_suite['report']['suite']!=slow_pin
+    assert no_dependency['report']['passed']==[1,2,4] and no_dependency['report']['suite']==slow_pin
+
     print('PASS branch isolation, concurrent fixed suite, interaction, conflict, retry and repair')
-    return good,failure,conflict,ok
+    return good,failure,conflict,ok,(full,partial,wrong_suite,no_dependency)
 
 
 def record(p,packet,want=200):
@@ -118,8 +143,78 @@ def record(p,packet,want=200):
     return p.call('team',msg,want=want).get('result')
 
 
+def verify_repair_link(p,bad,full,partial,wrong_suite,no_dependency):
+    for packet in (full,partial,wrong_suite,no_dependency):
+        assert record(p,packet)['issue'] is None
+
+    reason='复核原故障及未归责前置影响，固定套件重测通过'
+    fields=dict(old=bad['id'],next=full['id'],issue=6,reason=reason)
+    p.issue(4)
+    old_state=p.status()
+    assert len(old_state['items'])==7
+    original_issue=next(job for job in old_state['items'] if job['id']==fields['issue'])
+    original_pr4=next(line for line in original_issue['detail'].splitlines() if line.startswith('PR 4 '))
+    assert '工单 [4]' in original_pr4 and '等待前置，未归责' in original_pr4
+    original_rows={row['id']:row for row in old_state['team']['integration']}
+    assert original_rows[bad['id']]['affected']==[1,2]
+
+    def denied(*,actor=1,**overrides):
+        payload=dict(fields,**overrides)
+        p.call('team',request(p,'integration','link_repair',**payload),actor=actor,want=409)
+        state=p.status()
+        assert state['items']==old_state['items']
+        assert state['team']['integration']==old_state['team']['integration']
+
+    denied(actor=4)
+    denied(next=partial['id'])
+    denied(next=wrong_suite['id'])
+    denied(next=no_dependency['id'])
+    denied(issue=7)
+
+    command=request(p,'integration','link_repair',**fields)
+    linked=p.call('team',command)['result']
+    assert all(linked[key]==value for key,value in fields.items())
+    assert type(linked['at']) is int and linked['at']>0
+    assert linked['source']=='controller_linked_evidence'
+    assert linked['affected']==[1,2] and linked['dependency_only']==[4]
+
+    def check_persisted():
+        state=p.status()
+        assert state['items']==old_state['items'] and not native.calls(p)
+        for key in ('used','remaining','pending','groups'):
+            assert native.native(state)[key]==native.native(old_state)[key]
+        rows={row['id']:row for row in state['team']['integration']}
+        assert rows.keys()==original_rows.keys()
+        for batch_id, prior in original_rows.items():
+            row=rows[batch_id]
+            if batch_id in (bad['id'],full['id']):
+                assert row['repair']==linked
+            assert {key:value for key,value in row.items() if key!='repair'}=={
+                key:value for key,value in prior.items() if key!='repair'
+            }
+        assert rows[bad['id']]['affected']==[1,2] and rows[bad['id']]['issue']==6
+        assert rows[full['id']]['issue'] is None
+
+    check_persisted()
+    assert p.call('team',command)['result']=={'replay':True}
+    duplicate=request(p,'integration','link_repair',**fields)
+    assert p.call('team',duplicate)['result']==dict(linked,unchanged=True)
+    altered=request(p,'integration','link_repair',**dict(fields,reason='重复请求试图改写原复验依据'))
+    p.call('team',altered,want=409)
+    rebound=request(p,'integration','link_repair',**dict(fields,issue=7))
+    p.call('team',rebound,want=409)
+    check_persisted()
+    p.action('stop')
+    assert p.p.wait(15)==0
+    p.start()
+    check_persisted()
+    assert p.call('team',command)['result']=={'replay':True}
+    check_persisted()
+    print('PASS full repair linked to original issue, dependency unblamed, persisted through restart')
+
+
 def web(exe,proofs,gui):
-    good,bad,conflict,repair=proofs
+    good,bad,conflict,repair,link_proofs=proofs
     with trial(exe) as p:
         for i in range(5):
             p.action('new',title='branch '+str(i+1),detail='independent')
@@ -148,6 +243,7 @@ def web(exe,proofs,gui):
         assert len(p.status()['team']['integration'])==4
         assert record(p,conflict)['issue']==7 and len(p.status()['items'])==7
         print('PASS no success tickets, one issue per failed batch, stale/tampered evidence and restart')
+        verify_repair_link(p,bad,*link_proofs)
 
 
 def dispatch(p,proof):

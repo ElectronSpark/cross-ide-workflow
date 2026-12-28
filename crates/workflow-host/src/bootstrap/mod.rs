@@ -194,6 +194,12 @@ fn reader_features(tx: &dyn Tx, trust: bool, delivery: bool, stages: bool) -> Re
     if tx.get("office", "batches_v1")?.is_some() {
         features.push("batches-v1");
     }
+    if tx.get("office", batches::REPAIR_KEY)?.is_some() {
+        if !features.contains(&"batches-v1") {
+            return Err(Error::InvalidData);
+        }
+        features.push("batch-repairs-v1");
+    }
     if let Some(version) = tx.get("office", "priority_version")? {
         if version != b"1" {
             return Err(Error::InvalidData);

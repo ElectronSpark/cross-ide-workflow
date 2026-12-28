@@ -1,14 +1,22 @@
 //! Integration imports do not approve publication, budgets or delivery.
 use super::*;
 use crate::batch::Report;
+mod repair;
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Record {
-    op: String,
-    id: String,
-    report: Report,
-    reason: String,
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum Command {
+    Record {
+        id: String,
+        report: Report,
+        reason: String,
+    },
+    LinkRepair {
+        old: String,
+        next: String,
+        issue: u64,
+        reason: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -21,17 +29,17 @@ struct Entry {
 }
 
 const KEY: &str = "batches_v1";
+pub(super) const REPAIR_KEY: &str = "batch_repairs_v1";
 
 pub(super) fn check_call(bytes: &[u8]) -> R<()> {
     #[derive(Deserialize)]
     struct Request {
-        body: Record,
+        #[serde(rename = "body")]
+        _body: Command,
     }
-    let req: Request = serde_json::from_slice(bytes).map_err(|_| "报告格式或字段无效")?;
-    if req.body.op != "record" {
-        return Err("未知集成操作".into());
-    }
-    Ok(())
+    serde_json::from_slice::<Request>(bytes)
+        .map(|_| ())
+        .map_err(|_| "集成操作格式或字段无效".into())
 }
 fn load(tx: &dyn Tx) -> Result<Vec<Entry>, Error> {
     match tx.get("office", KEY)? {
@@ -49,6 +57,7 @@ fn card(entry: &Entry) -> Value {
 }
 pub(super) fn view(tx: &dyn Tx, s: &Office) -> Result<Value, Error> {
     let entries = load(tx)?;
+    let repairs = repair::projections(tx, s, &entries)?;
     let mut seen = std::collections::BTreeSet::new();
     let mut out = vec![];
     for entry in entries.iter().rev() {
@@ -69,17 +78,38 @@ pub(super) fn view(tx: &dyn Tx, s: &Office) -> Result<Value, Error> {
         {
             return Err(Error::InvalidData);
         }
-        out.push(card(entry));
+        let mut projected = card(entry);
+        if let Some(link) = repairs.get(&r.id()) {
+            projected["repair"] = link.clone();
+        }
+        out.push(projected);
     }
     Ok(Value::Array(out))
 }
 
 pub(super) fn apply(tx: &mut dyn Tx, s: &mut Office, b: &Value) -> Result<R<Value>, Error> {
-    let c: Record = serde_json::from_value(b.clone()).map_err(|_| Error::InvalidData)?;
-    let r = c.report;
-    let reason = c.reason.trim();
+    let command: Command = serde_json::from_value(b.clone()).map_err(|_| Error::InvalidData)?;
+    match command {
+        Command::Record { id, report, reason } => record(tx, s, id, report, &reason),
+        Command::LinkRepair {
+            old,
+            next,
+            issue,
+            reason,
+        } => repair::apply(tx, s, &old, &next, issue, &reason),
+    }
+}
+
+fn record(
+    tx: &mut dyn Tx,
+    s: &mut Office,
+    id: String,
+    r: Report,
+    reason: &str,
+) -> Result<R<Value>, Error> {
+    let reason = reason.trim();
     if r.validate().is_err()
-        || c.id != r.id()
+        || id != r.id()
         || reason.is_empty()
         || reason.chars().count() > 300
         || reason.contains('\0')
@@ -87,7 +117,7 @@ pub(super) fn apply(tx: &mut dyn Tx, s: &mut Office, b: &Value) -> Result<R<Valu
         return Ok(Err("批次、依据或可重放测试证据不完整".into()));
     }
     let mut entries = load(tx)?;
-    if let Some(old) = entries.iter().find(|e| e.report.id() == c.id) {
+    if let Some(old) = entries.iter().find(|e| e.report.id() == id) {
         return Ok(if old.report == r {
             Ok(json!({"unchanged":true,"issue":old.issue}))
         } else {
@@ -105,7 +135,7 @@ pub(super) fn apply(tx: &mut dyn Tx, s: &mut Office, b: &Value) -> Result<R<Valu
     let issue = if r.diagnosis.is_empty() {
         None
     } else {
-        let title = format!("集成故障 · {} · 复核与重试", &c.id[..12]);
+        let title = format!("集成故障 · {} · 复核与重试", &id[..12]);
         let failed = r
             .attempts
             .iter()
@@ -114,7 +144,7 @@ pub(super) fn apply(tx: &mut dyn Tx, s: &mut Office, b: &Value) -> Result<R<Valu
             .collect::<std::collections::BTreeSet<_>>();
         let mut detail = format!(
             "批次 {}，失败类型 {:?}，最小复现 PR 组 {:?}。\n原基线 {}，通过重试的候选 {}，套件 {}。\n",
-            c.id,
+            id,
             failed,
             r.diagnosis,
             r.batch.base,
@@ -135,12 +165,12 @@ pub(super) fn apply(tx: &mut dyn Tx, s: &mut Office, b: &Value) -> Result<R<Valu
             }
         }
         detail.push_str("按原工单分别核查导致失败的差异和组合，补回归。仅在验证过的新基线上调回被剔除的改动，重测完整批次并交独验。没有源文件或运行证据时报告缺项，不得推测根因、代签或发布。");
-        let id = match engine::design_order(s, title, &detail) {
-            Ok(id) => id,
+        let issue = match engine::design_order(s, title, &detail) {
+            Ok(issue) => issue,
             Err(e) => return Ok(Err(e)),
         };
-        s.items.last_mut().ok_or(Error::InvalidData)?.origin = format!("批量集成 · {}", c.id);
-        Some(id)
+        s.items.last_mut().ok_or(Error::InvalidData)?.origin = format!("批量集成 · {id}");
+        Some(issue)
     };
     entries.push(Entry {
         report: r,
@@ -153,5 +183,5 @@ pub(super) fn apply(tx: &mut dyn Tx, s: &mut Office, b: &Value) -> Result<R<Valu
         KEY,
         serde_json::to_vec(&entries).map_err(|_| Error::InvalidData)?,
     )?;
-    Ok(Ok(json!({"id":c.id,"issue":issue})))
+    Ok(Ok(json!({"id":id,"issue":issue})))
 }
