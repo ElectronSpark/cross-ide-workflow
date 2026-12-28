@@ -1,4 +1,4 @@
-"""Run the S7.13h backend checks with prebuilt, trusted local binaries."""
+"""Run the S7.13h backend checks, optionally with the continuity suite."""
 import argparse
 from dataclasses import dataclass
 import hashlib
@@ -16,6 +16,9 @@ import time
 
 MARKER = b'WORKFLOW_S7_SYNTHETIC_EXECUTOR_ONLY_V1'
 SCRIPTS = ('s712_escalation.py', 'batch_resume_pilot.py', 'test_batch_git_resume.py', 'smoke.py', 'remote_events.py')
+CONTINUITY_SCRIPTS = ('s714_handoff.py', 's714_settle.py', 's715_roles.py', 's715_delegate.py',
+                      's715_boundary.py', 's715_discover.py', 's77.py')
+PREVIOUS_VERSION = '5.45.0'
 SYSTEM_ENV = {'PATH', 'SYSTEMROOT', 'WINDIR', 'SYSTEMDRIVE', 'COMSPEC', 'PATHEXT',
               'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMDATA', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA'}
 
@@ -70,9 +73,12 @@ def digest_matches(programs, pinned, names):
         return False
 
 
-def checks_directory():
+def checks_directory(continuity=False):
     checks = Path(__file__).resolve(strict=True).parent
     require(all((checks / script).is_file() for script in SCRIPTS), 'Required sibling backend check scripts are unavailable')
+    if continuity:
+        require(all((checks / script).is_file() for script in CONTINUITY_SCRIPTS),
+                'Required sibling continuity check scripts are unavailable')
     return checks
 
 
@@ -124,6 +130,7 @@ class Phase:
     unit_tests: bool = False
     prefixes: tuple = ()
     timeout: int = 300
+    records: tuple = ()
 
     def verified(self, stdout, stderr):
         lines = stdout.splitlines()
@@ -132,7 +139,39 @@ class Phase:
             return (sum(re.fullmatch(r'Ran 11 tests in [0-9]+(?:\.[0-9]+)?s', line) is not None
                         for line in output) == 1 and output.count('OK') == 1)
         return (all(lines.count(marker) == 1 for marker in self.markers)
-                and all(sum(line.startswith(prefix) for line in lines) == 1 for prefix in self.prefixes))
+                and all(sum(line.startswith(prefix) for line in lines) == 1 for prefix in self.prefixes)
+                and (not self.records or records_match(lines, self.records)))
+
+
+def unique_json_object(pairs):
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise ValueError('Duplicate JSON key in scenario evidence')
+    return value
+
+
+def same_json_value(actual, expected):
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, list):
+        return len(actual) == len(expected) and all(same_json_value(a, b) for a, b in zip(actual, expected))
+    if isinstance(expected, dict):
+        return actual.keys() == expected.keys() and all(same_json_value(actual[key], value)
+                                                        for key, value in expected.items())
+    return actual == expected
+
+
+def records_match(lines, expected):
+    try:
+        records = [json.loads(line, object_pairs_hook=unique_json_object)
+                   for line in lines if line.lstrip().startswith('{')]
+    except (ValueError, RecursionError):
+        return False
+    return len(records) == len(expected) and all(
+        isinstance(record, dict)
+        and all(key in record and same_json_value(record[key], value) for key, value in fields.items())
+        for record, fields in zip(records, expected)
+    )
 
 
 def phases(checks, programs, pinned):
@@ -163,6 +202,54 @@ def phases(checks, programs, pinned):
             'PASS real two-parent Git fixture, original batch protocol, bound event replay and conflict refusal',
         )),
         Phase('s5b', (lab, 's5b'), ('lab',), prefixes=('H3 ', 'H4 ', 'H5 ', 'H6 ')),
+    )
+
+
+def continuity_phases(checks, programs, pinned, version):
+    python = (sys.executable, '-I', '-B', '-X', 'utf8')
+    host, fixture = programs['host'], programs['fixture']
+    host_marker = f'host {pinned["host"]}'
+    fixture_marker = f'{host_marker} fixture {pinned["fixture"]}'
+    handoff = ('S7.14b 通过 ·',)
+    previous_args = ()
+    role_inputs = ('host',)
+    delegate_rows = tuple(
+        dict(synthetic=True, scenario=scenario, jobs=jobs, channel_used=0, runs=0)
+        for scenario, jobs in (('permissions', 0), ('withdrawals', 0), ('generations', 0),
+                               ('withdraw_with_job', 1), ('verify_with_job', 1))
+    )
+    if 'previous' in programs:
+        previous_args = ('--previous', programs['previous'])
+        role_inputs += ('previous',)
+        handoff += ('S7.14b 跨版本通过 ·',)
+        delegate_rows += (dict(synthetic=True, scenario='downgrade', previous=PREVIOUS_VERSION,
+                               jobs=0, channel_used=0, runs=0),)
+    return (
+        Phase('s714-handoff', (*python, checks / CONTINUITY_SCRIPTS[0], host, *previous_args),
+              role_inputs, prefixes=handoff),
+        Phase('s714-settle', (*python, checks / CONTINUITY_SCRIPTS[1], host, fixture),
+              ('host', 'fixture'), markers=(fixture_marker,), timeout=600,
+              records=(dict(synthetic=True, job=1, attempt=1, process_interruptions=2,
+                            accepted=[1, 2], codex_calls=6, quota_used=6),)),
+        Phase('s715-roles', (*python, checks / CONTINUITY_SCRIPTS[2], host), ('host',),
+              markers=(host_marker,), records=(dict(synthetic=True, incident=1, reports=2, verified=1,
+                                                    observer_revoked=True, jobs=0, channel_used=0, runs=0),)),
+        Phase('s715-delegate', (*python, checks / CONTINUITY_SCRIPTS[3], host, *previous_args),
+              role_inputs, markers=(host_marker,), records=delegate_rows),
+        Phase('s715-boundary', (*python, checks / CONTINUITY_SCRIPTS[4], host, fixture),
+              ('host', 'fixture'), prefixes=('S7.15c selfhost 通过 ·', 'S7.15c pilot 通过 ·')),
+        Phase('s715-discover', (*python, checks / CONTINUITY_SCRIPTS[5], host), ('host',),
+              markers=(host_marker,), records=(
+                  dict(synthetic=True, scenario='repair_assignment_discovery', jobs=0, channel_used=0, runs=0),
+                  dict(synthetic=True, scenario='repair_assignment_hidden_with_job', jobs=1, channel_used=0, runs=0),
+              )),
+        Phase('s77', (*python, checks / CONTINUITY_SCRIPTS[6], host, fixture, '--expected-version', version),
+              ('host', 'fixture'), timeout=600, prefixes=(
+                  'A: canonical identity,', 'B: shared parent budget,', 'C: unresolved dependencies,',
+                  'D: two-pool admission,', 'E: A1 waiting at work,', 'E: A1 waiting at check,',
+                  'E: deadline once', 'F: expired in-flight permit', 'F: sealed launch,',
+                  'G: unauthorized P0 rejected,', 'G: cycle rejected,', 'H: same cause merged,',
+              )),
     )
 
 
@@ -205,36 +292,78 @@ def report_destination(path, checks):
     return target
 
 
+def read_version(program, directory):
+    code, stdout, _ = launch((program, '--version'), directory, child_environment(directory), timeout=15)
+    version = re.fullmatch(r'KMOrchestrator（KanaMemoryOrchestrator） ([0-9]+\.[0-9]+\.[0-9]+)\s*', stdout)
+    return version[1] if code == 0 and version is not None else None
+
+
 def run(args):
     start = time.monotonic()
     require(sys.version_info >= (3, 12) and __debug__, 'Use Python 3.12 or later with assertions enabled')
-    checks = checks_directory()
+    continuity = args.suite == 'continuity'
+    if args.previous is not None:
+        require(continuity and args.previous.is_absolute(), '--previous requires continuity and an absolute path')
+    checks = checks_directory(continuity)
     host = isolated(args.host)
     expected = 'workflow.exe' if os.name == 'nt' else 'workflow'
     require(host.name.casefold() == expected, 'Specify the prebuilt workflow executable')
     programs = {'host':host, 'batch':host.with_name('workflow-batch'+host.suffix),
                 'lab':host.with_name('workflow-lab'+host.suffix), 'fixture':isolated(args.fixture)}
+    if args.previous is not None:
+        programs['previous'] = isolated(args.previous)
+        require(programs['previous'] != host, 'Specify a distinct trusted 5.45.0 host')
     pinned = {name: binary(path, synthetic=name == 'fixture') for name, path in programs.items()}
-    require(len(set(pinned.values())) == len(programs), 'Supply four different compiled executables')
+    require(len(set(pinned.values())) == len(programs),
+            'Supply distinct compiled executables including the previous host' if 'previous' in programs
+            else 'Supply four different compiled executables')
     destination = report_destination(args.report, checks) if args.report else None
     temp_root = isolated(Path(tempfile.gettempdir()))
     expect(temp_root, stat.S_ISDIR)
     require(not temp_root.is_relative_to(checks.parent), 'The temporary directory must be outside the source checkout')
     with tempfile.TemporaryDirectory(prefix='s713-', dir=temp_root) as temporary:
         root = Path(temporary)
-        code, stdout, _ = launch((host, '--version'), root, child_environment(root), timeout=15)
-        version = re.fullmatch(r'KMOrchestrator（KanaMemoryOrchestrator） ([0-9]+\.[0-9]+\.[0-9]+)\s*', stdout)
-        require(code == 0 and version is not None, 'Could not read the local host version')
+        version = read_version(host, root)
+        require(version is not None, 'Could not read the local host version')
+        phases_to_run = phases(checks, programs, pinned)
+        if 'previous' in programs:
+            require(version != PREVIOUS_VERSION, 'Previous and candidate host versions must differ')
+            require(digest_matches(programs, pinned, ('previous',)), 'Previous host changed before the version check')
+            require(read_version(programs['previous'], root) == PREVIOUS_VERSION,
+                    'Previous host must report version 5.45.0')
+            require(digest_matches(programs, pinned, ('previous',)), 'Previous host changed during the version check')
+        if continuity:
+            phases_to_run += continuity_phases(checks, programs, pinned, version)
         results = []
-        for index, phase in enumerate(phases(checks, programs, pinned), 1):
-            work = root / str(index)
-            work.mkdir()
-            results.append(run_phase(phase, work, programs, pinned))
+        for index, phase in enumerate(phases_to_run, 1):
+            if continuity:
+                progress = f'[{index}/{len(phases_to_run)}] {phase.name}'
+                phase_start = time.monotonic()
+                print(f'{progress} started', file=sys.stderr, flush=True)
+            row = None
+            try:
+                work = root / str(index)
+                work.mkdir()
+                row = run_phase(phase, work, programs, pinned)
+                results.append(row)
+            finally:
+                if continuity:
+                    elapsed = time.monotonic() - phase_start
+                    outcome = 'passed' if row is not None and row['passed'] else 'failed'
+                    print(f'{progress} {outcome} in {elapsed:.3f}s', file=sys.stderr, flush=True)
         stable = digest_matches(programs, pinned, programs)
     if not stable:
         print('program digest changed by the end of acceptance', file=sys.stderr, flush=True)
-    result = {'version':version[1], 'sha256':pinned, 'phases':results, 'programs_unchanged':stable,
+    result = {'version':version, 'sha256':pinned, 'phases':results, 'programs_unchanged':stable,
               'passed':stable and all(row['passed'] for row in results), 'seconds':round(time.monotonic()-start, 3)}
+    if continuity:
+        result.update(suite='continuity', cross_version='skipped')
+        if 'previous' in programs:
+            cross_phases = {row['phase']: row['passed'] for row in results}
+            cross_ok = (cross_phases['s714-handoff'] and cross_phases['s715-delegate']
+                        and digest_matches(programs, pinned, ('host', 'previous')))
+            result.update(cross_version='passed' if cross_ok else 'failed', previous_version=PREVIOUS_VERSION)
+            result['passed'] = result['passed'] and cross_ok
     if destination is not None:
         with report_destination(destination, checks).open('x', encoding='ascii', newline='\n') as report:
             json.dump(result, report, ensure_ascii=True, indent=2)
@@ -248,6 +377,8 @@ def main():
     parser.add_argument('host', metavar='WORKFLOW', type=Path, help='prebuilt host beside workflow-batch and workflow-lab')
     parser.add_argument('fixture', metavar='FIXTURE', type=Path, help='prebuilt executor compiled from checks/s7_fixture.rs')
     parser.add_argument('--report', type=Path, help='new path for a redacted JSON summary')
+    parser.add_argument('--suite', choices=('s713', 'continuity'), default='s713')
+    parser.add_argument('--previous', type=Path, help='absolute path to a trusted 5.45.0 host for continuity checks')
     args = parser.parse_args()
     try:
         return run(args)
