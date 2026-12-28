@@ -305,10 +305,32 @@
 .s79 input[type=checkbox]{accent-color:var(--sea);width:17px;height:17px;vertical-align:middle}
 @media(max-width:900px){.s79 .rail79{flex-direction:column}.s79 .node79+div:before{content:'↓';left:calc(50% - 8px);top:-28px}.s79 .node79{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between}}
 @media(max-width:740px){.s79 .cols79,.s79 .pair79{grid-template-columns:1fr}.s79 .box79,.s79 .canvas79{padding:11px}.s79 .b79 span{order:3;flex-basis:100%}.s79 .b79{justify-content:space-between}.s79 .line79{flex-wrap:wrap}.s79 .line79 span{flex-basis:55%}.s79 .field79{flex-basis:110px}.s79 .scroll79{max-height:310px}}
+.upgrade .u-metrics,.upgrade .u-flow,.upgrade .u-layers{display:grid;gap:8px}
+.upgrade .u-metrics{grid-template-columns:repeat(4,minmax(0,1fr));margin:0}
+.upgrade .u-metrics div,.upgrade .u-flow li,.upgrade .u-layer{padding:10px 12px;border:1px solid var(--line);border-radius:9px;background:white}
+.upgrade .u-metrics dt{font-size:13px;color:var(--muted)}
+.upgrade .u-metrics dd{margin:3px 0 0;font-weight:650}
+.upgrade .u-flow{grid-template-columns:repeat(5,minmax(0,1fr));list-style:none;margin:0;padding:0}
+.upgrade .u-flow li{font-size:14px;color:var(--muted)}
+.upgrade .u-flow li[aria-current=step]{color:#00584f;background:#dff5ee;border-color:#3a9785;font-weight:700}
+.upgrade .u-layers{grid-template-columns:repeat(5,minmax(0,1fr))}
+.upgrade .u-layer{display:grid;gap:6px;align-content:start}
+.upgrade .u-layer button{padding:7px;line-height:1.35;font-size:14px}
+.upgrade .u-layer button small{display:block;margin-bottom:2px}
+.upgrade .u-list{display:grid;gap:7px;margin:0;padding-inline-start:1.3em}
+.upgrade .u-edges{display:grid;gap:7px;margin:0;padding:0;list-style:none}
+.upgrade .u-edges li{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.upgrade .u-edges button{padding:3px 8px}
+.upgrade [data-u712]{min-height:38px}
+.upgrade .u-case{margin-bottom:3px}
+.upgrade .u-note{border-left:3px solid var(--sea);padding-left:10px}
+@media(max-width:900px){.upgrade .u-layers{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:600px){.upgrade .u-metrics,.upgrade .u-layers{grid-template-columns:repeat(2,minmax(0,1fr))}.upgrade .u-flow{grid-template-columns:1fr;gap:5px}.upgrade .u-flow li{padding:6px 10px}.upgrade .group79 button{flex:1 1 auto}}
+@media print{.upgrade [data-u712],.upgrade [data-v712]{display:none}}
 </style>
 </head>
 <body>
-<header><div class="wrap bar"><div class="brand"><svg viewBox="0 0 36 36" fill="none" aria-hidden="true"><path d="M3 10 18 2l15 8-15 8z" fill="#95EBD3"/><path d="m3 18 15 8 15-8M3 26l15 8 15-8" stroke="#95EBD3" stroke-width="3.2" stroke-linejoin="round"/></svg>KMOrchestrator <span class="meta">第四版 · S7.11 设计</span></div><div class="row"><span class="badge">仅离线演示</span><button class="export" id="export">导出反馈 <span id="count">0</span> ↓</button></div></div><nav id="zones" class="zone wrap" aria-label="设计分区"></nav></header>
+<header><div class="wrap bar"><div class="brand"><svg viewBox="0 0 36 36" fill="none" aria-hidden="true"><path d="M3 10 18 2l15 8-15 8z" fill="#95EBD3"/><path d="m3 18 15 8 15-8M3 26l15 8 15-8" stroke="#95EBD3" stroke-width="3.2" stroke-linejoin="round"/></svg>KMOrchestrator <span class="meta">第四版 · S7.12 设计</span></div><div class="row"><span class="badge">仅离线演示</span><button class="export" id="export">导出反馈 <span id="count">0</span> ↓</button></div></div><nav id="zones" class="zone wrap" aria-label="设计分区"></nav></header>
 <main class="wrap">
 <div class="between lede"><div><h1 id="headline">KMOrchestrator</h1><p id="standfirst">离线设计预览</p></div><div class="cover" id="cover"></div></div>
 <nav class="steps" aria-label="选择设计场景" id="nav"></nav>
@@ -937,7 +959,16 @@ const modelSteps=[
 pages.push(...modelSteps.map(([name,sub,title,intro])=>[name,sub,title,intro,'s711',['S7.11 · '+name,'验收方案']]));
 zones.push(['模型选择','S7.11',modelSteps.map((_,i)=>modelPage+i)]);
 zoneTitles.push(['模型资源与选择策略 · S7.11','离线原型　/　全部为合成样例。仅在本页预览，不发网络请求，不授权、不扣费、不派发。']);
-const zoneOrder=[modelZone,suiteZone,bootZone,designZone,commandZone,resourceZone,wbZone,runZone,runZone+1,0,1,5,4,2,3];
+const upgradePage=pages.length,upgradeZone=zones.length;
+const upgradeSteps=[
+ ['上报与裁决','执行中 · 原号接续','何时应当把问题交回上层？','选择一件在办工单，按执行证据上报。核对影响后，演练裁决和有界等待。'],
+ ['层级与影响','关系 · 范围 · 拟拆分','哪些设计和在办工作受影响？','沿实际关系跳到目标、设计、模块、工单或证据，核对受影响范围、依赖和拟定拆分。'],
+ ['执行策略','工作类型 · 模型 · 宿主授权','下一步适合交给哪个执行端？','切换工作类型和模拟授权，比较普通制作、复杂工作与审查的选择条件。']
+];
+pages.push(...upgradeSteps.map(([name,sub,title,intro])=>[name,sub,title,intro,'s712',['S7.12 · '+name,'验收方案']]));
+zones.push(['升级中心','S7.12',upgradeSteps.map((_,i)=>upgradePage+i)]);
+zoneTitles.push(['升级中心 · S7.12','离线原型　/　使用合成工单、证据与授权。仅在当前页面演练。']);
+const zoneOrder=[upgradeZone,modelZone,suiteZone,bootZone,designZone,commandZone,resourceZone,wbZone,runZone,runZone+1,0,1,5,4,2,3];
 const runButton=(key,label,main=false,disabled=false)=>'<button data-run="'+key+'" '+(main?'class="primary" ':'')+(disabled?'disabled':'')+'>'+label+'</button>';
 const runTicket=(label,state,kind,owner,next,actions='')=>'<section class="ticket '+(kind==='good'?'ready':kind==='plain'?'wait':'')+'"><div class="between"><strong>'+label+'</strong>'+pill(state,kind)+'</div><p>'+owner+'</p><small>'+next+'</small>'+actions+'</section>';
 function runFrame(heading,inner,keys){
@@ -1982,7 +2013,7 @@ function showPage(){
  $('nav').hidden=zones[zone][2].length===1;
  $('nav').classList.toggle('short',zone>=runZone);
  $('nav').classList.toggle('plan79',zone===suiteZone);
- if(zone===suiteZone||zone===modelZone){
+ if(zone===suiteZone||zone===modelZone||zone===upgradeZone){
   for(const name of zones[zone][2].map(i=>pages[i][5][0])){
    if(!topics.includes(name)){topics.push(name);notes[name]={vote:'未评议',note:''};}
   }
@@ -2010,6 +2041,7 @@ function showPage(){
  if(zone===wbZone)workbench.screen();
  if(zone===suiteZone){studio79.screen();saveNote();}
  if(zone===modelZone){modelLab.screen();saveNote();}
+ if(zone===upgradeZone){upgradeLab.screen();saveNote();}
  if(page===1){
  $('demo').innerHTML=split(pick('p','申请者基准优先级',['P0 未核准','P0 已核准','P1','P2','P3','P4'])+pick('mode','资源管理方式',['逻辑预约','只读观测','受控分配'])+pick('condition','当前条件',['安全点已核实','提交临界区','外部效果未知','独立复核中','信号或回读缺失'])+'<label class="check"><input type="checkbox" data-field="stop" '+(choices.stop?'checked':'')+'>存在有效停令</label>');
  schedule();
@@ -2692,9 +2724,216 @@ const modelLab=(()=>{
  });
  return {screen};
 })();
+const upgradeLab=(()=>{
+ const layers=['工程目标','系统设计','模块','工单','执行证据'];
+ const samples=[
+  {
+   name:'付费回件断线',ref:'UP-01',severity:'S1',priority:'P2',suggested:'P1',work:'付费首稿回件接续',
+   cause:'付费首稿已送出，回执连接随后断开。制作结果和实际费用均未核清，再发一次可能重复计费。',
+   scope:'付费制作、额度结算与原单接续',
+   hold:'保留原操作 PAY-041 的预扣与未决回件，暂停该单新增制作。账本查询和已获批的无关工单可继续。',
+   proof:'原操作号已匹配唯一回件及一笔费用，回件摘要与入账依据一致。',
+   resume:'按原操作转入候选核验，使用已获准的后续阶段。付费制作保持单次。',
+   owner:'费用账本与付费通道持有人',
+   objects:[
+    [0,'G-07','每笔外部效果唯一','业务条款要求原请求、回件与费用逐笔绑定。'],
+    [1,'D-04','外部动作接续','结果未决时锁定原操作，只有回件和账实一致后才接续。'],
+    [2,'M-11','付费入口','发出记录可回读，服务回执缺失。'],
+    [2,'M-12','额度账本','预扣仍归 PAY-041，实际入账待核。'],
+    [3,'W-41','回件断线接续','在办原单，制作操作 PAY-041。同一回执未决只保留一处。'],
+    [4,'E-41','已发出、回执缺失','原操作 PAY-041 有出站记录及回执缺失区间，实际费用未知。']
+   ],
+   edges:[
+    ['G-07','D-04','约束设计'],['D-04','M-11','规定发出与查件'],['D-04','M-12','规定预扣与结算'],
+    ['M-11','W-41','当前办理'],['M-12','W-41','持有原预扣'],['G-07','W-41','原单覆盖目标条款'],
+    ['W-41','E-41','保留原件'],['E-41','D-04','触发接续条件复核']
+   ],
+   children:[['A','独立归集原号回件与账单','先定位出站、回件、费用各自水位。'],
+    ['B','修订付费接续判定','依赖 A。沿原操作补齐状态，隔离注入回执丢失及重复回件。'],
+    ['C','核验结算与原单续办','依赖 B。原证据可复现、候选单次结算、相邻未决场景均通过。']]
+  },{
+   name:'跨模块写入冲突',ref:'UP-02',severity:'S2',priority:'P2',suggested:'P2',work:'延长租约续期提示',
+   cause:'原单拟改租约提示。执行中发现资源中心和排程器同时写到期字段，旧版值可覆盖已确认的续期。',
+   scope:'资源租约、排程依赖及依赖该字段的工单',
+   hold:'暂缓共享字段写入，保留现有租约。使用其他资源的工作仍按现有约束办理。',
+   proof:'两模块持有人回读写入点，确认可先隔离交付只读提示。共享字段写入仍保持待重新设计。',
+   resume:'在原授权范围内继续只读提示，沿原单保留跨模块冲突。共享写入另走重设计。',
+   owner:'资源中心与排程器模块持有人',
+   objects:[
+    [0,'G-09','共享资源互斥且可接续','过期与续期冲突时仍保留唯一有效租约。'],
+    [1,'D-09','租约到期和排程约束','明确到期字段的唯一写入者及排程读取版本。'],
+    [2,'M-21','资源中心','现有续期事务会写到期字段。'],
+    [2,'M-22','排程器','恢复路径以旧快照回写同一字段。'],
+    [3,'W-63','租约续期提示','在办原单，原交付只覆盖提示入口。'],
+    [4,'E-63','旧值覆盖续期','隔离重放复现旧快照覆盖新到期值，冲突指向两个写入口。']
+   ],
+   edges:[
+    ['G-09','D-09','约束设计'],['D-09','M-21','规定写入归属'],['D-09','M-22','规定读取水位'],
+    ['M-21','W-63','提供租约状态'],['M-22','W-63','影响恢复路径'],['G-09','W-63','原单只覆盖提示条款'],
+    ['W-63','E-63','保留重放结果'],['E-63','D-09','要求复核写入约束']
+   ],
+   children:[['A','确认两处写入和影响版本','按原证据固定双方水位，列出受影响租约。'],
+    ['B','拟定唯一写入口与迁移约束','依赖 A。两模块联合评审设计，通过后再拟实施。'],
+    ['C','重放续期、过期和恢复','依赖 B。独立检查两个入口及无关资源的接续。']]
+  }
+ ];
+ const sampleState=()=>({reported:false,checked:false,decision:'',wait:'none',proof:false,trail:[],node:4});
+ const states=samples.map(sampleState);
+ const decisions={continue:'继续',relevel:'调级',redesign:'重设计',reject:'驳回'};
+ const stages={implement:'普通实现',repair:'简单修复',complex:'复杂工作',design:'设计',coordinate:'跨范围协调',split:'分解',check:'自检',review:'审查与独验'};
+ const grants={none:'尚未核准',local:'仅本机 Codex 范围已核准',both:'本机及单次付费制作均已核准'};
+ const attempts={new:'原号尚未使用付费机会',live:'付费已发，结果未决',received:'付费回件已核清'};
+ let selected=0,showFlow=true;
+ let stage='implement',grant='none',attempt='new',maker='sol';
+ const group=body=>'<div class="group79">'+body+'</div>';
+ const box=(title,body)=>'<section class="box79"><h3>'+title+'</h3>'+body+'</section>';
+ const list=rows=>'<ul class="u-list">'+rows.map(row=>'<li>'+row+'</li>').join('')+'</ul>';
+ const press=value=>' aria-pressed="'+value+'"';
+ const button=(key,label,attrs='')=>'<button type="button" data-u712="'+key+'"'+attrs+'>'+label+'</button>';
+ const move=(index,label)=>button('page-'+index,label);
+ const field=(key,label,options,current)=>'<label class="field79">'+label+'<select data-v712="'+key+'">'+
+  Object.entries(options).map(([value,title])=>'<option value="'+value+'"'+(current===value?' selected':'')+'>'+title+'</option>').join('')+'</select></label>';
+ function status(a){
+  if(a.decision)return '已记录'+decisions[a.decision]+'裁决';
+  if(a.wait==='expired')return '期限已到 · 待补证或人工裁决';
+  if(a.wait==='pending')return '有界等待 · 待补证';
+  if(a.checked)return '待裁决';
+  if(a.reported)return a.proof?'收到补证 · 待重新核对':'已上报 · 待核对影响';
+  return '原单执行中';
+ }
+ function commonFlow(a){
+  const names=['执行中发现','按原号上报','核对影响','进入裁决','按决定接续或等待'];
+  const current=a.decision||a.wait==='pending'||a.wait==='expired'?4:a.checked?3:a.reported?2:0;
+  return '<ol class="u-flow" aria-label="公共升级流程">'+names.map((name,i)=>'<li'+
+   (i===current?' aria-current="step"':'')+'>'+name+'</li>').join('')+'</ol>';
+ }
+ function metrics(c,a){
+  const rows=[['严重度',a.reported?'S3 → '+c.severity:'S3'],['复杂度',a.reported?'simple → complex':'simple'],
+   ['影响范围',a.reported?c.scope:'原工单'],['当前优先级',c.priority+(a.reported?' · 建议 '+c.suggested:'')]];
+  return '<dl class="u-metrics">'+rows.map(([label,value])=>'<div><dt>'+label+'</dt><dd>'+value+'</dd></div>').join('')+'</dl>';
+ }
+ function verdict(c,a){
+  if(a.decision){
+   const outcomes={continue:c.resume,relevel:'记录 '+c.severity+'、complex 和影响范围，建议优先级 '+c.suggested+'。原单优先级 '+c.priority+'，生效须另获核准。',
+    redesign:'保留原单与已取得证据，把系统设计和拟拆工作交回设计中心。基线修订、签认及各项实施授权分别核对。',
+    reject:'现有证据不足以支持所报边界变更。原有效边界继续约束原单，保留上报、裁决与待核记录。'};
+   return box('本例裁决',detail(decisions[a.decision],outcomes[a.decision]));
+  }
+  if(a.wait==='pending'||a.wait==='expired')return box('有界等待',
+   '<p>'+c.owner+'负责回收原件。演练期限 15 分钟。到期最多登记一次提醒，原问题进入人工核查。</p>'+
+   '<p class="u-note">'+c.hold+'</p>'+group(button('expire','模拟到期',a.wait==='expired'?' disabled':'')+
+    button('receipt','模拟收到原件补证')+(a.wait==='expired'?button('reject','记录驳回'):'') ));
+  if(!a.checked)return box('裁决前核对','<p>沿原号核对受影响对象、证据和仍可继续的工作。</p>'+
+   group(a.reported?move(1,'核对层级与影响 →'):button('report','上报执行中异常',' class="primary"')));
+  return box('裁决选项','<p>'+(a.proof?'补证已重新核对，可沿原单决定继续的范围。':'继续须先取得原件补证。选调级或重设计时保留受影响范围的等待。')+'</p>'+
+   group(Object.keys(decisions).map(key=>button(key,decisions[key],key==='continue'&&!a.proof?' disabled':'')).join('')+
+    (a.proof?'':button('wait','等待原件补证'))));
+ }
+ function report(c,a){
+  const [work,evidence]=c.objects.slice(-2);
+  const original=box('原单与执行中上报','<p><strong>'+work[1]+' · '+c.work+'</strong></p><p>'+c.cause+'</p><p><strong>'+evidence[1]+'</strong> · '+evidence[3]+'</p>'+
+   (a.reported?'<p class="u-note">'+c.hold+'</p>':''));
+  const trace=a.trail.length?box('原号下的记录',list(a.trail)):'';
+  return metrics(c,a)+'<div class="pair79">'+original+verdict(c,a)+'</div>'+trace;
+ }
+ function hierarchy(c,a){
+  const node=c.objects[a.node];
+  const lookup=id=>c.objects.findIndex(record=>record[1]===id);
+  const links=c.edges.filter(edge=>edge[0]===node[1]||edge[1]===node[1]);
+  const layerMap=layers.map((name,i)=>'<section class="u-layer"><strong>L'+i+' · '+name+'</strong>'+
+   c.objects.map(([level,id,title],index)=>level===i?button('node-'+index,'<small>'+id+'</small>'+title,press(a.node===index)):'').join('')+'</section>').join('');
+  const related='<ul class="u-edges">'+links.map(([from,to,relation])=>{
+   const target=from===node[1]?to:from;
+   const text=from+' → '+to+' · '+relation;
+   return '<li><span>'+text+'</span>'+button('relation-'+lookup(target),'查看 '+target)+'</li>';
+  }).join('')+'</ul>';
+  return box('目标到证据的关联','<div class="u-layers" aria-label="L0 到 L4 对象">'+layerMap+'</div>'+detail(node[1]+' · '+node[2],node[3])+related)+
+   '<div class="pair79">'+box('影响范围','<p><strong>'+c.scope+'</strong></p><p>'+c.hold+'</p>'+
+    (a.proof?'<p class="u-note">已收补证 · '+c.proof+'</p>':'')+
+    group(a.reported?button('check',a.checked?'影响已核对':'在样例中确认影响',a.checked?' disabled':' class="primary"'):move(0,'先回原单上报')))+
+    box('原工单下的拟定分解','<p>父单 '+c.objects[4][1]+' 保留原证据与交付责任。下列子项为拟稿，按依赖和验收条件另行核准。</p>'+
+     list(c.children.map(([id,title,body])=>'<strong>'+id+' · '+title+'</strong>　'+body)))+'</div>'+
+   group(move(0,'回到上报与裁决'),move(2,'查看执行策略 →'));
+ }
+ function route(){
+  const simple=stage==='implement'||stage==='repair';
+  if(attempt==='live')return detail('原操作待核','按原操作号查回件和结算，保留预扣，禁止补发或换端。',true);
+  if(grant==='none')return detail('等待宿主授权','先核对本次工作阶段、模型、账号、材料、通道、次数和时限。',true);
+  if(!simple)return detail('预演建议 · Astra','用于 '+stages[stage]+'。核对该阶段的具体许可。制作、独立自检和审查按宿主绑定分开核验。');
+  if(attempt==='received')return detail('原号已有制作回件','沿原号送检已取得的候选。制作机会已经用过。',true);
+  if(maker==='sol')return detail('预演建议 · Sol','拟使用本机 Codex 执行普通实现或简单修复。');
+  return grant==='both'?detail('预演建议 · DeepSeek V4 Pro','仅使用已核准的一次制作机会。自检或审查交 Astra，另按阶段授权。'):
+   detail('等待单次付费制作授权','已选择 DeepSeek V4 Pro，当前授权范围仅含本机 Codex。',true);
+ }
+ function policy(){
+  return box('阶段与授权预演',group(field('stage','工作类型',stages,stage)+field('grant','模拟宿主授权',grants,grant)+
+   field('attempt','原操作状态',attempts,attempt)+(stage==='implement'||stage==='repair'?
+    field('maker','普通制作候选',{sol:'Sol',deep:'DeepSeek V4 Pro · 单次'},maker):''))+'<div role="status">'+route()+'</div>')+
+   '<div class="pair79">'+box('模型分工',list(['普通实现、简单修复由 Sol 制作，或由宿主另批一次 DeepSeek V4 Pro 制作。',
+    '设计、协调、分解及复杂工作使用 Astra。','所有审查与自检使用 Astra，独验岗位按冻结候选和隔离条件核对。',
+    '建议仅用于宿主核对。停令、在途、资源资格、阶段许可及额度由宿主判定。']))+
+    box('四项独立核对',list(['严重度 S0 最严重、S3 最轻。S0/S1 默认分别建议 P0/P1。',
+     '复杂度 simple / complex 决定制作分工。','影响范围来自实际关联及证据，核对到具体工单和模块。',
+     '优先级 P0 最急、P4 最低。S2/S3 保留当前优先级；调整须另行核准。']))+'</div>';
+ }
+ function screen(){
+  const c=samples[selected],a=states[selected],index=page-upgradePage;
+  $('demo').innerHTML='<div class="s79 upgrade"><div class="b79"><b>升级中心</b><span>'+c.ref+' · '+status(a)+'</span>'+
+   button('flow','公共升级流程',press(showFlow)+' aria-controls="u712-flow"')+button('reset','重置当前演练')+'</div>'+
+   '<div class="group79 u-case" role="group" aria-label="演练样例">'+samples.map((item,i)=>
+    button('sample-'+i,item.name,press(selected===i))).join('')+'</div><div id="u712-flow"'+(showFlow?'':' hidden')+'>'+commonFlow(a)+'</div>'+
+   [report,hierarchy,policy][index](c,a)+'</div>';
+ }
+ function act(key){
+  const c=samples[selected],a=states[selected];
+  if(key.startsWith('sample-'))selected=Number(key.slice(7));
+  else if(key.startsWith('page-')){
+   page=upgradePage+Number(key.slice(5));showPage();
+   $('nav').querySelector('[aria-pressed=true]')?.focus({preventScroll:true});return;
+  }else if(key.startsWith('node-')||key.startsWith('relation-')){
+   a.node=Number(key.split('-')[1]);key='node-'+a.node;
+  }else if(key==='flow')showFlow=!showFlow;
+  else if(key==='reset'){
+   states[selected]=sampleState();stage='implement';grant='none';attempt='new';maker='sol';
+  }else if(key==='report'&&!a.reported){
+   a.reported=true;a.trail.push('执行岗按原号上报，已保留 '+c.objects.at(-1)[1]+'。');
+  }else if(key==='check'&&a.reported&&!a.checked){
+   a.checked=true;a.trail.push(a.proof?'重新核对补证及可继续范围。':'已核对影响范围、拟拆工作及无关工作。');
+  }else if(key==='wait'&&a.checked&&!a.decision&&a.wait==='none'){
+   a.wait='pending';a.trail.push('等待 '+c.owner+' 回收原件，演练期限 15 分钟。');
+  }else if(key==='expire'&&a.wait==='pending'){
+   a.wait='expired';a.trail.push('已登记一次到期提醒，交人工核查。');
+  }else if(key==='receipt'&&['pending','expired'].includes(a.wait)){
+   a.wait='received';a.proof=true;a.checked=false;a.trail.push('收到原号补证。'+c.proof);
+  }else if(Object.hasOwn(decisions,key)&&a.checked&&!a.decision&&(key!=='continue'||a.proof)&&
+   (a.wait==='none'||a.wait==='received'||(a.wait==='expired'&&key==='reject'))){
+   a.decision=key;a.trail.push('已记录'+decisions[key]+'裁决，沿原号保留依据。');
+  }
+  screen();
+  const parent=$('demo');
+  (parent.querySelector('[data-u712="'+key+'"]:not(:disabled)')||parent.querySelector('.box79 button:not(:disabled)')||
+   parent.querySelector('[data-u712="reset"]'))?.focus({preventScroll:true});
+ }
+ $('demo').addEventListener('click',e=>{
+  const control=e.target.closest('[data-u712]');
+  if(zone===upgradeZone&&control&&!control.disabled)act(control.dataset.u712);
+ });
+ $('demo').addEventListener('change',e=>{
+  const {v712}=e.target.dataset;
+  if(zone!==upgradeZone||!v712)return;
+  const value=e.target.value;
+  if(v712==='stage')stage=value;
+  if(v712==='grant')grant=value;
+  if(v712==='attempt')attempt=value;
+  if(v712==='maker')maker=value;
+  screen();mFocus('[data-v712="'+v712+'"]');
+ });
+ return {screen};
+})();
 function linkedPage(){
  if(location.hash==='#s79')return suitePage;
  if(location.hash==='#s711')return modelPage;
+ if(location.hash==='#s712')return upgradePage;
 }
 page=linkedPage()??page;
 window.addEventListener('hashchange',()=>{const target=linkedPage();if(target!==undefined){page=target;showPage();}});

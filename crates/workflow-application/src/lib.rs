@@ -4,6 +4,7 @@ pub use ledger::{Ledger, Project, Row, Tx};
 use ledger::{check_access, check_write, counter, item, key, read, rows, write};
 mod commands;
 pub mod control;
+pub mod escalation;
 pub mod evidence;
 pub mod flow;
 pub mod history;
