@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 use workflow_application::{Error, Ledger, Tx};
 use workflow_store::SqliteLedger;
 
@@ -138,6 +139,27 @@ fn root_id(root: &Path) -> super::Check<Hash> {
     Ok(hash(path.as_os_str().as_encoded_bytes()))
 }
 
+fn recorded_branch(branch: &str) -> bool {
+    branch.strip_prefix("refs/heads/").is_some_and(|name| {
+        name.len() <= 256
+            && name.split('/').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            })
+    })
+}
+
+fn live_claim(lab: &mut Lab<'_>, holder: Holder) -> super::Check<()> {
+    require(!lab.leases.stopped, "lease writes are stopped")?;
+    let lease = lab.leases.held(holder)?;
+    require(
+        !lease.revoked && Instant::now() < lease.until,
+        "lease not writable",
+    )
+}
+
 fn make_ticket(anchor: &Anchor, snapshot: &Snapshot) -> Result<Ticket, Error> {
     let original = &snapshot.allocation;
     if original.root != anchor.root
@@ -153,18 +175,7 @@ fn make_ticket(anchor: &Anchor, snapshot: &Snapshot) -> Result<Ticket, Error> {
         || !matches!(original.base.len(), 40 | 64)
         || !is_digest(&original.base, original.base.len())
         || snapshot.head != original.base
-        || !original
-            .branch
-            .strip_prefix("refs/heads/")
-            .is_some_and(|name| {
-                name.len() <= 256
-                    && name.split('/').all(|part| {
-                        !part.is_empty()
-                            && part
-                                .bytes()
-                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                    })
-            })
+        || !recorded_branch(&original.branch)
     {
         return Err(Error::InvalidData);
     }
@@ -247,6 +258,74 @@ impl State {
             tree = tree.checked_add(1).ok_or(Error::SequenceExhausted)?;
         }
         Ok(tree)
+    }
+
+    fn has_review_generation(&self, generation: u64) -> bool {
+        self.rows.iter().any(|row| {
+            row.intent
+                .is_some_and(|intent| intent.generation == generation)
+        })
+    }
+
+    fn check_claim(
+        &self,
+        generation: u64,
+        fence: u64,
+        job: u64,
+        branch: &str,
+        parts: u8,
+    ) -> Result<(), Error> {
+        if self.rows.len() >= MAX_TREES
+            || generation < self.meta.generation
+            || self.has_review_generation(generation)
+        {
+            return Err(Error::InvalidData);
+        }
+        for row in &self.rows {
+            let original = &row.snapshot.allocation;
+            // Only an explicit replacement can reuse an observed job or branch.
+            if original.job == job
+                || original.branch == branch
+                || (original.generation == generation && original.fence >= fence)
+                || (self.replacements.contains_key(&row.ticket.tree) && original.parts & parts != 0)
+            {
+                return Err(Error::InvalidData);
+            }
+        }
+        Ok(())
+    }
+
+    fn register_snapshot(
+        &mut self,
+        tx: &mut dyn Tx,
+        anchor: &Anchor,
+        snapshot: &Snapshot,
+    ) -> Result<Ticket, Error> {
+        let ticket = make_ticket(anchor, snapshot)?;
+        if let Some(old) = self.rows.iter().find(|row| row.ticket.tree == ticket.tree) {
+            if old.ticket != ticket || old.snapshot != *snapshot {
+                return Err(Error::InvalidData);
+            }
+            return Ok(ticket);
+        }
+        if self.rows.len() == MAX_TREES
+            || self.slot_taken(ticket.tree)
+            || self.has_review_generation(snapshot.allocation.generation)
+        {
+            return Err(Error::InvalidData);
+        }
+        self.meta.generation = self.meta.generation.max(snapshot.allocation.generation);
+        tx.put("office", META, encode(&self.meta)?)?;
+        save(
+            tx,
+            &Entry {
+                snapshot: snapshot.clone(),
+                ticket: ticket.clone(),
+                intent: None,
+                finding: None,
+            },
+        )?;
+        Ok(ticket)
     }
 
     fn row(&mut self, ticket: &Ticket) -> Result<&mut Entry, Error> {
@@ -341,25 +420,50 @@ impl Journal {
             root_id(lab.repo.fixture_root())? == self.anchor.root,
             "lease journal fixture changed",
         )?;
+        require(
+            !lab.leases.stopped && Instant::now() < claim.until,
+            "invalid lease",
+        )?;
+        require(recorded_branch(claim.branch), "invalid branch")?;
+        let generation = lab.leases.generation;
+        let fence = lab
+            .leases
+            .next_fence
+            .checked_add(1)
+            .ok_or("fence exhausted")?;
         let parts = u8::from(claim.parts.contains(&Part::Left))
             | (u8::from(claim.parts.contains(&Part::Right)) << 1);
         let first = lab.repo.next_checkout_number()?;
         let tree = self.transact(|_, state| {
-            for row in &state.rows {
-                let original = &row.snapshot.allocation;
-                // Only an explicit replacement can reuse an observed job or branch.
-                if original.job == claim.job
-                    || original.branch == claim.branch
-                    || (state.replacements.contains_key(&row.ticket.tree)
-                        && original.parts & parts != 0)
-                {
-                    return Err(Error::InvalidData);
-                }
-            }
+            state.check_claim(generation, fence, claim.job, claim.branch, parts)?;
             state.next_available(first)
         })?;
         let holder = lab.claim_checked(claim, Some(tree))?;
-        if let Err(error) = self.check_directory() {
+        let custody = (|| {
+            let snapshot = super::freeze(lab, holder)?;
+            let allocation = &snapshot.allocation;
+            self.transact(|tx, mut state| {
+                if allocation.tree != tree
+                    || allocation.generation != generation
+                    || allocation.fence != fence
+                    || state.next_available(first)? != tree
+                {
+                    return Err(Error::InvalidData);
+                }
+                state.check_claim(
+                    generation,
+                    fence,
+                    allocation.job,
+                    &allocation.branch,
+                    allocation.parts,
+                )?;
+                live_claim(lab, holder).map_err(|_| Error::InvalidData)?;
+                state.register_snapshot(tx, &self.anchor, &snapshot)
+            })?;
+            self.check_directory()?;
+            live_claim(lab, holder)
+        })();
+        if let Err(error) = custody {
             lab.revoke(holder)?;
             return Err(error);
         }
@@ -383,36 +487,7 @@ impl Journal {
         &self,
         snapshot: &Snapshot,
     ) -> super::Check<Ticket> {
-        self.transact(|tx, mut state| {
-            let ticket = make_ticket(&self.anchor, snapshot)?;
-            if let Some(old) = state.rows.iter().find(|row| row.ticket.tree == ticket.tree) {
-                if old.ticket != ticket || old.snapshot != *snapshot {
-                    return Err(Error::InvalidData);
-                }
-                return Ok(ticket);
-            }
-            if state.rows.len() == MAX_TREES || state.slot_taken(ticket.tree) {
-                return Err(Error::InvalidData);
-            }
-            if state.rows.iter().any(|row| {
-                row.intent
-                    .is_some_and(|intent| intent.generation == snapshot.allocation.generation)
-            }) {
-                return Err(Error::InvalidData);
-            }
-            state.meta.generation = state.meta.generation.max(snapshot.allocation.generation);
-            tx.put("office", META, encode(&state.meta)?)?;
-            save(
-                tx,
-                &Entry {
-                    snapshot: snapshot.clone(),
-                    ticket: ticket.clone(),
-                    intent: None,
-                    finding: None,
-                },
-            )?;
-            Ok(ticket)
-        })
+        self.transact(|tx, mut state| state.register_snapshot(tx, &self.anchor, snapshot))
     }
 
     pub(in crate::integration::leases) fn begin(
@@ -514,6 +589,146 @@ mod tests {
     use super::super::{freeze, stopped};
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_fresh_table_with_an_observed_generation_cannot_reissue_its_first_fence() {
+        let branch = "refs/heads/main";
+        let alternate = "refs/heads/independent";
+        let mut repo = Repository::new(branch).unwrap();
+        let base = repo.oid(branch).unwrap();
+        repo.run(&["update-ref", alternate, &base, ""]).unwrap();
+        let (journal, anchor) = Journal::create(&repo).unwrap();
+        let mut original = Lab::new(&mut repo).unwrap();
+        let claim = |job, branch, part| Claim {
+            job,
+            owner: 2,
+            branch,
+            base: &base,
+            parts: [part].into(),
+            until: Instant::now() + Duration::from_secs(120),
+        };
+        let old = journal
+            .claim_new(&mut original, claim(1, branch, Part::Left))
+            .unwrap();
+        let watermark = journal.db.head().unwrap();
+        drop(original);
+        drop(journal);
+
+        let mut current = Lab::new(&mut repo).unwrap();
+        // Model a fresh process allocating its table before loading the journal's floor.
+        current.leases.generation = old.generation;
+        assert_eq!(current.leases.next_fence + 1, old.fence);
+        let journal = Journal::open(current.repo, &anchor).unwrap();
+        let listing = [
+            "--no-optional-locks",
+            "worktree",
+            "list",
+            "--porcelain",
+            "-z",
+        ];
+        let registered = current.repo.run(&listing).unwrap();
+        let next = current.repo.next_checkout_number().unwrap();
+        let tree = current.repo.fixture_root().join(format!("tree-{next}"));
+        assert!(
+            journal
+                .claim_new(&mut current, claim(3, alternate, Part::Right))
+                .is_err()
+        );
+        assert!(current.leases.rows.is_empty());
+        assert_eq!(current.leases.next_fence, 0);
+        assert_eq!(current.repo.next_checkout_number().unwrap(), next);
+        assert_eq!(current.repo.run(&listing).unwrap(), registered);
+        assert!(!tree.try_exists().unwrap());
+        assert_eq!(journal.db.head().unwrap(), watermark);
+    }
+
+    #[test]
+    fn returned_claims_are_persisted_once_and_block_reclaim_after_reopen() {
+        let branch = "refs/heads/main";
+        let other = "refs/heads/independent";
+        let mut repo = Repository::new(branch).unwrap();
+        let base = repo.oid(branch).unwrap();
+        repo.run(&["update-ref", other, &base, ""]).unwrap();
+        let (journal, anchor) = Journal::create(&repo).unwrap();
+        let start = journal.db.head().unwrap();
+        let mut lab = Lab::new(&mut repo).unwrap();
+        let claim = |job, branch, part| Claim {
+            job,
+            owner: 2,
+            branch,
+            base: &base,
+            parts: [part].into(),
+            until: Instant::now() + Duration::from_secs(120),
+        };
+        let first = journal
+            .claim_new(&mut lab, claim(1, branch, Part::Left))
+            .unwrap();
+        let locked = journal.db.head().unwrap();
+        assert_eq!(locked.revision, start.revision + 1);
+        let snapshot = freeze(&lab, first).unwrap();
+        assert_eq!(
+            journal.register(&snapshot).unwrap(),
+            make_ticket(&anchor, &snapshot).unwrap()
+        );
+        assert_eq!(journal.db.head().unwrap(), locked);
+
+        let second = journal
+            .claim_new(&mut lab, claim(3, other, Part::Right))
+            .unwrap();
+        assert_eq!(first.generation, second.generation);
+        let committed = journal.db.head().unwrap();
+        assert_eq!(committed.revision, locked.revision + 1);
+        drop(lab);
+        drop(journal);
+
+        let journal = Journal::open(&repo, &anchor).unwrap();
+        let mut current = Lab::new(&mut repo).unwrap();
+        let next = current.repo.next_checkout_number().unwrap();
+        assert!(
+            journal
+                .claim_new(&mut current, claim(1, branch, Part::Left))
+                .is_err()
+        );
+        assert!(
+            journal
+                .claim_new(&mut current, claim(3, other, Part::Right))
+                .is_err()
+        );
+        assert!(current.leases.rows.is_empty());
+        assert_eq!(current.repo.next_checkout_number().unwrap(), next);
+        assert_eq!(journal.db.head().unwrap(), committed);
+    }
+
+    #[test]
+    fn a_legacy_first_snapshot_can_still_register_after_review_advances_generation() {
+        let branch = "refs/heads/main";
+        let other = "refs/heads/legacy";
+        let mut repo = Repository::new(branch).unwrap();
+        let base = repo.oid(branch).unwrap();
+        repo.run(&["update-ref", other, &base, ""]).unwrap();
+        let mut old = Lab::new(&mut repo).unwrap();
+        let claim = |job, branch, part| Claim {
+            job,
+            owner: 2,
+            branch,
+            base: &base,
+            parts: [part].into(),
+            until: Instant::now() + Duration::from_secs(120),
+        };
+        let first = old.claim(claim(1, branch, Part::Left)).unwrap();
+        let delayed = old.claim(claim(3, other, Part::Right)).unwrap();
+        let first = freeze(&old, first).unwrap();
+        let delayed = freeze(&old, delayed).unwrap();
+        let (journal, anchor) = Journal::create(old.repo).unwrap();
+        let first_ticket = journal.register(&first).unwrap();
+        assert!(journal.begin(&first_ticket, 1).unwrap() > delayed.allocation.generation);
+        let before = journal.db.head().unwrap();
+        assert_eq!(
+            journal.register(&delayed).unwrap(),
+            make_ticket(&anchor, &delayed).unwrap()
+        );
+        assert_eq!(journal.db.head().unwrap().revision, before.revision + 1);
+    }
 
     #[test]
     fn durable_intent_keeps_distinct_trees_and_has_only_one_conclusion() {

@@ -471,7 +471,7 @@ fn interrupted_coordinator_reopens_one_intent_after_its_writer_stops() -> Check<
     drop(leases);
     let independent_branch = "refs/heads/handoff-independent";
     repo.run(&["update-ref", independent_branch, &base, ""])?;
-    let replacement_generation = {
+    let (replacement_generation, custody) = {
         let mut replacement = Lab::new(repo)?;
         let listing = [
             "--no-optional-locks",
@@ -519,6 +519,11 @@ fn interrupted_coordinator_reopens_one_intent_after_its_writer_stops() -> Check<
                 until: Instant::now() + Duration::from_secs(120),
             },
         )?;
+        let custody = head(&takeover)?;
+        require(
+            custody.revision == intent.revision + 1,
+            "claim was not recorded exactly once",
+        )?;
         let lease = replacement.leases.held(active)?;
         require(
             lease.job == 5,
@@ -550,21 +555,61 @@ fn interrupted_coordinator_reopens_one_intent_after_its_writer_stops() -> Check<
                 && fs::read(replacement_tree.join("left")).map_err(io_error)? == replacement_bytes,
             "current generation could not write its own checkout",
         )?;
-        active.generation
+        require(
+            head(&takeover)? == custody,
+            "checkout write changed custody records",
+        )?;
+        (active.generation, custody)
     };
+
+    // No explicit register was performed for job 5. A new Lab must recover
+    // its reservation from the journal before returning any other holder.
+    {
+        let mut later = Lab::new(repo)?;
+        let listing = ["worktree", "list", "--porcelain", "-z"];
+        let registered = later.repo.run(&listing)?;
+        let next = later.repo.next_checkout_number()?;
+        for (job, branch) in [(5, "refs/heads/handoff-retry"), (6, independent_branch)] {
+            if job == 5 {
+                later.repo.run(&["update-ref", branch, &base, ""])?;
+            }
+            blocked(
+                takeover.claim_new(
+                    &mut later,
+                    Claim {
+                        job,
+                        owner: clean.owner,
+                        branch,
+                        base: &base,
+                        parts: [Part::Right].into(),
+                        until: Instant::now() + Duration::from_secs(120),
+                    },
+                ),
+                "lease journal record or credentials do not match",
+            )?;
+            require(
+                head(&takeover)? == custody
+                    && later.repo.run(&listing)? == registered
+                    && later.repo.next_checkout_number()? == next
+                    && later.leases.rows.is_empty()
+                    && later.leases.next_fence == 0,
+                "repeat job or branch changed custody or checkout",
+            )?;
+        }
+    }
 
     require(
         takeover
             .review(repo, &dirty_ticket, request, &clean_stop)
             .is_err()
-            && head(&takeover)? == intent,
+            && head(&takeover)? == custody,
         "unrelated stop proof wrote a receipt",
     )?;
     // Lose the first review reply and recover the conclusion only from the cold journal.
     let _ = takeover.review(repo, &dirty_ticket, request, &dirty_stop)?;
     let receipt = head(&takeover)?;
     require(
-        receipt.revision == intent.revision + 1,
+        receipt.revision == custody.revision + 1,
         "expected exactly one durable review receipt",
     )?;
     drop(takeover);

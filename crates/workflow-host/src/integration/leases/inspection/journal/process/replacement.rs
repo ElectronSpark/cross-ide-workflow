@@ -89,9 +89,13 @@ fn crash_at(point: &str, has_tree: bool, recorded: bool) -> Check<()> {
     let independent = root.join("tree-3");
     let (journal, anchor) = Journal::create(&repo)?;
     let mut old = Lab::new(&mut repo)?;
+    let before_claim = head(&journal)?;
     let holder = journal.claim_new(&mut old, claim(1, 2, ORIGINAL, &base, Part::Left))?;
+    let claimed = head(&journal)?;
+    assert_eq!(claimed.revision, before_claim.revision + 1);
     let snapshot = freeze(&old, holder)?;
     let ticket = journal.register(&snapshot)?;
+    assert_eq!(head(&journal)?, claimed);
     old.leases.stopped = true;
     old.revoke(holder)?;
     let stop = stopped(&old, holder)?;
@@ -261,6 +265,12 @@ fn crash_at(point: &str, has_tree: bool, recorded: bool) -> Check<()> {
 
     assert_eq!(current.repo.next_checkout_number()?, 2);
     let other = journal.claim_new(&mut current, claim(8, 9, OTHER, &base, Part::Right))?;
+    let custody = head(&journal)?;
+    assert_eq!(custody.revision, stable.revision + 1);
+    let other_snapshot = freeze(&current, other)?;
+    let other_ticket = journal.register(&other_snapshot)?;
+    assert_eq!(other_ticket.tree, 3);
+    assert_eq!(head(&journal)?, custody);
     assert_eq!(current.repo.next_checkout_number()?, 4);
     assert_eq!(current.leases.held(other)?.dir, independent);
     added_worktree(
@@ -284,7 +294,7 @@ fn crash_at(point: &str, has_tree: bool, recorded: bool) -> Check<()> {
         fs::read(independent.join("right")).map_err(io_error)?,
         b"9\n"
     );
-    assert_eq!(head(&journal)?, stable);
+    assert_eq!(head(&journal)?, custody);
     assert_eq!(refs(current.repo)?, original_refs);
     added_worktree(
         &crashed_registration,

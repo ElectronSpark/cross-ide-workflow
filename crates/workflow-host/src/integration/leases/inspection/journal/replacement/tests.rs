@@ -27,9 +27,13 @@ fn prepare(
     journal: &Journal,
     claim: Claim<'_>,
 ) -> (Holder, Snapshot, Ticket, PathBuf) {
+    let before = journal.db.head().unwrap();
     let holder = journal.claim_new(old, claim).unwrap();
+    let recorded = journal.db.head().unwrap();
+    assert_eq!(recorded.revision, before.revision + 1);
     let snapshot = freeze(old, holder).unwrap();
     let ticket = journal.register(&snapshot).unwrap();
+    assert_eq!(journal.db.head().unwrap(), recorded);
     let tree = old.leases.rows[&holder.fence].dir.clone();
     (holder, snapshot, ticket, tree)
 }
@@ -783,8 +787,11 @@ fn registered_original_keeps_job_and_branch(requested: bool, finding: Option<Fin
     let unrelated = journal
         .claim_new(&mut current, claim(21, 22, OTHER, &base, Part::Right))
         .unwrap();
-    freeze(&current, unrelated).unwrap();
-    assert_eq!(journal.db.head().unwrap(), head);
+    let after = journal.db.head().unwrap();
+    assert_eq!(after.revision, head.revision + 1);
+    let snapshot = freeze(&current, unrelated).unwrap();
+    journal.register(&snapshot).unwrap();
+    assert_eq!(journal.db.head().unwrap(), after);
     if finding == Some(Finding::CleanStopped) {
         let replacement = journal
             .replace_once(
@@ -817,4 +824,55 @@ fn retained_original_blocks_ordinary_job_and_branch_reuse() {
 #[test]
 fn clean_stopped_original_blocks_ordinary_reuse_but_can_be_replaced() {
     registered_original_keeps_job_and_branch(true, Some(Finding::CleanStopped));
+}
+
+#[test]
+fn plain_claim_survives_lost_reply() {
+    let mut repo = Repository::new(MAIN).unwrap();
+    let base = repo.oid(MAIN).unwrap();
+    repo.run(&["update-ref", OTHER, &base, ""]).unwrap();
+    let (journal, anchor) = Journal::create(&repo).unwrap();
+    let initial = journal.db.head().unwrap();
+    let mut old = Lab::new(&mut repo).unwrap();
+    let holder = journal
+        .claim_new(&mut old, claim(11, 12, MAIN, &base, Part::Left))
+        .unwrap();
+    let tree = old.leases.rows[&holder.fence].dir.clone();
+    let before = old.repo.blob(&base, "left").unwrap();
+    let commit = old
+        .write(
+            holder,
+            101,
+            edit(Part::Left, &before, b"preserve my edit\n"),
+        )
+        .unwrap();
+    let watermark = journal.db.head().unwrap();
+    assert_eq!(watermark.revision, initial.revision + 1);
+    let trees = registered(old.repo);
+    // The caller loses the original reply and never asks to register the checkout.
+    drop(old);
+    drop(journal);
+
+    let journal = Journal::open(&repo, &anchor).unwrap();
+    let mut current = Lab::new(&mut repo).unwrap();
+    for duplicate in [
+        claim(11, 99, OTHER, &base, Part::Right),
+        claim(21, 99, MAIN, &base, Part::Right),
+    ] {
+        assert!(journal.claim_new(&mut current, duplicate).is_err());
+        assert_eq!(journal.db.head().unwrap(), watermark);
+        assert_eq!(registered(current.repo), trees);
+        assert!(current.leases.rows.is_empty());
+        assert_eq!(fs::read(tree.join("left")).unwrap(), b"preserve my edit\n");
+        assert_eq!(
+            current.repo.blob(&commit, "left").unwrap(),
+            b"preserve my edit\n"
+        );
+    }
+    let unrelated = journal
+        .claim_new(&mut current, claim(21, 22, OTHER, &base, Part::Right))
+        .unwrap();
+    assert_eq!(journal.db.head().unwrap().revision, watermark.revision + 1);
+    assert_ne!(current.leases.rows[&unrelated.fence].dir, tree);
+    assert_eq!(fs::read(tree.join("left")).unwrap(), b"preserve my edit\n");
 }
