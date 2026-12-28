@@ -232,7 +232,11 @@ impl Journal {
             tx.put("office", META, encode(&state.meta)?)
         })?;
 
+        #[cfg(all(test, any(unix, windows)))]
+        super::process::replacement_checkpoint("intent");
         let holder = lab.claim(claim)?;
+        #[cfg(all(test, any(unix, windows)))]
+        super::process::replacement_checkpoint("tree");
         let handed_back = (|| {
             require(
                 inspect(lab, &snapshot, stopped) == Finding::CleanStopped,
@@ -275,6 +279,8 @@ impl Journal {
             lab.revoke(holder)?;
             return Err(error);
         }
+        #[cfg(all(test, any(unix, windows)))]
+        super::process::replacement_checkpoint("recorded");
         Ok(holder)
     }
 }

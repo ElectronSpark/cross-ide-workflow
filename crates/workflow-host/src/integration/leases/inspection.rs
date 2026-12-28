@@ -49,6 +49,8 @@ pub(super) struct Snapshot {
     artifacts: Artifacts,
 }
 
+#[cfg_attr(test, derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(test, serde(deny_unknown_fields))]
 pub(super) struct StopProof {
     allocation: Allocation,
     head: String,

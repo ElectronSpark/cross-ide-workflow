@@ -8,6 +8,8 @@ use tempfile::TempDir;
 
 pub(crate) struct Repository {
     root: TempDir,
+    #[cfg(test)]
+    borrowed_root: Option<PathBuf>,
     next: usize,
     pending: Option<Operation>,
 }
@@ -76,6 +78,8 @@ impl Repository {
         fs::File::create_new(root.path().join("no-config")).map_err(io)?;
         let repo = Self {
             root,
+            #[cfg(test)]
+            borrowed_root: None,
             next: 0,
             pending: None,
         };
@@ -92,17 +96,98 @@ impl Repository {
     }
 
     fn source(&self) -> PathBuf {
-        self.root.path().join("source")
+        self.fixture_root().join("source")
     }
 
     pub(super) fn fixture_root(&self) -> &Path {
+        #[cfg(test)]
+        if let Some(root) = &self.borrowed_root {
+            return root;
+        }
         self.root.path()
+    }
+
+    #[cfg(test)]
+    fn check_child_checkout(root: &Path) -> Check<()> {
+        let temp = std::env::temp_dir().canonicalize().map_err(io)?;
+        require(
+            root.parent() == Some(temp.as_path())
+                && root
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .and_then(|name| name.strip_prefix("workflow-s5b-"))
+                    .is_some_and(|suffix| !suffix.is_empty()),
+            "child checkout requires a direct temporary Git fixture",
+        )?;
+        private_temp(root)?;
+        unlinked_file(&root.join("no-config"))?;
+        for path in [
+            "tree-1",
+            "source",
+            "source/.git",
+            "source/.git/worktrees",
+            "source/.git/worktrees/tree-1",
+        ] {
+            let meta = fs::symlink_metadata(root.join(path)).map_err(io)?;
+            require(
+                meta.is_dir() && !linked(&meta),
+                "unexpected child checkout fixture layout",
+            )?;
+        }
+        let trees = fs::read_dir(root)
+            .map_err(io)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(io)?;
+        let admin = fs::read_dir(root.join("source/.git/worktrees"))
+            .map_err(io)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(io)?;
+        require(
+            trees.iter().all(|entry| {
+                !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .starts_with("tree-")
+                    || entry.file_name() == "tree-1"
+            }) && admin.len() == 1
+                && admin[0].file_name() == "tree-1",
+            "unexpected child checkout fixture layout",
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn reserve_child_checkout(&mut self) -> Check<()> {
+        require(
+            self.next == 1 && self.borrowed_root.is_none() && self.pending.is_none(),
+            "child checkout reservation requires one owned worktree",
+        )?;
+        Self::check_child_checkout(&self.fixture_root().canonicalize().map_err(io)?)?;
+        self.next = 2;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn borrow_child_checkout() -> Check<Self> {
+        let root = std::env::current_dir().map_err(io)?;
+        Self::check_child_checkout(&root.canonicalize().map_err(io)?)?;
+        // The only owned directory is an empty placeholder. Drop cannot clean the borrowed fixture.
+        let placeholder = tempfile::Builder::new()
+            .prefix("workflow-s5b-child-empty-")
+            .tempdir_in(&root)
+            .map_err(io)?;
+        Ok(Self {
+            root: placeholder,
+            borrowed_root: Some(root),
+            next: 1,
+            pending: None,
+        })
     }
 
     fn invoke(&self, cwd: &Path, args: &[&str], input: Option<&str>) -> Check<Output> {
         let mut cmd = Command::new("git");
         // Only use direct children of our private directory. Never inherit a user's Git settings.
-        let root = self.root.path();
+        let root = self.fixture_root();
         require(
             cwd.canonicalize().map_err(io)?.parent()
                 == Some(root.canonicalize().map_err(io)?.as_path()),
@@ -119,8 +204,8 @@ impl Repository {
             .env("XDG_CONFIG_HOME", root)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_ATTR_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", self.root.path().join("no-config"))
-            .env("GIT_CEILING_DIRECTORIES", self.root.path())
+            .env("GIT_CONFIG_GLOBAL", self.fixture_root().join("no-config"))
+            .env("GIT_CEILING_DIRECTORIES", self.fixture_root())
             .env("GIT_TERMINAL_PROMPT", "0")
             .args([
                 "-c",
@@ -185,10 +270,15 @@ impl Repository {
     }
 
     pub(super) fn checkout(&mut self, base: &str) -> Check<PathBuf> {
+        #[cfg(test)]
+        if self.borrowed_root.is_some() {
+            require(self.next == 1, "borrowed fixture permits one checkout")?;
+            Self::check_child_checkout(&self.fixture_root().canonicalize().map_err(io)?)?;
+        }
         self.next += 1;
         let dir = format!("../tree-{}", self.next);
         self.run(&["worktree", "add", "--detach", &dir, base])?;
-        Ok(self.root.path().join(format!("tree-{}", self.next)))
+        Ok(self.fixture_root().join(format!("tree-{}", self.next)))
     }
 
     pub(crate) fn edit(&mut self, base: &str, name: &str, text: &str) -> Check<(PathBuf, String)> {
@@ -440,7 +530,7 @@ mod tests {
             private_temp(&repo.source()),
             Err("temporary directory inside repository".into())
         );
-        let synced = repo.root.path().join("OneDrive");
+        let synced = repo.fixture_root().join("OneDrive");
         fs::create_dir(&synced).unwrap();
         assert_eq!(
             private_temp(&synced),

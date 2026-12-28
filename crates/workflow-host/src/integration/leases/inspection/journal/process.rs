@@ -2,7 +2,7 @@
 #![cfg(any(unix, windows))]
 
 use super::super::super::{Claim, Edit, Part, blocked};
-use super::super::{Check, freeze, regular_bytes, stopped};
+use super::super::{Check, StopProof, freeze, regular_bytes, stopped};
 use super::{Anchor, Finding, Journal, Lab, Outcome, Repository, Ticket, require};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, TryLockError};
@@ -12,6 +12,8 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+mod replacement;
 
 const MODE: &str = "WORKFLOW_S717B_FIXTURE_CHILD";
 const CHALLENGE: &str = "lease-journal-test-challenge";
@@ -31,6 +33,87 @@ struct Begin {
     anchor: Anchor,
     ticket: Ticket,
     request: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Replace {
+    begin: Begin,
+    stopped: StopProof,
+    point: String,
+}
+
+thread_local! {
+    static REPLACEMENT_POINT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+fn crash_point(point: &str) -> Check<&'static str> {
+    match point {
+        "intent" => Ok("intent"),
+        "tree" => Ok("tree"),
+        "recorded" => Ok("recorded"),
+        _ => Err("unknown replacement crash point".into()),
+    }
+}
+
+pub(super) fn replacement_checkpoint(point: &str) {
+    if REPLACEMENT_POINT.with(|selected| selected.get() == Some(point)) {
+        if announce(point).is_ok() {
+            thread::sleep(Duration::from_secs(45));
+        }
+        std::process::exit(1);
+    }
+}
+
+fn replace_child(root: &Path) -> Check<()> {
+    let mut wire = Vec::new();
+    io::stdin()
+        .take(4097)
+        .read_to_end(&mut wire)
+        .map_err(io_error)?;
+    require(wire.len() <= 4096, "fixture replacement packet oversized")?;
+    let packet: Replace =
+        serde_json::from_slice(&wire).map_err(|_| "invalid fixture replacement packet")?;
+    let point = crash_point(&packet.point)?;
+    let Begin {
+        challenge,
+        anchor,
+        ticket,
+        request,
+    } = packet.begin;
+    require(
+        (16..=64).contains(&challenge.len())
+            && regular_bytes(&root.join(CHALLENGE), 64)? == challenge.as_bytes(),
+        "fixture parent challenge does not match",
+    )?;
+    require(
+        ticket.tree == 1 && packet.stopped.allocation.tree == 1,
+        "replacement child requires the first checkout",
+    )?;
+    let mut repo = Repository::borrow_child_checkout()?;
+    let journal = Journal::open(&repo, &anchor)?;
+    let mut lab = Lab::new(&mut repo)?;
+    let original = &packet.stopped.allocation;
+    let parts = [(1, Part::Left), (2, Part::Right)]
+        .into_iter()
+        .filter_map(|(mask, part)| (original.parts & mask != 0).then_some(part))
+        .collect();
+    REPLACEMENT_POINT.with(|selected| selected.set(Some(point)));
+    let _ = journal.replace_once(
+        &mut lab,
+        &ticket,
+        request,
+        &packet.stopped,
+        Claim {
+            job: original.job,
+            owner: 42,
+            branch: &original.branch,
+            base: &original.base,
+            parts,
+            until: Instant::now() + Duration::from_secs(120),
+        },
+    )?;
+    Err("replacement child missed its selected crash point".into())
 }
 
 fn child_root() -> Check<PathBuf> {
@@ -101,6 +184,7 @@ fn journal_child() -> Check<()> {
             thread::sleep(limit);
             drop(journal);
         }
+        Ok("replacement") => return replace_child(&root),
         Ok("writer") => {
             // The writer knows no worktree or ledger path. The parent hands in an empty lock file.
             let file = writer_handle().map_err(io_error)?;
@@ -147,10 +231,41 @@ impl FixtureChild {
                 command.env(key, value);
             }
         }
+        if role == "replacement" {
+            for key in ["PATH", "ComSpec"] {
+                if let Some(value) = std::env::var_os(key) {
+                    command.env(key, value);
+                }
+            }
+        }
         // Drop the command's copy of an inherited file before checking whether its lock clears.
         let child = command.spawn().map_err(io_error)?;
         drop(command);
         Ok(Self(child))
+    }
+
+    fn replace(
+        root: &Path,
+        anchor: &Anchor,
+        ticket: &Ticket,
+        request: u64,
+        stopped: &StopProof,
+        point: &str,
+    ) -> Check<Self> {
+        crash_point(point)?;
+        let challenge = parent_challenge(root)?;
+        let mut child = Self::spawn(root, "replacement", Stdio::piped())?;
+        let mut stdin = child
+            .0
+            .stdin
+            .take()
+            .ok_or("missing replacement request pipe")?;
+        serde_json::to_writer(&mut stdin, &serde_json::json!({
+            "begin": {"challenge":challenge, "anchor":anchor, "ticket":ticket, "request":request},
+            "stopped":stopped, "point":point,
+        })).map_err(|_| "cannot pass fixture replacement packet")?;
+        drop(stdin);
+        Ok(child)
     }
 
     fn ready(&mut self) -> Check<String> {
