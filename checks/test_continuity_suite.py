@@ -24,7 +24,8 @@ CONTINUITY = LEGACY + ('s714-handoff', 's714-settle', 's715-roles', 's715-delega
 RECOVERY = CONTINUITY + ('s714-receipt-actions', 's715-scope', 's716-inbox',
                          'pr-receipt-tests', 'pr-process-tests', 's716-receipt')
 REPAIR = ('batch-resume-pilot', 'batch-resume-tests', 'repair-receipt-tests',
-          's718-receipt', 's718-parallel', 's719-plan', 'repair-binding')
+          's718-receipt', 's718-parallel', 's719-plan', 'repair-binding',
+          'revision-inspection', 'repair-handoff-tests', 's719-handoff')
 MARKER = b'WORKFLOW_S7_SYNTHETIC_EXECUTOR_ONLY_V1'
 PRIVATE = 'private-child-output-must-not-leak'
 OLD_VERSION = '5.45.0'
@@ -92,6 +93,16 @@ class ContinuitySuite(unittest.TestCase):
                 'PASS exact diagnosed report proof, same-tip variants, malformed and missing proof refusal',
             ],
         }
+        results.update({
+            'revision-inspection': [
+                'PASS revision inspection: baseline, staged, conflict and preservation without writes',
+            ],
+            's719-handoff': [
+                'PASS Pilot repair handoff: exact report, dependency wait, link race and restart without dispatch',
+            ],
+        })
+        if phase.name == 'repair-handoff-tests':
+            return '', '.......\n----------------------------------------------------------------------\nRan 7 tests in 0.230s\n\nOK\n'
         if phase.name in results:
             return '\n'.join(results[phase.name]) + '\n', ''
         if phase.unit_tests or phase.test_count:
@@ -174,6 +185,8 @@ class ContinuitySuite(unittest.TestCase):
             good_stdout, good_stderr = self.produce(self.current)
             if self.alter:
                 good_stdout, good_stderr = self.alter(self.current, good_stdout, good_stderr)
+            if self.current.name in REPAIR[-3:]:
+                return 0, good_stdout, good_stderr
             return 0, good_stdout + PRIVATE + '\n', good_stderr + PRIVATE + '\n'
 
         argv = [str(Path(runner.__file__)), str(self.host), str(self.fixture), *map(str, options)]
@@ -495,7 +508,7 @@ class ContinuitySuite(unittest.TestCase):
         self.assertFalse(report['programs_unchanged'])
 
 
-    def test_repair_runs_only_seven_and_accepts_old_argument_namespace(self):
+    def test_repair_runs_only_ten_and_accepts_old_argument_namespace(self):
         legacy_args = SimpleNamespace(host=self.host, fixture=self.fixture, report=None)
         result, output, stderr = self.cli(legacy_args=legacy_args)
         self.assertEqual(result, 0)
@@ -515,8 +528,58 @@ class ContinuitySuite(unittest.TestCase):
         self.assertNotIn('pr_cross_version', report)
         for phase in self.commands[3:6]:
             self.assertEqual(phase.command[-2:], ('--expected-version', NEW_VERSION))
-        self.assertEqual(self.commands[-1].command[-1],
-                         self.host.with_name('workflow-batch' + self.host.suffix))
+        batch = self.host.with_name('workflow-batch' + self.host.suffix)
+        self.assertEqual(self.commands[6].command[-1], batch)
+        self.assertEqual(self.commands[7].command[-1], batch)
+        self.assertEqual(self.commands[8].command[-7:],
+                         ('-m', 'unittest', 'discover', '-s', self.checks, '-p', 'test_repair_handoff.py'))
+        self.assertEqual(self.commands[9].command[-4:],
+                         (self.host, self.fixture, '--expected-version', NEW_VERSION))
+
+    def test_new_repair_groups_require_clean_terminal_evidence_and_unchanged_inputs(self):
+        def corrupt(phase, stdout, stderr):
+            if phase.name == 'revision-inspection':
+                return stdout + PRIVATE + '\n', stderr
+            if phase.name == 'repair-handoff-tests':
+                return stdout, stderr.replace('Ran 7 tests', 'Ran 6 tests')
+            if phase.name == 's719-handoff':
+                self.fixture.write_bytes(self.signature + b'changed')
+                return stdout, PRIVATE
+            return stdout, stderr
+
+        self.alter = corrupt
+        result, output, errors = self.cli('--suite', 'repair')
+        self.assertEqual(result, 1)
+        failed = [row for row in json.loads(output)['phases'] if not row['passed']]
+        self.assertEqual([row['phase'] for row in failed], list(REPAIR[-3:]))
+        self.assertTrue(all(not row['evidence_ok'] for row in failed))
+        self.assertFalse(failed[-1]['programs_unchanged'])
+        self.assert_progress(errors, failed=REPAIR[-3:], phases=REPAIR)
+
+    def test_new_real_repair_groups_reject_extra_output_around_exact_marker(self):
+        for name in ('revision-inspection', 's719-handoff'):
+            for prefix, suffix, stderr in [
+                ('FAILED before marker\n', '', ''),
+                ('unrelated line\n', '', ''),
+                ('', 'unrelated line\n', ''),
+                ('', '', '\n'),
+            ]:
+                with self.subTest(phase=name, prefix=prefix, suffix=suffix, stderr=stderr):
+                    self.commands.clear()
+
+                    def corrupt(phase, stdout, original_stderr):
+                        if phase.name == name:
+                            return prefix + stdout + suffix, stderr
+                        return stdout, original_stderr
+
+                    self.alter = corrupt
+                    result, output, errors = self.cli('--suite', 'repair')
+                    self.assertEqual(result, 1)
+                    failed = [row for row in json.loads(output)['phases'] if not row['passed']]
+                    self.assertEqual([row['phase'] for row in failed], [name])
+                    self.assertTrue(failed[0]['exit_ok'])
+                    self.assertFalse(failed[0]['evidence_ok'])
+                    self.assert_progress(errors, failed=(name,), phases=REPAIR)
 
     def test_repair_baseline_only_reaches_receipt_and_requires_both_markers(self):
         args = ('--suite', 'repair', '--previous-repair', self.previous_repair)

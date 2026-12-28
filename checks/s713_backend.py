@@ -21,7 +21,9 @@ CONTINUITY_SCRIPTS = ('s714_handoff.py', 's714_settle.py', 's715_roles.py', 's71
 RECOVERY_SCRIPTS = ('s714_receipt_actions.py', 's715_scope.py', 's716_inbox.py',
                     'test_pr_receipt.py', 'test_pr_process.py', 's716_receipt.py')
 REPAIR_SCRIPTS = ('test_repair_receipt.py', 's718_receipt.py', 's718_parallel.py',
-                  's719_plan.py', 'test_repair_binding.py')
+                  's719_plan.py', 'test_repair_binding.py', 'test_revision_inspection.py',
+                  'test_repair_handoff.py', 's719_handoff.py')
+REPAIR_DEPENDENCIES = ('batch_revision_scan.py', 'repair_handoff.py', 'batch_git.py')
 PREVIOUS_REPAIR_VERSION = '5.47.0'
 PREVIOUS_VERSION = '5.45.0'
 PREVIOUS_PR_VERSION = '5.46.0'
@@ -81,7 +83,7 @@ def digest_matches(programs, pinned, names):
 
 def checks_directory(continuity=False, recovery=False, repair=False):
     checks = Path(__file__).resolve(strict=True).parent
-    scripts = (*SCRIPTS[1:3], *REPAIR_SCRIPTS) if repair else SCRIPTS
+    scripts = (*SCRIPTS[1:3], *REPAIR_SCRIPTS, *REPAIR_DEPENDENCIES) if repair else SCRIPTS
     require(all((checks / script).is_file() for script in scripts), 'Required sibling backend check scripts are unavailable')
     if continuity:
         require(all((checks / script).is_file() for script in CONTINUITY_SCRIPTS),
@@ -143,9 +145,13 @@ class Phase:
     records: tuple = ()
     test_count: int = 0
     exclusive_prefixes: tuple = ()
+    terminal_marker: str = ''
+    strict_test_output: bool = False
 
     def verified(self, stdout, stderr):
         lines = stdout.splitlines()
+        if self.terminal_marker:
+            return lines == [self.terminal_marker] and not stderr
         if self.unit_tests or self.test_count:
             output = stderr.splitlines()
             count = self.test_count or 11
@@ -153,6 +159,11 @@ class Phase:
             runs = [(i, line) for i, line in enumerate(output) if re.match(r'Ran(?:\s|$)', line)]
             endings = [(i, line) for i, line in enumerate(output)
                        if re.match(r'(?:OK|FAILED)(?:\s|\(|$)', line)]
+            if self.strict_test_output:
+                output = [line for line in output if line.strip()]
+                return (not stdout.strip() and len(output) == 4
+                        and output[0] == '.' * count and re.fullmatch(r'-+', output[1]) is not None
+                        and re.fullmatch(pattern, output[2]) is not None and output[3] == 'OK')
             return (len(runs) == len(endings) == 1
                     and re.fullmatch(pattern, runs[0][1]) is not None
                     and endings[0][1] == 'OK' and runs[0][0] < endings[0][0])
@@ -357,6 +368,16 @@ def repair_phases(checks, programs, version):
         Phase('repair-binding', (*python, checks / REPAIR_SCRIPTS[4], batch), ('batch',),
               markers=('PASS exact diagnosed report proof, same-tip variants, malformed and missing proof refusal',),
               timeout=600),
+        Phase('revision-inspection', (*python, checks / REPAIR_SCRIPTS[5], batch), ('batch',),
+              terminal_marker='PASS revision inspection: baseline, staged, conflict and preservation without writes',
+              timeout=600),
+        Phase('repair-handoff-tests',
+              (*python, '-m', 'unittest', 'discover', '-s', checks, '-p', REPAIR_SCRIPTS[6]), (),
+              test_count=7, strict_test_output=True),
+        Phase('s719-handoff', (*python, checks / REPAIR_SCRIPTS[7], host, fixture, *version_args),
+              ('host', 'batch', 'fixture'),
+              terminal_marker=('PASS Pilot repair handoff: exact report, dependency wait, '
+                               'link race and restart without dispatch'), timeout=600),
     )
 
 
