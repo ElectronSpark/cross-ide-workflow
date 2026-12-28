@@ -1,5 +1,7 @@
 //! Recomputed, not a task generator: even a clean register carries no delivery credit.
 use super::*;
+mod classification;
+use classification::classify;
 
 fn list(v: &Value) -> &[Value] {
     v.as_array().map_or(&[], Vec::as_slice)
@@ -11,17 +13,10 @@ fn check(
     expected: usize,
     hit: usize,
     clash: bool,
+    excluded: bool,
     detail: String,
 ) -> Value {
-    let state = if clash || hit > expected {
-        "conflict"
-    } else if hit < expected {
-        "missing"
-    } else if expected == 0 {
-        "excluded"
-    } else {
-        "matched"
-    };
+    let state = classify(expected, hit, usize::from(clash), excluded);
     json!({"key":key,"label":label,"expected":expected,"matched":hit,"state":state,"detail":detail})
 }
 
@@ -81,12 +76,16 @@ fn baselines(rows: &[Value], checks: &mut Vec<Value>) -> Result<(), Error> {
         .map(|r| &r["id"])
         .filter_map(Value::as_str)
         .collect();
+    let observed: BTreeSet<_> = rows.iter().filter_map(|r| r["id"].as_str()).collect();
     checks.push(check(
         "catalog",
         "历史清单与增量计划",
         expected.len(),
         expected.len() - bad.len(),
-        wanted.len() != expected.len() || rows.len() != expected.len(),
+        wanted.len() != expected.len()
+            || observed.len() != rows.len()
+            || !observed.is_subset(&wanted),
+        false,
         caption(&bad, "逐条核对原号、内容、来源、依赖及验收字段。"),
     ));
     let spec = include_str!("../../../../../docs/design/acceptance.md");
@@ -96,18 +95,23 @@ fn baselines(rows: &[Value], checks: &mut Vec<Value>) -> Result<(), Error> {
         .filter_map(|r| r["checks"].as_str())
         .flat_map(str::split_whitespace)
         .collect();
-    let missing: Vec<_> = ids
-        .iter()
-        .filter(|id| actual.iter().filter(|v| *v == *id).count() != 1)
-        .map(|id| id.to_string())
-        .collect();
+    let mut wrong = Vec::new();
+    let mut repeated = false;
+    for id in &ids {
+        let count = actual.iter().filter(|v| *v == id).count();
+        if count != 1 {
+            wrong.push((*id).to_owned());
+        }
+        repeated |= count > 1;
+    }
     checks.push(check(
         "matrix",
         "原验收场景索引",
         ids.len(),
-        ids.len() - missing.len(),
-        ids.len() != 78 || ids.iter().collect::<BTreeSet<_>>().len() != 78,
-        caption(&missing, "检查每个场景只有一个主责条目，不核销验收。"),
+        ids.len() - wrong.len(),
+        repeated || ids.len() != 78 || ids.iter().collect::<BTreeSet<_>>().len() != 78,
+        false,
+        caption(&wrong, "检查每个场景只有一个主责条目，不核销验收。"),
     ));
     let tests = matrix(spec, true);
     let records = matrix(
@@ -118,6 +122,7 @@ fn baselines(rows: &[Value], checks: &mut Vec<Value>) -> Result<(), Error> {
         .iter()
         .filter(|id| records.iter().filter(|v| *v == *id).count() == 1)
         .count();
+    let recorded: BTreeSet<_> = records.iter().copied().collect();
     checks.push(check(
         "bootstrap",
         "首次自托管独立记录",
@@ -125,7 +130,9 @@ fn baselines(rows: &[Value], checks: &mut Vec<Value>) -> Result<(), Error> {
         count,
         tests.len() != 10
             || tests.iter().collect::<BTreeSet<_>>().len() != 10
-            || records.len() != 10,
+            || recorded.len() != records.len()
+            || recorded.iter().any(|id| !tests.contains(id)),
+        false,
         "BO-01 至 BO-10 在 s35-acceptance.md 独立核算，试验号不关联同号正式工单。".into(),
     ));
     let originals: Vec<_> = rows
@@ -143,15 +150,23 @@ fn baselines(rows: &[Value], checks: &mut Vec<Value>) -> Result<(), Error> {
             wrong.push(format!("#{n}"));
         }
     }
+    let mut seen = BTreeSet::new();
     let drift = rows
         .iter()
-        .any(|r| !r["registration"].is_null() && r["registration"]["complete"] != true);
+        .any(|r| !list(&r["registration"]["unexpected"]).is_empty())
+        || originals.iter().any(|r| {
+            !r["id"]
+                .as_u64()
+                .is_some_and(|id| (47..=76).contains(&id) && seen.insert(id))
+                || !matches!(r["status"].as_str(), Some("linked" | "ready" | "missing"))
+        });
     checks.push(check(
         "originals",
         "S7.9 原计划",
         30,
         30 - wrong.len(),
-        drift || originals.len() != 30,
+        drift,
+        false,
         caption(&wrong, "原号、转单和正文匹配。挂起与已签收分开统计。"),
     ));
     let extra: Vec<Value> = serde_json::from_str(include_str!(
@@ -175,6 +190,7 @@ fn baselines(rows: &[Value], checks: &mut Vec<Value>) -> Result<(), Error> {
         "追加目标",
         extra.len(),
         extra.len() - absent.len(),
+        false,
         false,
         caption(&absent, "分组与全部子单摘要匹配，追加项不抵扣原计划。"),
     ));
@@ -216,6 +232,7 @@ fn designs(s: &Office, design: &Value, rows: &[Value], audit: &Value) -> Value {
         records.len(),
         records.len() - missing.len(),
         repeated,
+        false,
         caption(&missing, "按来源或原单关联。草案和工单登记都不等于完成。"),
     )
 }
@@ -248,6 +265,7 @@ pub(super) fn review(
         groups.len(),
         groups.len().saturating_sub(unknown.len()),
         invalid || !list(&audit["conflicts"]).is_empty(),
+        false,
         caption(&unknown, "按唯一目标去重，分开记录追溯与交付。"),
     ));
     checks.push(designs(s, design, rows, audit));
@@ -275,6 +293,7 @@ pub(super) fn review(
         claim_count,
         claim_count - collisions.len(),
         !collisions.is_empty(),
+        false,
         caption(
             &collisions,
             "工作单必须存在且不可重复计入。只读引用不占执行范围。",
@@ -299,6 +318,7 @@ pub(super) fn review(
                 needed.len(),
                 hits.len(),
                 !hits.is_subset(&needed),
+                false,
                 caption(
                     &missing,
                     if kind == "history" {
@@ -320,14 +340,23 @@ pub(super) fn review(
         })
         .filter_map(|r| r["id"].as_str().map(str::to_owned))
         .collect();
-    checks.push(json!({"key":"planned","label":"仅列计划、尚无目标追溯","expected":open.len(),"matched":0,"state":"unplanned",
+    // The displayed count is the inventory of plans without a required match.
+    checks.push(json!({"key":"planned","label":"仅列计划、尚无目标追溯","expected":open.len(),"matched":0,"state":classify(0, 0, 0, false),
         "detail":caption(&open,"其余均有登记或已另列。")}));
     let work: Vec<_> = rows
         .iter()
         .filter(|r| matches!(r["progress"].as_str(), Some("decision" | "deferred")))
         .filter_map(|r| r["id"].as_str().map(str::to_owned))
         .collect();
-    checks.push(json!({"key":"deferred","label":"待议与延期","expected":work.len(),"matched":0,"state":"excluded","detail":caption(&work,"当前没有待议与延期。")}));
+    checks.push(check(
+        "deferred",
+        "待议与延期",
+        work.len(),
+        0,
+        false,
+        true,
+        caption(&work, "当前没有待议与延期。"),
+    ));
     audit["checks"] = json!(checks);
     Ok(())
 }
@@ -367,13 +396,105 @@ mod tests {
             checks[..3].iter().all(|r| r["state"] == "matched"),
             "{checks:?}"
         );
-        assert_ne!(checks[3]["state"], "matched");
+        assert_eq!(checks[3]["state"], "missing");
         rows[0]["title"] = json!("drift");
-        rows[1]["checks"] = json!("F1 F1");
+        rows[1]["checks"] = json!("F1");
         checks.clear();
         baselines(&rows, &mut checks).unwrap();
         assert_eq!(checks[0]["state"], "missing");
         assert_eq!(checks[1]["state"], "missing");
+        assert_eq!(checks[1]["matched"], 77);
+        assert_eq!(checks[1]["detail"], "A4");
+
+        rows[1]["checks"] = json!("F1 F1");
+        checks.clear();
+        baselines(&rows, &mut checks).unwrap();
+        assert_eq!(checks[1]["state"], "conflict");
+        assert_eq!(checks[1]["matched"], 76);
+        let detail = checks[1]["detail"].as_str().unwrap();
+        assert!(detail.contains("A4") && detail.contains("F1"));
+    }
+
+    fn reported(audit: &Value, key: &str) -> Value {
+        list(&audit["checks"])
+            .iter()
+            .find(|c| c["key"] == key)
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn review_keeps_empty_scope_plans_and_explicit_exclusions_distinct() {
+        let rows = [
+            json!({"id":"PLAN","progress":"planned","groups":[]}),
+            json!({"id":"TRACED","progress":"planned","groups":[]}),
+            json!({"id":"DECISION","progress":"decision","groups":[]}),
+            json!({"id":"DEFERRED","progress":"deferred","groups":[]}),
+        ];
+        let mut audit = json!({});
+        review(
+            &Office::default(),
+            &rows,
+            &Value::Null,
+            &mut audit,
+            &[],
+            &Value::Null,
+        )
+        .unwrap();
+        for key in ["goals", "design", "sprint"] {
+            let check = reported(&audit, key);
+            assert_eq!(check["state"], "unplanned", "{key}");
+            assert_eq!(check["expected"], 0, "{key}");
+        }
+        let s = Office {
+            items: vec![Job {
+                id: 1,
+                group: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        audit["traces"] = json!([{"kind":"manual","plan":"TRACED","group":1}]);
+        review(&s, &rows, &Value::Null, &mut audit, &[], &Value::Null).unwrap();
+        assert_eq!(reported(&audit, "goals")["state"], "matched");
+        let planned = reported(&audit, "planned");
+        assert_eq!(planned["state"], "unplanned");
+        assert_eq!(planned["expected"], 1);
+        assert_eq!(planned["detail"], "PLAN");
+        let deferred = reported(&audit, "deferred");
+        assert_eq!(deferred["state"], "excluded");
+        assert_eq!(deferred["expected"], 2);
+        assert_eq!(deferred["matched"], 0);
+        assert_eq!(rows[1]["progress"], "planned");
+        assert_eq!(rows[1]["groups"], json!([]));
+    }
+
+    #[test]
+    fn review_checks_the_exact_history_scope_even_when_counts_agree() {
+        let s = Office::default();
+        let needed = trace::expected("history").unwrap();
+        let mut groups = needed.clone();
+        let omitted = groups.pop_first().unwrap();
+        let unexpected = groups.last().unwrap() + 1;
+        let report = |groups: &BTreeSet<u64>| {
+            let traces: Vec<_> = groups
+                .iter()
+                .map(|n| json!({"kind":"history","group":n}))
+                .collect();
+            let mut audit = json!({"scoped":true,"traces":traces});
+            review(&s, &[], &Value::Null, &mut audit, &[], &Value::Null).unwrap();
+            reported(&audit, "history")
+        };
+        assert_eq!(report(&needed)["state"], "matched");
+        assert_eq!(report(&groups)["state"], "missing");
+        groups.insert(unexpected);
+        let wrong = report(&groups);
+        assert_eq!(wrong["matched"], wrong["expected"]);
+        assert_eq!(wrong["state"], "conflict");
+        groups.insert(omitted);
+        let excess = report(&groups);
+        assert_eq!(excess["matched"], needed.len() + 1);
+        assert_eq!(excess["state"], "conflict");
     }
 
     #[test]
@@ -388,21 +509,14 @@ mod tests {
         };
         let mut a = json!({});
         let mut sprint = json!({"rows":[{"state":"active","jobs":[1],"references":[2,3]}]});
-        let status = |a: &Value| {
-            list(&a["checks"])
-                .iter()
-                .find(|c| c["key"] == "sprint")
-                .unwrap()
-                .clone()
-        };
         review(&s, &[], &Value::Null, &mut a, &[1], &sprint).unwrap();
-        assert_eq!(status(&a)["matched"], 1);
+        assert_eq!(reported(&a, "sprint")["matched"], 1);
         assert_eq!(a["checks"][0]["state"], "missing");
         let original = a.clone();
         review(&s, &[], &Value::Null, &mut a, &[1], &sprint).unwrap();
         assert_eq!(a, original);
         sprint["rows"][0]["references"] = json!([1]);
         review(&s, &[], &Value::Null, &mut a, &[], &sprint).unwrap();
-        assert_eq!(status(&a)["state"], "conflict");
+        assert_eq!(reported(&a, "sprint")["state"], "conflict");
     }
 }
