@@ -548,6 +548,34 @@ pub fn plan(s: &Value, policy: &Value) -> Result<Value, String> {
         _ => None,
     };
     if let Some(id) = head
+        && office.items[&id]["state"] == "blocked"
+        && office.command["audit"]["operations"]
+            .as_array()
+            .is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row["event"] == "cost_pending"
+                        && row["job"] == id
+                        && row["run"] == office.items[&id]["run"]
+                        && row["attempt"] == office.items[&id]["attempt"]
+                })
+            })
+        && office.selected(id)
+        && office.group_selected(number(office.items[&id], "group")?)
+        && office.by_job[&id]["selected"] == true
+        && scheduler["item"] == id
+        && office.dependencies[&id].is_empty()
+        && office.resource_ready(id)
+        && office.by_job[&id]["scope_conflict"].is_null()
+        && office.by_job[&id]["sprint_blocked"] != true
+        && match office.mappings[&id]["line"].as_str() {
+            Some("member") => active.is_some_and(|sid| office.mappings[&id]["sprint"] == sid),
+            Some("unmapped" | "continuous") => !office.in_other_draft(id, None),
+            _ => false,
+        }
+    {
+        return Ok(job_action(id, "repair"));
+    }
+    if let Some(id) = head
         && office.items[&id]["state"] == "returned"
         && office.selected(id)
         && office.by_job[&id]["selected"] == true

@@ -20,7 +20,9 @@ def write(path, data):
     return digest(path.read_bytes())
 
 
-def test(p, binary, correction=0):
+def test(p, binary, correction=0, lost=False):
+    if lost:
+        (p.path / 'cost-missing').touch()
     if correction:
         (p.work / 'coord-return-once').touch()
     if correction == 2:
@@ -44,7 +46,7 @@ def test(p, binary, correction=0):
         i = j['id']
         fp = digest((j['title'] + '\n' + j['detail']).encode())
         job = dict(id=i, group=j['group'], fingerprint=fp, complexity='simple', paid=i == 2,
-                   repair_return=bool(correction), brief='synthetic original checklist', accept='text', text_only=True,
+                   allow_failover=lost and i == 2, repair_return=bool(correction), brief='synthetic original checklist', accept='text', text_only=True,
                    required=['candidate-' + j['title']])
         policy['jobs'].append(job)
         policy['batches'].append(dict(name=f'Pilot-{i}', goal='test recovery', jobs=[i]))
@@ -86,12 +88,21 @@ def test(p, binary, correction=0):
     assert final['team']['command_center']['audit']['ok']
     invoke()
     assert final['revision'] == p.status()['revision']
-    assert [phase for _, phase, _ in calls(p)] == ['check', 'review'] + ['work', 'check', 'review'] * (1 + int(correction))
+    assert [phase for _, phase, _ in calls(p)] == (['work'] if lost else []) + ['check', 'review'] + ['work', 'check', 'review'] * (1 + int(correction))
     gate = final['team']['gateway']['codex']
-    assert gate['deepseek_used'] == 1 and gate['codex_used'] == 5 + 3 * int(correction)
+    assert gate['deepseek_used'] == 1 and gate['codex_used'] == 5 + int(lost) + 3 * int(correction)
     audit = final['team']['command_center']['audit']['operations']
     assert len({op['run'] for op in audit if op['event'] == 'receipt'}) == 6 + 3 * int(correction)
-    assert final['items'][1]['attempt'] == 1 + int(correction)
+    assert final['items'][1]['attempt'] == 1 + int(lost) + int(correction)
+    if lost:
+        hold, = [op for op in audit if op['event'] == 'cost_pending']
+        assert hold['job'] == 2 and hold['facts']['provider']['charge'] == 'pending'
+        assert [op['event'] for op in audit if op['run'] == hold['run']] == [
+            'reserved', 'launched', 'uncertain', 'cost_pending']
+        assert rows[0]['cost_pending'] == 1 and rows[0]['pending'] == 0
+        assert rows[0]['used'] == 4 and rows[1]['used'] == 3
+        assert not gate['pending'] and final['executor_seat']['state'] == 'free'
+        print('PASS: coordinator recovered lost paid response and accepted the next Sprint')
     print('PASS: two scopes, one synthetic paid call, no replay, held original unchanged, repair', correction)
 
 
@@ -101,3 +112,4 @@ if __name__ == '__main__':
         raise SystemExit('requires checks/s7_fixture.rs and assertions')
     trial(host, fixture, digest(host.read_bytes()), lambda p: test(p, binary))
     trial(host, fixture, digest(host.read_bytes()), lambda p: test(p, binary, 2))
+    trial(host, fixture, digest(host.read_bytes()), lambda p: test(p, binary, lost=True))

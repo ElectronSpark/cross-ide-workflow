@@ -165,13 +165,17 @@ fn choose(s: &Value, p: &Value) -> Result<Value, String> {
         }
     }
     if let Some(id) = a["job"].as_u64() {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| "clock")?
-            .as_secs();
-        return execution::step(s, p, id, now);
+        return execute_step(s, p, id);
     }
     Ok(a)
+}
+
+fn execute_step(s: &Value, p: &Value, id: u64) -> Result<Value, String> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "clock")?
+        .as_secs();
+    execution::step(s, p, id, now)
 }
 
 // Never infer ownership of a held card on restart. Only finish this process's
@@ -273,17 +277,27 @@ fn run() -> Result<(), String> {
         let s = c.status()?;
         scope(&s, &mut p, dir)?;
         let coverage = coverage::inspect(&s, &p)?;
-        if coverage["unresolved"]
-            .as_array()
-            .is_some_and(|v| !v.is_empty())
-        {
-            println!("{coverage}");
-            return Err("unresolved operation: check original receipt, do not resend".into());
-        }
+        let unresolved = coverage["unresolved"].as_array().ok_or("coverage")?;
         let busy = s["busy"] == true
             || !s["team"]["gateway"]["codex"]["pending"].is_null()
             || s["executor_seat"]["state"] != "free";
-        let a = if busy {
+        let a = if !unresolved.is_empty() {
+            let action = if let [row] = unresolved.as_slice()
+                && let Some(id) = row["job"].as_u64()
+                && p["jobs"]
+                    .as_array()
+                    .is_some_and(|jobs| jobs.iter().any(|job| job["id"] == id))
+            {
+                execute_step(&s, &p, id)?
+            } else {
+                Value::Null
+            };
+            if action["observe"] != true && action["body"]["op"] != "detach_charge" {
+                println!("{coverage}");
+                return Err("unresolved operation: check original receipt, do not resend".into());
+            }
+            action
+        } else if busy {
             json!({"wait":"in flight"})
         } else {
             choose(&s, &p)?
@@ -301,14 +315,16 @@ fn run() -> Result<(), String> {
             if !busy && s["team"]["gateway"]["codex"]["enabled"] == false {
                 println!("{coverage}");
             }
-            if s["items"].as_array().is_some_and(|js| {
-                js.iter().any(|j| {
-                    matches!(
-                        j["state"].as_str(),
-                        Some("blocked" | "returned" | "uncertain")
-                    )
+            if a["observe"] != true
+                && s["items"].as_array().is_some_and(|js| {
+                    js.iter().any(|j| {
+                        matches!(
+                            j["state"].as_str(),
+                            Some("blocked" | "returned" | "uncertain")
+                        )
+                    })
                 })
-            }) {
+            {
                 return Err("job needs reconciliation".into());
             }
             if verb != "run"

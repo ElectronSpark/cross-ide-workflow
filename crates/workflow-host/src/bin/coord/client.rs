@@ -265,7 +265,9 @@ fn action_route(action: &Value) -> Result<(&str, Option<&str>, &str), String> {
     let area = action["area"].as_str();
     let op = action["body"]["op"].as_str().ok_or("本机动作缺少操作名")?;
     match (api, area, op) {
-        (Some("command"), None, "accept" | "retry") => Ok(("POST /api/command", None, op)),
+        (Some("command"), None, "accept" | "retry" | "detach_charge") => {
+            Ok(("POST /api/command", None, op))
+        }
         (Some("team"), Some("planning"), "order")
         | (Some("team"), Some("board"), "move")
         | (Some("team"), Some("sprint"), "draft" | "freeze" | "start" | "close")
@@ -293,6 +295,7 @@ fn preflight(
     let center = &fresh["team"]["command_center"];
     let epoch = &fresh["team"]["gateway"]["epoch"];
     let runtime = &fresh["runtime"];
+    let detach = op == "detach_charge";
     if s["team"]["version"].as_u64() != Some(version)
         || s["team"]["gateway"]["epoch"] != *epoch
         || epoch.as_str().is_none_or(str::is_empty)
@@ -300,13 +303,14 @@ fn preflight(
         || runtime.as_u64().is_none_or(|v| v == 0)
         || fresh["paused"] != false
         || fresh["busy"] != false
-        || fresh["executor_seat"]["state"] != "free"
         || center["audit"]["ok"] != true
-        || fresh["team"]["gateway"]["codex"].get("pending") != Some(&Value::Null)
-        || matches!(
-            fresh["scheduler"]["state"].as_str(),
-            None | Some("fault" | "conflict" | "uncertain")
-        )
+        || (!detach
+            && (fresh["executor_seat"]["state"] != "free"
+                || fresh["team"]["gateway"]["codex"].get("pending") != Some(&Value::Null)
+                || matches!(
+                    fresh["scheduler"]["state"].as_str(),
+                    None | Some("fault" | "conflict" | "uncertain")
+                )))
     {
         return Err("本机工作台状态已变化或存在停令、在途、审计异常，请重新核对".into());
     }
@@ -362,6 +366,32 @@ fn preflight(
     }
     if area.is_none() {
         let items = fresh["items"].as_array().ok_or(INVALID)?;
+        let fallback = op == "retry"
+            && items
+                .iter()
+                .any(|j| j["id"] == body["id"] && j["state"] == "blocked");
+        if (detach || fallback)
+            && (fresh["issue"] != ""
+                || fresh["items"] != s["items"]
+                || fresh["scheduler"]["item"] != body["id"]
+                || fresh["scheduler"]["run"] != body["run"]
+                || fresh["scheduler"]["state"] != if detach { "uncertain" } else { "blocked" }
+                || fresh["scheduler"].get("watch_until") != Some(&Value::Null)
+                || fresh["executor_seat"] != s["executor_seat"]
+                || fresh["team"]["gateway"] != s["team"]["gateway"]
+                || center["audit"] != s["team"]["command_center"]["audit"]
+                || center["permits"] != s["team"]["command_center"]["permits"]
+                || body["reason"].as_str().is_none_or(|s| s.trim().is_empty()))
+        {
+            return Err("原操作、自然观察期或费用记录已变化，请重新核对".into());
+        }
+        if detach
+            && (fresh["executor_seat"]["state"] != "uncertain"
+                || fresh["executor_seat"]["run"] != body["run"]
+                || fresh["team"]["gateway"]["codex"]["pending"] != body["run"])
+        {
+            return Err("原操作的逻辑席或通道占用已变化，请重新核对".into());
+        }
         if body["id"].as_u64().is_none_or(|v| v == 0)
             || body["attempt"].as_u64().is_none_or(|v| v == 0)
             || body["run"].as_u64().is_none_or(|v| v == 0)
@@ -369,7 +399,24 @@ fn preflight(
                 item["id"] == body["id"]
                     && item["attempt"] == body["attempt"]
                     && item["run"] == body["run"]
-                    && (if op == "retry" {
+                    && (if detach {
+                        item["state"] == "uncertain"
+                            && item["attempt"] == 1
+                            && item["phase"] == "work"
+                    } else if fallback {
+                        item["state"] == "blocked"
+                            && item["attempt"] == 1
+                            && item["phase"] == "work"
+                            && center["audit"]["operations"]
+                                .as_array()
+                                .is_some_and(|rows| {
+                                    rows.iter().any(|row| {
+                                        row["run"] == body["run"]
+                                            && row["job"] == body["id"]
+                                            && row["event"] == "cost_pending"
+                                    })
+                                })
+                    } else if op == "retry" {
                         item["state"] == "returned"
                             && item["attempt"]
                                 .as_u64()
@@ -496,6 +543,35 @@ mod tests {
         let mut fresh = s.clone();
         fresh["items"][0]["run"] = json!(8);
         assert!(preflight(&s, &fresh, None, "accept", &accept).is_err());
+    }
+
+    #[test]
+    fn detach_requires_the_same_expired_observation_and_occupied_run() {
+        let mut s = snapshot();
+        s["issue"] = json!("");
+        s["items"][0]["phase"] = json!("work");
+        s["items"][0]["state"] = json!("uncertain");
+        s["scheduler"] = json!({"state":"uncertain","item":4,"run":9,"watch_until":null});
+        s["executor_seat"] = json!({"state":"uncertain","run":9,"fence":10});
+        s["team"]["gateway"]["codex"]["pending"] = json!(9);
+        let action = json!({"api":"command","body":{
+            "op":"detach_charge","id":4,"attempt":1,"run":9,"reason":"original timeout"}});
+        let (_, area, op) = action_route(&action).unwrap();
+        assert_eq!(preflight(&s, &s, area, op, &action["body"]), Ok(20));
+        assert!(preflight(&s, &s, area, "retry", &action["body"]).is_err());
+        for (path, value) in [
+            ("/scheduler/watch_until", json!(12)),
+            ("/scheduler/run", json!(10)),
+            ("/executor_seat/fence", json!(11)),
+            ("/team/gateway/codex/pending", Value::Null),
+        ] {
+            let mut changed = s.clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            assert!(
+                preflight(&s, &changed, area, op, &action["body"]).is_err(),
+                "{path}"
+            );
+        }
     }
 
     #[test]

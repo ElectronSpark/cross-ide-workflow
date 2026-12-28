@@ -6,6 +6,8 @@ const ASTRA: &str = "gpt-6.3-astra";
 const SOL: &str = "gpt-6.2-sol";
 const DEEPSEEK: &str = "deepseek-v4-pro";
 const ROLE_POLICY: u64 = 2;
+const DETACH_REASON: &str = "自然观察期已结束，核对原制作操作并保留待结费用";
+const FALLBACK_REASON: &str = "原制作费用待结，沿原单用 Codex 制作、自检及独验";
 
 fn rows(value: &Value) -> &[Value] {
     value.as_array().map(Vec::as_slice).unwrap_or_default()
@@ -70,6 +72,160 @@ struct Job<'a> {
 }
 
 impl Job<'_> {
+    // Audit by operation number first. A conflicting record under that number
+    // must stop recovery even if its job or phase differs.
+    fn missing_paid_work(&self, policy: &Value, detached: bool) -> Option<(&Value, u64)> {
+        let j = self.card;
+        let run = j["run"].as_u64().filter(|n| *n > 0)?;
+        let audit = self.center["audit"]["operations"].as_array()?;
+        let records: Vec<_> = audit.iter().filter(|row| row["run"] == run).collect();
+        let [reserved, launched, uncertain, ..] = records.as_slice() else {
+            return None;
+        };
+        let permits = self.center["permits"].as_array()?;
+        let (index, permit) = one(permits
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row["id"] == reserved["permit"]))?;
+        let grant = &permit["models"];
+        let start = &reserved["facts"];
+        let launch = &launched["facts"];
+        let observed = &uncertain["facts"];
+        let epoch = &start["epoch"];
+        let current_epoch = &self.team["gateway"]["epoch"];
+        let reservation_time = reserved["time"].as_u64()?;
+        let uncertain_time = uncertain["time"].as_u64()?;
+        if self.rule["paid"] != true
+            || self.rule["allow_failover"] != true
+            || self.complexity != Complexity::Simple
+            || j["id"] != j["group"]
+            || self.rule["group"] != j["group"]
+            || j["attempt"] != 1
+            || j["phase"] != "work"
+            || j["task"].as_u64().unwrap_or(0) == 0
+            || j["candidate"] != ""
+            || j["review"] != ""
+            || !j["prior"].as_array().is_some_and(Vec::is_empty)
+            || !j["binding"].is_null()
+            || self.gate["failures"] != 0
+            || text(epoch).is_none()
+            || text(current_epoch).is_none()
+            || self.gate["same_epoch"] != (epoch == current_epoch)
+            || permits[index + 1..]
+                .iter()
+                .any(|row| row["op"] != "invalidate" || row["actor"] != 0)
+            || self.operations().any(|row| row["run"] != run)
+            || records.len() != if detached { 4 } else { 3 }
+            || records.iter().any(|row| {
+                row["job"] != j["id"]
+                    || row["group"] != j["group"]
+                    || row["attempt"] != j["attempt"]
+                    || row["phase"] != "work"
+                    || row["permit"] != permit["id"]
+            })
+            || !records.windows(2).all(|pair| {
+                pair[0]["id"]
+                    .as_u64()
+                    .zip(pair[1]["id"].as_u64())
+                    .is_some_and(|(a, b)| a > 0 && a < b)
+                    && pair[0]["time"]
+                        .as_u64()
+                        .zip(pair[1]["time"].as_u64())
+                        .is_some_and(|(a, b)| a <= b)
+            })
+            || reserved["event"] != "reserved"
+            || launched["event"] != "launched"
+            || uncertain["event"] != "uncertain"
+            || permit["id"].as_u64().unwrap_or(0) == 0
+            || permit["op"] != "activate"
+            || permit["groups"] != json!([j["id"]])
+            || permit["epoch"] != *epoch
+            || permit["time"].as_u64()? > reservation_time
+            || permit["until"].as_u64()? < reservation_time
+            || !permit["route"].is_null()
+            || grant["job"] != j["id"]
+            || grant["complexity"] != json!(Complexity::Simple)
+            || grant["paid_calls"] != 1
+            || !digest(&policy["runtime_sha256"])
+            || grant["runtime_sha256"] != policy["runtime_sha256"]
+            || grant["allow_revision"] != (self.rule["allow_revision"] == true)
+            || grant["allow_failover"] != true
+            || permit["limit"]
+                != if grant["allow_revision"] == true {
+                    6
+                } else {
+                    3
+                }
+            || start["role_policy"] != ROLE_POLICY
+            || start["policy_version"] != grant["version"]
+            || !grant["version"].is_u64()
+            || start["executor"] != "deepseek-harness"
+            || start["selection"] != j["selection"]
+            || start["selection"]["executor"] != "deepseek-harness"
+            || start["selection"]["model"] != DEEPSEEK
+            || start["selection"]["tier"] != "standard"
+            || !start["binding"].is_null()
+            || !start["session_sha256"].is_null()
+            || start["fence"].as_u64().unwrap_or(0) == 0
+            || !digest(&start["input_sha256"])
+            || launch["wrapper"] != true
+            || !digest(&launch["started_sha256"])
+            || observed["epoch"] != *epoch
+            || observed["same_epoch"] != true
+            || observed["fence"] != start["fence"]
+            || observed["input_sha256"] != start["input_sha256"]
+            || observed["started_sha256"] != launch["started_sha256"]
+            || observed["owns_ticket"] != true
+            || observed["input_matches"] != true
+            || observed["marker"] != true
+            || observed["legacy"] != false
+            || observed["present"] != false
+            || observed.get("result_sha256") != Some(&Value::Null)
+        {
+            return None;
+        }
+        if detached {
+            let row = records[3];
+            let facts = &row["facts"];
+            let observed_until = facts["observed_until"].as_u64()?;
+            if row["event"] != "cost_pending"
+                || facts["actor"] != 1
+                || facts["process_exited"] != true
+                || facts["reason_sha256"] != hash(DETACH_REASON)
+                || session(&facts["request"]).is_none()
+                || observed_until < uncertain_time
+                || observed_until > row["time"].as_u64()?
+                || facts["provider"]
+                    != json!({"model":DEEPSEEK,
+                    "provider":"deepseek-account","charge":"pending"})
+                || [
+                    "epoch",
+                    "fence",
+                    "input_sha256",
+                    "started_sha256",
+                    "owns_ticket",
+                    "input_matches",
+                    "marker",
+                    "legacy",
+                    "present",
+                    "result_sha256",
+                ]
+                .iter()
+                .any(|field| facts[*field] != observed[*field])
+            {
+                return None;
+            }
+        }
+        Some((start, uncertain_time))
+    }
+
+    fn fallback_ready(&self, policy: &Value) -> bool {
+        self.gate["enabled"] == false
+            && self.gate["remaining"] == 0
+            && self.gate.get("pending") == Some(&Value::Null)
+            && self.missing_paid_work(policy, true).is_some()
+    }
+
     fn operations(&self) -> impl Iterator<Item = &Value> {
         rows(&self.center["audit"]["operations"])
             .iter()
@@ -94,6 +250,11 @@ impl Job<'_> {
         let permit = one(rows(&self.center["permits"]).iter().filter(|p| {
             p["id"].is_u64() && p["id"] == reserved["permit"] && self.permit_scope(p)
         }))?;
+        if self.card["reason"] == FALLBACK_REASON
+            && (!permit["models"].is_null() || !permit["route"].is_null())
+        {
+            return None;
+        }
         let start = &reserved["facts"];
         let result = &receipt["facts"];
         let selection = &start["selection"];
@@ -456,25 +617,32 @@ impl Job<'_> {
         });
         let permits = rows(&self.center["permits"]);
         let last_permit = permits.iter().rev().find(|p| self.permit_scope(p));
-        if last_permit.is_some_and(|p| {
-            (matches!(
-                p["op"].as_str(),
-                Some("withdraw" | "codex_stop" | "invalidate")
-            ) || p["until"].as_u64().is_none_or(|n| n <= self.now)
-                || p["epoch"] != self.team["gateway"]["epoch"])
-                && !answer.is_some_and(|a| {
-                    a["time"]
-                        .as_u64()
-                        .zip(p["time"].as_u64())
-                        .is_some_and(|(a, p)| a > p)
-                })
-        }) {
+        let fallback = self.card["phase"] == "work"
+            && self.card["reason"] == FALLBACK_REASON
+            && self.fallback_ready(policy);
+        if !fallback
+            && last_permit.is_some_and(|p| {
+                (matches!(
+                    p["op"].as_str(),
+                    Some("withdraw" | "codex_stop" | "invalidate")
+                ) || p["until"].as_u64().is_none_or(|n| n <= self.now)
+                    || p["epoch"] != self.team["gateway"]["epoch"])
+                    && !answer.is_some_and(|a| {
+                        a["time"]
+                            .as_u64()
+                            .zip(p["time"].as_u64())
+                            .is_some_and(|(a, p)| a > p)
+                    })
+            })
+        {
             return Ok(wait("原通道已撤销、过期或换代，须按原号核对"));
         }
 
         let work = self.card["phase"] == "work";
         let models = &self.team["resource_center"]["models"];
-        let (grant, limit) = if work && self.card["attempt"].as_u64().is_some_and(|n| n > 0) {
+        let (grant, limit) = if fallback {
+            (Value::Null, 3)
+        } else if work && self.card["attempt"].as_u64().is_some_and(|n| n > 0) {
             let Some(reason) = self.correction() else {
                 return Ok(wait("未核清的退回或修订"));
             };
@@ -669,18 +837,10 @@ pub fn step(s: &Value, policy: &Value, id: u64, now: u64) -> Result<Value, Strin
     if s["paused"] != false
         || s["issue"] != ""
         || s["busy"] != false
-        || s["executor_seat"]["state"] != "free"
-        || !gate["pending"].is_null()
         || s["scheduler"]["item"] != id
         || center["audit"]["ok"] != true
         || card["plan"]["held"] != false
         || card["plan"]["cancelled"] != false
-        || items.iter().any(|j| {
-            matches!(
-                j["state"].as_str(),
-                Some("uncertain" | "running" | "reviewing")
-            )
-        })
     {
         return Ok(wait("队首、停令、审计或原操作占用尚待核对"));
     }
@@ -700,9 +860,58 @@ pub fn step(s: &Value, policy: &Value, id: u64, now: u64) -> Result<Value, Strin
         evidence: &evidence,
         now,
     };
+    if card["state"] == "uncertain" {
+        let Some((start, uncertain_time)) = job.missing_paid_work(policy, false) else {
+            return Ok(wait("原操作待核，禁止自动重发"));
+        };
+        let schedule = &s["scheduler"];
+        let seat = &s["executor_seat"];
+        if schedule["state"] != "uncertain"
+            || schedule["run"] != card["run"]
+            || seat["state"] != "uncertain"
+            || seat["run"] != card["run"]
+            || seat["fence"] != start["fence"]
+            || gate["pending"] != card["run"]
+            || card["reason"] != ""
+            || items.iter().any(|j| {
+                j["id"] != id
+                    && matches!(
+                        j["state"].as_str(),
+                        Some("uncertain" | "running" | "reviewing")
+                    )
+            })
+        {
+            return Ok(wait("原制作占用与超时记录不一致"));
+        }
+        return Ok(match schedule.get("watch_until") {
+            Some(Value::Null)
+                if gate["same_epoch"] == true || now >= uncertain_time.saturating_add(120) =>
+            {
+                command("detach_charge", card, json!(DETACH_REASON))
+            }
+            Some(value) if value.as_u64().is_some_and(|until| until > 0) || value.is_null() => {
+                json!({"wait":"原制作观察期尚未结束","observe":true})
+            }
+            _ => wait("原制作观察期限未核齐"),
+        });
+    }
+    if s["executor_seat"]["state"] != "free"
+        || !gate["pending"].is_null()
+        || items.iter().any(|j| {
+            matches!(
+                j["state"].as_str(),
+                Some("uncertain" | "running" | "reviewing")
+            )
+        })
+    {
+        return Ok(wait("队首、停令、审计或原操作占用尚待核对"));
+    }
     match card["state"].as_str() {
         Some("queued") => job.dispatch(policy),
         Some("acceptance") => Ok(job.acceptance()),
+        Some("blocked") if card["reason"] == "" && job.fallback_ready(policy) => {
+            Ok(command("retry", card, json!(FALLBACK_REASON)))
+        }
         Some("returned")
             if hint["reason"] == "独验退回"
                 && rows(&card["prior"])
@@ -744,6 +953,179 @@ mod tests {
                     "requests":[{"id":12,"job":88,"group":88,"attempt":0,"run":0,"phase":"work",
                         "kind":"dispatch","active":true,"version":41,"approval":"approval","key":"current",
                         "affected":[88],"references":[]}]}}})
+    }
+
+    fn missing_harness(detached: bool) -> (Value, Value) {
+        let mut s = snapshot();
+        let mut p = policy();
+        p["jobs"][0]["group"] = json!(88);
+        p["jobs"][0]["paid"] = json!(true);
+        p["jobs"][0]["allow_failover"] = json!(true);
+        let selection = json!({"executor":"deepseek-harness","model":DEEPSEEK,"tier":"standard"});
+        let card = &mut s["items"][0];
+        card["task"] = json!(7);
+        card["attempt"] = json!(1);
+        card["run"] = json!(90);
+        card["phase"] = json!("work");
+        card["review"] = json!("");
+        card["selection"] = selection.clone();
+        let state = if detached { "blocked" } else { "uncertain" };
+        card["state"] = json!(state);
+        let gate = &mut s["team"]["gateway"]["codex"];
+        gate["enabled"] = json!(false);
+        gate["same_epoch"] = json!(true);
+        if !detached {
+            gate["pending"] = json!(90);
+            s["executor_seat"] = json!({"state":"uncertain","run":90,"fence":800});
+        }
+        s["scheduler"] = json!({"item":88,"state":state,"run":90,"watch_until":null});
+        let c = &mut s["team"]["command_center"];
+        c["permits"] = json!([{"id":11,"op":"activate","groups":[88],"epoch":"epoch",
+            "time":NOW-500,"until":NOW+1800,"limit":3,"route":null,"models":{"job":88,"version":5,
+                "complexity":Complexity::Simple,"paid_calls":1,"allow_failover":true,
+                "allow_revision":false,"runtime_sha256":p["runtime_sha256"]}}]);
+        let observed = json!({"epoch":"epoch","same_epoch":true,"fence":800,"owns_ticket":true,
+            "input_matches":true,"marker":true,"legacy":false,"present":false,"result_sha256":null,
+            "input_sha256":hash("input"),"started_sha256":hash("pid")});
+        let mut records = vec![
+            (
+                "reserved",
+                NOW - 400,
+                json!({"executor":"deepseek-harness","epoch":"epoch",
+                "fence":800,"role_policy":ROLE_POLICY,"policy_version":5,
+                "input_sha256":hash("input"),"selection":selection,"binding":null,"session_sha256":null}),
+            ),
+            (
+                "launched",
+                NOW - 399,
+                json!({"wrapper":true,"started_sha256":hash("pid")}),
+            ),
+            ("uncertain", NOW - 150, observed.clone()),
+        ];
+        if detached {
+            let mut facts = observed;
+            facts["actor"] = json!(1);
+            facts["request"] = json!(AUTHOR);
+            facts["reason_sha256"] = json!(hash(DETACH_REASON));
+            facts["process_exited"] = json!(true);
+            facts["observed_until"] = json!(NOW - 30);
+            facts["provider"] =
+                json!({"model":DEEPSEEK,"provider":"deepseek-account","charge":"pending"});
+            records.push(("cost_pending", NOW - 25, facts));
+        }
+        c["audit"]["operations"] = json!(
+            records
+                .into_iter()
+                .enumerate()
+                .map(|(i, (event, time, facts))| {
+                    json!({"id":i+1,"job":88,"group":88,"run":90,"attempt":1,"phase":"work",
+                "permit":11,"event":event,"time":time,"facts":facts})
+                })
+                .collect::<Vec<_>>()
+        );
+        (s, p)
+    }
+
+    #[test]
+    fn missing_paid_work_only_detaches_the_bound_operation_after_observation() {
+        let (mut s, p) = missing_harness(false);
+        let action = step(&s, &p, 88, NOW).unwrap();
+        assert_eq!(action["body"]["op"], "detach_charge");
+        assert_eq!(action["body"]["run"], 90);
+        s["scheduler"]["watch_until"] = json!(NOW + 120);
+        assert_eq!(step(&s, &p, 88, NOW).unwrap()["observe"], true);
+        s["scheduler"]["watch_until"] = Value::Null;
+        for (path, value) in [
+            ("/executor_seat/fence", json!(801)),
+            ("/team/gateway/codex/pending", json!(91)),
+            ("/team/command_center/permits/0/models/paid_calls", json!(2)),
+            (
+                "/team/command_center/audit/operations/2/facts/present",
+                json!(true),
+            ),
+            (
+                "/team/command_center/audit/operations/2/facts/input_sha256",
+                json!(hash("other")),
+            ),
+            ("/items/0/phase", json!("review")),
+        ] {
+            let mut changed = s.clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            waiting(&changed, &p);
+            assert_ne!(
+                step(&changed, &p, 88, NOW).unwrap()["observe"],
+                true,
+                "{path}"
+            );
+        }
+        let mut denied = p;
+        denied["jobs"][0]["paid"] = json!(false);
+        waiting(&s, &denied);
+    }
+
+    #[test]
+    fn detached_paid_work_retries_once_and_only_grants_codex() {
+        let (mut s, p) = missing_harness(true);
+        let retry = step(&s, &p, 88, NOW).unwrap();
+        assert_eq!(retry["body"]["op"], "retry");
+        assert_eq!(retry["body"]["reason"], FALLBACK_REASON);
+        s["items"][0]["state"] = json!("queued");
+        s["items"][0]["reason"] = json!(FALLBACK_REASON);
+        s["team"]["command_center"]["requests"][0]["attempt"] = json!(1);
+        s["team"]["command_center"]["requests"][0]["run"] = json!(90);
+        let ballot = step(&s, &p, 88, NOW).unwrap();
+        assert_eq!(ballot["body"]["op"], "ballot");
+        assert_eq!(ballot["body"]["answers"][0]["limit"], 3);
+        assert!(ballot["body"]["answers"][0]["models"].is_null());
+        assert!(ballot["body"]["answers"][0]["route"].is_null());
+        answered(&mut s, &ballot);
+        let activate = step(&s, &p, 88, NOW).unwrap();
+        assert_eq!(activate["body"]["op"], "activate");
+        assert!(activate["body"]["models"].is_null());
+        assert!(activate["body"]["route"].is_null());
+        s["team"]["command_center"]["audit"]["operations"][3]["event"] = json!("receipt");
+        waiting(&s, &p);
+        let (mut s, p) = missing_harness(true);
+        s["team"]["command_center"]["audit"]["operations"][3]["facts"]["process_exited"] =
+            json!(false);
+        waiting(&s, &p);
+    }
+
+    #[test]
+    fn a_cold_switch_uses_the_expired_permit_only_as_evidence() {
+        let cross_epoch = |s: &mut Value| {
+            s["team"]["gateway"]["epoch"] = json!("new-epoch");
+            s["team"]["gateway"]["codex"]["same_epoch"] = json!(false);
+            let permits = &mut s["team"]["command_center"]["permits"];
+            permits[0]["until"] = json!(NOW - 10);
+            permits.as_array_mut().unwrap().push(
+                json!({"op":"invalidate","actor":0,"id":12,"epoch":"new-epoch","groups":[88]}),
+            );
+        };
+        let (mut s, p) = missing_harness(false);
+        cross_epoch(&mut s);
+        assert_eq!(step(&s, &p, 88, NOW - 50).unwrap()["observe"], true);
+        assert_eq!(
+            step(&s, &p, 88, NOW).unwrap()["body"]["op"],
+            "detach_charge"
+        );
+        s["team"]["command_center"]["permits"][1]["op"] = json!("withdraw");
+        waiting(&s, &p);
+
+        let (mut s, p) = missing_harness(true);
+        cross_epoch(&mut s);
+        assert_eq!(step(&s, &p, 88, NOW).unwrap()["body"]["op"], "retry");
+        s["items"][0]["state"] = json!("queued");
+        s["items"][0]["reason"] = json!(FALLBACK_REASON);
+        s["team"]["command_center"]["requests"][0]["attempt"] = json!(1);
+        s["team"]["command_center"]["requests"][0]["run"] = json!(90);
+        let ballot = step(&s, &p, 88, NOW).unwrap();
+        assert_eq!(ballot["body"]["op"], "ballot");
+        assert!(ballot["body"]["answers"][0]["models"].is_null());
+        answered(&mut s, &ballot);
+        waiting(&s, &p);
+        s["team"]["command_center"]["answers"][0]["epoch"] = json!("new-epoch");
+        assert_eq!(step(&s, &p, 88, NOW).unwrap()["body"]["op"], "activate");
     }
 
     fn answered(s: &mut Value, ballot: &Value) {
