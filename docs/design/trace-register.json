@@ -269,5 +269,65 @@
       }
     ],
     "note": "回查需求 #19 第一版。工单登记不替代补证。"
+  },
+  {
+    "group": 102,
+    "hash": "8bd88335c052cd6ac384a9e2cf62214abdbd8a7d66fe0f19b30c468a3725a50f",
+    "kind": "integration",
+    "links": [
+      {
+        "job": 102,
+        "plan": "S7E"
+      }
+    ],
+    "note": "INT-01 记录未闭环的自动集成工作，未授予执行或发布权。"
+  },
+  {
+    "group": 103,
+    "hash": "e1479e24aad923796cf94182a2158d49c7142da487c4690cfa5d14586f73d44b",
+    "kind": "integration",
+    "links": [
+      {
+        "job": 103,
+        "plan": "S7E"
+      }
+    ],
+    "note": "INT-02 记录未闭环的自动集成工作，未授予执行或发布权。"
+  },
+  {
+    "group": 104,
+    "hash": "93718a17028006e8ac2517b2ed97dfd7caa556adb1d7b345c5f38c020dc5996c",
+    "kind": "integration",
+    "links": [
+      {
+        "job": 104,
+        "plan": "S7E"
+      }
+    ],
+    "note": "INT-03 记录未闭环的自动集成工作，未授予执行或发布权。"
+  },
+  {
+    "group": 105,
+    "hash": "80deabd85478ac5b5e0c64754736fcfb4fab42f673fad6a8189e1ef9f70552c6",
+    "kind": "integration",
+    "links": [
+      {
+        "job": 105,
+        "plan": "S7E"
+      }
+    ],
+    "note": "INT-04 记录未闭环的自动集成工作，未授予执行或发布权。"
+  },
+  {
+    "group": 106,
+    "hash": "345e8c9ffc6167e3c0a5dba48fc124c8899a106a25263586ab458e8e2ef520cb",
+    "kind": "integration",
+    "links": [
+      {
+        "job": 106,
+        "plan": "S7E"
+      }
+    ],
+    "note": "INT-05 记录未闭环的自动集成工作，未授予执行或发布权。"
   }
 ]
