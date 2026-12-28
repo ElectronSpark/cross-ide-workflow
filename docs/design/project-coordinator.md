@@ -16,10 +16,11 @@
 ## 调用与停机
 
 ~~~text
-workflow-coordinate MODE HOME ROOT PORT STATE POLICY SHA256 preview|once|run
+workflow-coordinate MODE HOME ROOT PORT STATE POLICY SHA256 inventory|preview|once|run
 ~~~
 
 - 使用绝对路径。`pilot` 仅允许非正式端口。`selfhost` 使用正式端口 17836，STATE 固定为 HOME 的同级目录 `coordinate-v1`，不同策略共用一个未决标记。首次启用前先运行 `preview`。它只读宿主，会申请本地协调锁。
+- `inventory` 只读汇总全部原单。可以在协调器运行时检查。待现场证据的工单放在 `observations` 中，每条绑定 `id`、`group`、`fingerprint` 和 `needs`。它们保持原有状态，不进入授权集合。新增且未分类的工单单列。返回的 `unresolved` 保留待核原操作号。遇到这种情况，运行模式立即退出，宿主按原号监测，不能重新派发。
 - `once` 推进一个决定。宿主要求未领单先挂起再恢复才能附加交付说明，因此这一步有两次带版本的请求。只有当前进程可立即完成自己的这对操作。中途停机保留挂起，禁止重启后擅自恢复。
 - `run` 在每次状态转换后重读正式投影。只有在途或原许可尚在消费时短暂等待。没有可操作目标、需要核对、连续半小时无进展或达到转换上限便退出。它不会等待任意未来的新工单，也不替代守护进程。
 - 在 STATE 创建 `STOP` 阻止协调器继续提交。宿主已批准的阶段仍由宿主管理，紧急停派须在宿主执行撤销并核清在途。发现 `pending` 时，按操作号核对原回执和账本，保留原始记录。禁止删除标记后盲重试。

@@ -1,5 +1,7 @@
 #[path = "coord/client.rs"]
 mod client;
+#[path = "coord/coverage.rs"]
+mod coverage;
 #[path = "coord/execution.rs"]
 mod execution;
 #[path = "coord/plan.rs"]
@@ -221,9 +223,9 @@ fn bind(c: &client::Client, dir: &Path, s: &Value, p: &Value, id: u64) -> Result
 fn run() -> Result<(), String> {
     let args: Vec<_> = env::args().skip(1).collect();
     let [mode, home, root, port, state, manifest, pin, verb] = &args[..] else {
-        return Err("MODE HOME ROOT PORT STATE POLICY SHA256 preview|once|run".into());
+        return Err("MODE HOME ROOT PORT STATE POLICY SHA256 inventory|preview|once|run".into());
     };
-    if !matches!(verb.as_str(), "preview" | "once" | "run") {
+    if !matches!(verb.as_str(), "inventory" | "preview" | "once" | "run") {
         return Err("invalid mode".into());
     }
     let dir = Path::new(state);
@@ -236,6 +238,13 @@ fn run() -> Result<(), String> {
         mode,
         port.parse().map_err(|_| "port")?,
     )?;
+    if verb == "inventory" {
+        let mut p = read(Path::new(manifest), pin)?;
+        let s = c.status()?;
+        scope(&s, &mut p, dir)?;
+        println!("{}", coverage::inspect(&s, &p)?);
+        return Ok(());
+    }
     let lock = File::options()
         .read(true)
         .write(true)
@@ -263,6 +272,14 @@ fn run() -> Result<(), String> {
         let mut p = read(Path::new(manifest), pin)?;
         let s = c.status()?;
         scope(&s, &mut p, dir)?;
+        let coverage = coverage::inspect(&s, &p)?;
+        if coverage["unresolved"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty())
+        {
+            println!("{coverage}");
+            return Err("unresolved operation: check original receipt, do not resend".into());
+        }
         let busy = s["busy"] == true
             || !s["team"]["gateway"]["codex"]["pending"].is_null()
             || s["executor_seat"]["state"] != "free";
@@ -281,6 +298,9 @@ fn run() -> Result<(), String> {
             return Ok(());
         }
         if !a["wait"].is_null() {
+            if !busy && s["team"]["gateway"]["codex"]["enabled"] == false {
+                println!("{coverage}");
+            }
             if s["items"].as_array().is_some_and(|js| {
                 js.iter().any(|j| {
                     matches!(
