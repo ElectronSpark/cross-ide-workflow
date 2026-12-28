@@ -130,6 +130,7 @@ class ContinuitySuite(unittest.TestCase):
                 'PASS S7.22i guarded replay: unresolved required, version drift retains reservation without worker',
                 'PASS S7.22j replay start: original receipt confirmed after restart, unsent request remains pending',
                 'PASS S7.22k replay follow: original receipt gates one worker and one result send, cold lookup only',
+                'PASS S7.22m replay result ready: cold history permits one deferred send, restart without rerun or resend',
             ],
             's720-resume': [
                 'PASS Pilot replay receipt: lost final read, cold history and no rerun',
@@ -173,7 +174,7 @@ class ContinuitySuite(unittest.TestCase):
             return lab_output(40), ''
         test_counts = {'batch-resume-tests': 11, 'pr-receipt-tests': 20, 'pr-process-tests': 2,
                        'repair-receipt-tests': 6, 'repair-handoff-tests': 9, 'pr-audit-tests': 5,
-                       'pr-sweep-tests': 14, 'pr-pages-tests': 14, 'replay-relay-tests': 10,
+                       'pr-sweep-tests': 14, 'pr-pages-tests': 14, 'replay-relay-tests': 11,
                        'replay-reserved-tests': 11, 'replay-start-tests': 6}
         if phase.name in test_counts:
             count = test_counts[phase.name]
@@ -1231,7 +1232,7 @@ class ContinuitySuite(unittest.TestCase):
         self.assertEqual(reserved.test_count, 11)
         unit = stages['replay-relay-tests']
         self.assertEqual(unit.command[-1], self.checks / 'test_replay_relay.py')
-        self.assertEqual(unit.test_count, 10)
+        self.assertEqual(unit.test_count, 11)
         start = stages['replay-start-tests']
         self.assertEqual(start.command[-1], self.checks / 'test_replay_start.py')
         self.assertEqual(start.test_count, 6)
@@ -1384,13 +1385,14 @@ class ContinuitySuite(unittest.TestCase):
     def test_relay_requires_all_unit_groups_and_exact_pilot_markers(self):
         self.replay_version = '5.51.0'
         cases = (
-            ('nine-tests', 'replay-relay-tests'),
+            ('nine-tests', 'replay-relay-tests'), ('ten-relay-tests', 'replay-relay-tests'),
             ('ten-tests', 'replay-reserved-tests'),
             ('five-tests', 'replay-start-tests'),
             ('wrong-marker', 's722-relay'),
             ('missing-guard-marker', 's722-relay'),
             ('missing-start-marker', 's722-relay'),
             ('missing-follow-marker', 's722-relay'),
+            ('missing-result-ready-marker', 's722-relay'),
         )
         for defect, failed in cases:
             with self.subTest(defect=defect, failed=failed):
@@ -1399,8 +1401,9 @@ class ContinuitySuite(unittest.TestCase):
                 def alter(phase, stdout, stderr):
                     if defect == 'five-tests' and phase.name == failed:
                         return stdout, stderr.replace('......', '.....').replace('Ran 6 tests', 'Ran 5 tests')
-                    if defect == 'nine-tests' and phase.name == failed:
-                        return stdout, stderr.replace('..........', '.........').replace('Ran 10 tests', 'Ran 9 tests')
+                    if defect in ('nine-tests', 'ten-relay-tests') and phase.name == failed:
+                        count = 9 if defect == 'nine-tests' else 10
+                        return stdout, stderr.replace('.' * 11, '.' * count).replace('Ran 11 tests', f'Ran {count} tests')
                     if defect == 'ten-tests' and phase.name == failed:
                         return stdout, stderr.replace('.' * 11, '.' * 10).replace('Ran 11 tests', 'Ran 10 tests')
                     if defect == 'wrong-marker' and phase.name == REPORT[-1]:
@@ -1412,7 +1415,10 @@ class ContinuitySuite(unittest.TestCase):
                         lines = stdout.splitlines(keepends=True)
                         return ''.join(lines[:2] + lines[3:]), stderr
                     if defect == 'missing-follow-marker' and phase.name == REPORT[-1]:
-                        return ''.join(stdout.splitlines(keepends=True)[:3]), stderr
+                        lines = stdout.splitlines(keepends=True)
+                        return ''.join(lines[:3] + lines[4:]), stderr
+                    if defect == 'missing-result-ready-marker' and phase.name == REPORT[-1]:
+                        return ''.join(stdout.splitlines(keepends=True)[:4]), stderr
                     return stdout, stderr
 
                 self.alter = alter

@@ -536,7 +536,7 @@ def replay_phases(checks, programs, version):
                   markers=(f'PASS S7.22b {version}: unresolved and different block acceptance, '
                            'matched permits explicit acceptance',), exact_markers=True, timeout=600),
             Phase('replay-relay-tests', (*python, checks / REPORT_SCRIPTS[2]), (),
-                  test_count=10),
+                  test_count=11),
             Phase('replay-reserved-tests', (*python, checks / REPORT_SCRIPTS[3]), (),
                   test_count=11),
             Phase('replay-start-tests', (*python, checks / REPORT_SCRIPTS[4]), (),
@@ -545,7 +545,8 @@ def replay_phases(checks, programs, version):
                   markers=('PASS S7.22d replay relay: different confirmed, matched pending, restart without resend',
                            'PASS S7.22i guarded replay: unresolved required, version drift retains reservation without worker',
                            'PASS S7.22j replay start: original receipt confirmed after restart, unsent request remains pending',
-                           'PASS S7.22k replay follow: original receipt gates one worker and one result send, cold lookup only'),
+                           'PASS S7.22k replay follow: original receipt gates one worker and one result send, cold lookup only',
+                           'PASS S7.22m replay result ready: cold history permits one deferred send, restart without rerun or resend'),
                   exact_markers=True, timeout=600),
         )
     return selected

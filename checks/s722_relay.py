@@ -361,7 +361,8 @@ def drift_after_reservation(p, material, engine, engine_digest, location):
     assert snapshot(repo, source) == before_git
 
 
-def follow_case(p, material, engine, engine_digest, host_digest, version, location, *, fence_fault=None):
+def follow_case(p, material, engine, engine_digest, host_digest, version, location, *,
+                fence_fault=None, deferred_result=False):
     source, repo, good, failed, revised = material
     alternate = deepcopy(revised)
     passed = next(row for row in alternate['report']['attempts'] if row['outcome'] == 'passed')
@@ -503,14 +504,66 @@ def follow_case(p, material, engine, engine_digest, host_digest, version, locati
             corrupt_start = False
             start_reservation.write_bytes(start_bytes[receipts.RESERVATION])
 
+        if deferred_result:
+            lookups.clear()
+            assert follow(allow_worker=True) == 'result_ready'
+            assert lookups == ['unresolved'] and frozen(p) == pending
+            assert set(sent) == {'unresolved'} and not directory_bytes(outbox)
+            worker.assert_called_once()
+            send_result.assert_not_called()
+            ready_bytes = directory_bytes(directory)
+            assert set(ready_bytes) == receipts.COMPLETE
+            ready_intent = receipts.intent_path(directory, fields)
+            ready_intent_bytes = ready_intent.read_bytes()
+            binding_bytes = follow_intent.read_bytes()
+            recorded_version = read_json(ready_bytes[receipts.RESERVATION])['binding']['pilot_version']
+            assert p.status()['team']['version'] == recorded_version
+
+            restart(p, stop(p), version, host_digest)
+            prior = cold_audit(p, prior)
+            cold_pending = cards(p, fields, prior, unresolved)
+            assert cold_pending[1:3] == pending[1:3] and cold_pending[4] == pending[4]
+            send_version = p.status()['team']['version']
+            assert send_version > recorded_version
+            lookups.clear()
+            assert follow() == 'result_ready'
+            assert lookups == ['unresolved'] and frozen(p) == cold_pending
+            assert set(sent) == {'unresolved'} and not directory_bytes(outbox)
+            worker.assert_called_once()
+            send_result.assert_not_called()
+            assert directory_bytes(directory) == ready_bytes
+            assert ready_intent.read_bytes() == ready_intent_bytes
+            assert directory_bytes(start) == start_bytes and start_intent.read_bytes() == intent_bytes
+            assert follow_intent.read_bytes() == binding_bytes
+
+            result_intent = outbox.with_name(outbox.name + '.intent')
+            reject_run(lambda: relay(repo, failed, alternate, issue=fields['issue'], query=query,
+                                     engine=engine, engine_sha256=engine_digest, directory=directory,
+                                     outbox=outbox, pilot_root=pilot_root, status=read_status, send=send_result))
+            assert not directory_bytes(outbox) and not result_intent.exists()
+            assert frozen(p) == cold_pending and directory_bytes(directory) == ready_bytes
+            worker.assert_called_once()
+            send_result.assert_not_called()
+
         lookups.clear()
-        assert follow(allow_worker=True, send=send_result) == 'result_confirmed'
+        assert follow(allow_worker=not deferred_result, send=send_result) == 'result_confirmed'
         assert lookups == ['unresolved', 'observed']
         worker.assert_called_once()
         send_result.assert_called_once()
         assert set(sent) == {'unresolved', 'observed'}
         before_cold = cards(p, fields, prior, terminal)
         result_bytes = directory_bytes(directory), directory_bytes(outbox)
+        if deferred_result:
+            assert result_bytes[0] == ready_bytes
+            assert ready_intent.read_bytes() == ready_intent_bytes
+            assert follow_intent.read_bytes() == binding_bytes
+            reservation = outbox / receipts.RESERVATION
+            intent_record = read_json(result_intent.read_bytes())
+            reservation_record = read_json(reservation.read_bytes())
+            assert intent_record['binding']['worker_version'] == recorded_version
+            assert same_json_value(intent_record['binding'], reservation_record['binding'])
+            assert reservation_record['original']['expected'] == send_version
+            assert same_json_value(reservation_record['original'], sent['observed'])
         receipt_intent = receipts.intent_path(directory, fields)
         receipt_intent_bytes = receipt_intent.read_bytes()
 
@@ -518,6 +571,20 @@ def follow_case(p, material, engine, engine_digest, host_digest, version, locati
         prior = cold_audit(p, prior)
         cold = cards(p, fields, prior, terminal)
         assert cold[1:3] == before_cold[1:3] and cold[4] == before_cold[4]
+        if deferred_result:
+            for original_file in (result_intent, reservation):
+                saved_bytes = original_file.read_bytes()
+                changed = read_json(saved_bytes)
+                changed['binding']['worker_version'] = send_version
+                try:
+                    original_file.write_bytes(wire(changed))
+                    lookups.clear()
+                    reject_run(lambda: follow(allow_worker=True, send=send_result))
+                    assert not lookups and frozen(p) == cold
+                    worker.assert_called_once()
+                    send_result.assert_called_once()
+                finally:
+                    original_file.write_bytes(saved_bytes)
         lookups.clear()
         assert follow(allow_worker=True, send=send_result) == 'result_confirmed'
         assert lookups == ['observed']
@@ -600,6 +667,11 @@ def main():
                 follow_case(p, material, engine, digests[1], digests[0], args.expected_version,
                             work / 'follow')
                 stop(p)
+            with isolated(host, fixture, 'pilot', digests[0]) as (p, _):
+                assert p.status()['version'] == args.expected_version
+                follow_case(p, material, engine, digests[1], digests[0], args.expected_version,
+                            work / 'follow-ready', deferred_result=True)
+                stop(p)
             for point in ('packet', 'status'):
                 with isolated(host, fixture, 'pilot', digests[0]) as (p, _):
                     assert p.status()['version'] == args.expected_version
@@ -620,6 +692,7 @@ def main():
     print('PASS S7.22i guarded replay: unresolved required, version drift retains reservation without worker')
     print('PASS S7.22j replay start: original receipt confirmed after restart, unsent request remains pending')
     print('PASS S7.22k replay follow: original receipt gates one worker and one result send, cold lookup only')
+    print('PASS S7.22m replay result ready: cold history permits one deferred send, restart without rerun or resend')
     return 0
 
 

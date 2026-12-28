@@ -12,7 +12,7 @@ from repair_replay_receipt import (
     COMPLETE, LOCK, RESERVED, RESERVATION, canonical, checked_record, directory_identity, entries,
     intent_path, locations, lock_identity, persist, recover,
 )
-from repair_replay_relay import SOURCE, _pilot, _pilot_root, _positive, _uuid4, relay, run_reserved
+from repair_replay_relay import SOURCE, _pilot, _pilot_root, _positive, _uuid4, _relay, run_reserved
 from repair_replay_start import arm_replay
 
 
@@ -84,16 +84,16 @@ def follow_replay(repo, failed, revised, *, issue, query, status, pilot_root, st
             require(entries(start) == RESERVED and lock_identity(start_lock) == startup_lock_id,
                     'original replay startup directory or lock changed')
             fixed()
-            return digest
+            return digest, original['expected']
 
-    request_digest = startup_digest()
+    request_digest, start_version = startup_digest()
     binding = dict(start=start_binding, request_sha256=request_digest, start_lock=list(startup_lock_id),
                    worker_parent=directory_identity(directory.parent),
                    worker=work_location, outbox=out_location)
     bound = os.path.lexists(follow_intent)
 
     def original_start():
-        require(startup_digest() == request_digest, 'original replay startup envelope changed')
+        require(startup_digest() == (request_digest, start_version), 'original replay startup envelope changed')
 
     def check_binding():
         fixed()
@@ -133,13 +133,34 @@ def follow_replay(repo, failed, revised, *, issue, query, status, pilot_root, st
                 'invalid replay continuation disposition')
         return prefix + state
 
-    def report(sender):
+    def worker_version():
+        record = read_json(read_regular(directory / RESERVATION, limit=8192))
+        saved = record.get('binding') if type(record) is dict else None
+        require(type(saved) is dict and _same(saved.get('pilot_root_sha256'), pilot)
+                and _positive(saved.get('pilot_version')) and saved['pilot_version'] > start_version,
+                'original independent replay does not bind the selected Pilot')
+        return saved['pilot_version']
+
+    def guarded_status():
+        current = live_status()
+        original_start()
+        check_binding()
+        return current
+
+    def guarded_query(frame):
+        response = lookup(frame)
+        original_start()
+        check_binding()
+        return response
+
+    def report(sender, recorded=None, checked=None, verified=None):
         require(bound, 'original replay continuation binding is missing')
         original_start()
         check_binding()
-        state = relay(repo, failed, revised, issue=issue, query=lookup, status=live_status,
+        state = _relay(repo, failed, revised, issue=issue, query=guarded_query, status=guarded_status,
                       pilot_root=pilot_root, engine=engine, engine_sha256=engine_sha256,
-                      directory=directory, outbox=outbox, send=sender)
+                      directory=directory, outbox=outbox, send=sender,
+                      worker_version=recorded, checked_version=checked, verified=verified)
         original_start()
         check_binding()
         return disposition('result_', state)
@@ -149,7 +170,7 @@ def follow_replay(repo, failed, revised, *, issue, query, status, pilot_root, st
     result_entries = entries(outbox)
     if result_entries:
         require(result_entries == RESERVED, 'original replay result outbox is incomplete')
-        return report(None)
+        return report(None, worker_version())
 
     require(not os.path.lexists(outbox.with_name(outbox.name + '.intent')),
             'original replay result outbox is missing')
@@ -166,6 +187,7 @@ def follow_replay(repo, failed, revised, *, issue, query, status, pilot_root, st
         return disposition('start_', startup)
 
     options = dict(issue=issue, query=lookup, engine=engine, engine_sha256=engine_sha256, directory=directory)
+    recorded = checked = None
     local_entries = entries(directory)
     if not local_entries:
         available = {directory.name, outbox.name}
@@ -183,39 +205,25 @@ def follow_replay(repo, failed, revised, *, issue, query, status, pilot_root, st
         bound = True
         original_start()
         check_binding()
-        def guarded_status():
-            current = live_status()
-            original_start()
-            check_binding()
-            return current
-
-        def guarded_query(frame):
-            response = lookup(frame)
-            original_start()
-            check_binding()
-            return response
-
         fresh = dict(options, query=guarded_query)
         result = run_reserved(repo, failed, revised, pilot_root=pilot_root, status=guarded_status, **fresh)
         source = 'fresh'
     else:
         require(bound, 'original replay continuation binding is missing')
         require(local_entries in (RESERVED, COMPLETE), 'original independent replay evidence is incomplete')
-        reservation = read_json(read_regular(directory / RESERVATION, limit=8192))
-        worker_binding = reservation.get('binding') if type(reservation) is dict else None
-        require(type(worker_binding) is dict and _same(worker_binding.get('pilot_root_sha256'), pilot)
-                and _positive(worker_binding.get('pilot_version')),
-                'original independent replay does not bind the selected Pilot')
+        recorded = worker_version()
         unresolved = dict(**fields, observed_sha256=None, state='unresolved', source=SOURCE)
         def check_pilot():
             version, _, identity = _pilot(live_status, pilot_root, fields, unresolved, unresolved)
-            require(identity == pilot and version >= worker_binding['pilot_version'],
+            require(identity == pilot and version >= recorded,
                     'Pilot no longer matches the recorded replay version')
 
-        check_pilot()
+            return version
+
+        checked = check_pilot()
         result = recover(repo, failed, revised, pilot_identity=pilot,
-                         pilot_version=worker_binding['pilot_version'], **options)
-        check_pilot()
+                         pilot_version=recorded, **options)
+        require(check_pilot() == checked, 'Pilot changed during historical replay verification')
         source = 'history'
 
     original_start()
@@ -233,4 +241,4 @@ def follow_replay(repo, failed, revised, *, issue, query, status, pilot_root, st
             'invalid completed replay evidence')
     if send_result is None:
         return 'result_ready'
-    return report(transmit)
+    return report(transmit, recorded, checked, dict(result, source='history'))

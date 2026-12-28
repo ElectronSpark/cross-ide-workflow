@@ -128,6 +128,24 @@ def relay(repo, failed, revised, *, issue, query, engine, engine_sha256,
     Use a dedicated temporary parent and retain its sibling intent file.
     Recovery after destruction of that entire parent is outside this fixture.
     """
+    return _relay(repo, failed, revised, issue=issue, query=query, engine=engine, engine_sha256=engine_sha256,
+                  directory=directory, outbox=outbox, pilot_root=pilot_root, status=status, send=send)
+
+
+def _worker_files(directory, fields):
+    # Inspect locally after the last external callback. Do not query the Pilot again here.
+    require(entries(directory) == receipts.COMPLETE, 'completed worker evidence required')
+    paths = (directory / RESERVATION, directory / receipts.OUTCOME, receipts.intent_path(directory, fields))
+    snapshot = [lock_identity(directory / LOCK)]
+    for path in paths:
+        info = physical(path, stat.S_ISREG)
+        require(info.st_nlink == 1 and info.st_ino != 0, 'unexpected replay evidence identity')
+        snapshot.append((info.st_dev, info.st_ino, read_regular(path, limit=8192)))
+    return snapshot
+
+
+def _relay(repo, failed, revised, *, issue, query, engine, engine_sha256,
+           directory, outbox, pilot_root, status, send, worker_version=None, checked_version=None, verified=None):
     require(callable(status) and callable(query) and (send is None or callable(send)),
             'status and query callbacks and optional sending callback required')
     require(isinstance(directory, Path) and isinstance(outbox, Path)
@@ -166,11 +184,19 @@ def relay(repo, failed, revised, *, issue, query, engine, engine_sha256,
         expected = team.get('version') if type(team) is dict else None
     require(_positive(expected), 'invalid original relay collaboration version')
 
+    # Only a bound continuation can supply a separately verified worker version.
+    # The outgoing request still uses the live version, or the immutable original on recovery.
+    recorded = expected if worker_version is None else worker_version
+    require(_positive(recorded) and recorded <= expected, 'invalid original replay version')
+    if not initial and worker_version is not None:
+        require(_positive(checked_version) and expected == checked_version,
+                'Pilot changed after verifying the historical result')
+
     def evidence():
         check_locations()
         result = recover(repo, failed, revised, issue=issue, query=query, engine=engine,
                          engine_sha256=engine_sha256, directory=directory,
-                         pilot_identity=selected_pilot, pilot_version=expected)
+                         pilot_identity=selected_pilot, pilot_version=recorded)
         check_locations()
         return result
 
@@ -178,7 +204,9 @@ def relay(repo, failed, revised, *, issue, query, engine, engine_sha256,
     require(type(local) is dict and local.keys() == {*FIELDS, 'state', 'source', 'observed_sha256'}
             and local['source'] == 'history' and local['state'] in ('matched', 'different')
             and digest64(local['observed_sha256']), 'a completed local replay receipt is required')
+    require(verified is None or _same(verified, local), 'previously verified replay result changed')
     fields = {key: local[key] for key in FIELDS}
+    worker_files = _worker_files(directory, fields)
     observed_sha256 = local['observed_sha256']
     conclusion = 'matched' if observed_sha256 == fields['next_sha256'] else 'different'
     require(local['state'] == conclusion, 'local replay conclusion does not match its digest')
@@ -204,6 +232,9 @@ def relay(repo, failed, revised, *, issue, query, engine, engine_sha256,
             'selected Pilot fixture or collaboration version changed')
     binding = dict(parent=parent_identity, receipt=receipt_location, outbox=outbox_location,
                    pilot=pilot, replay=local, engine_sha256=engine_sha256)
+
+    if recorded != expected:
+        binding['worker_version'] = recorded
 
     def check_intent(original):
         try:
@@ -241,6 +272,7 @@ def relay(repo, failed, revised, *, issue, query, engine, engine_sha256,
             check_paths(RESERVED, locked)
             require(_same(_original(outbox, binding, body), original), 'original relay envelope changed')
             check_intent(original)
+            require(_worker_files(directory, fields) == worker_files, 'worker files changed before relay')
             try:
                 send(deepcopy(original))
             except (OSError, HTTPException):
@@ -254,6 +286,7 @@ def relay(repo, failed, revised, *, issue, query, engine, engine_sha256,
                 and (disposition != 'confirmed' or final_version > original['expected']),
                 'Pilot version does not confirm the original relay')
         require(_same(evidence(), local), 'local replay evidence changed during relay')
+        require(_worker_files(directory, fields) == worker_files, 'worker files changed during relay')
         require(final == (conclusion if disposition == 'confirmed' else 'unresolved'),
                 'original receipt and Pilot replay cards disagree')
         check_paths(RESERVED, locked)

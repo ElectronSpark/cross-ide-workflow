@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import repair_replay_relay as runner
+import repair_replay_receipt as receipts
 
 
 class ReplayRelayTests(unittest.TestCase):
@@ -20,6 +21,14 @@ class ReplayRelayTests(unittest.TestCase):
         self.engine = root / 'workflow-batch'
         self.fields = dict(id='a' * 64, report_sha256='b' * 64, issue=6,
                            next='c' * 64, next_sha256='d' * 64)
+        self.source_files = {
+            receipts.LOCK: b'',
+            receipts.RESERVATION: b'original reservation',
+            receipts.OUTCOME: b'original outcome',
+        }
+        for name, content in self.source_files.items():
+            (self.directory / name).write_bytes(content)
+        receipts.intent_path(self.directory, self.fields).write_bytes(b'original intent')
         self.failed, self.revised = {'id': self.fields['id']}, {'id': self.fields['next']}
         self.history = dict(**self.fields, source='history', state='matched',
                             observed_sha256=self.fields['next_sha256'])
@@ -105,7 +114,7 @@ class ReplayRelayTests(unittest.TestCase):
         self.send.assert_called_once()
         self.assertEqual(self.lookups, [original] * 5)
         self.assertEqual(self.contents(), saved)
-        self.assertEqual(self.contents(self.directory), {})
+        self.assertEqual(self.contents(self.directory), self.source_files)
 
     def test_exact_rejection_does_not_become_pending_or_get_resent(self):
         self.accepted = False
@@ -199,6 +208,28 @@ class ReplayRelayTests(unittest.TestCase):
         self.assertEqual(self.recovery.call_count, 2)
         self.send.assert_not_called()
         self.assertEqual(self.lookups, [])
+
+
+    def test_outcome_drift_after_outbox_reservation_never_sends(self):
+        intent = self.outbox.with_name(self.outbox.name + '.intent')
+        outcome = self.directory / receipts.OUTCOME
+        damage = b'changed outcome after outbox reservation'
+        saved_intent = []
+
+        def status():
+            if self.status.call_count == 3:
+                self.assertEqual(self.recovery.call_count, 2)
+                saved_intent.append(intent.read_bytes())
+                outcome.write_bytes(damage)
+            return deepcopy(self.office)
+
+        self.status.side_effect = status
+        with self.assertRaises(ValueError):
+            self.relay()
+        self.send.assert_not_called()
+        self.assertEqual(self.lookups, [])
+        self.assertEqual(outcome.read_bytes(), damage)
+        self.assertEqual(saved_intent, [intent.read_bytes()])
 
 
     def test_rejected_relay_cannot_send_again_after_same_name_empty_replacement(self):
