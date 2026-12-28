@@ -33,6 +33,35 @@ node --test checks/dsh_maker.test.mjs
 python -I -B -X utf8 checks/dsh_dual.py $pilotExe
 ~~~
 
+### 5.41.0 正式 API 实测
+
+独立工单 #107 交付了 [用量去重模块](../../ops/deepseek/usage.mjs) 和 [8 项黑盒测试](../../checks/dsh_usage.test.mjs)。只给本单安排了临时队首位置。原有 106 张工单的状态、内容、尝试号、操作号和候选不变，签收后回到原顺序。原 Sprint 没有扣减。独立验证没有使用图形界面。
+
+| 阶段 | 真实执行结果 |
+| --- | --- |
+| 制作与断线 | DeepSeek Harness 调用一次 V4 Pro。制作进程在交接文件落盘后、正式回件前退出。宿主从操作 718 原件恢复并冻结候选，未再次请求模型。 |
+| 第一轮独验 | Codex 先在 720 无材料自检，再由同一复核会话在 722 退回。首稿把摘要和计数组合为唯一键，同一摘要的冲突计数会被当成两次调用。独立测试通过 7/8，复现了该反例。 |
+| 修订与签收 | 原单转交 Codex 修订 724。另一个全新会话通过自检 726、独验 728。修订版仅以请求摘要查找，同时核对两项计数。测试通过 8/8，随后签收关闭。 |
+| 核账 | 两轮共六次宿主操作，核对了 18 个输入、启动和输出摘要。将制作交接文件与工作台审计中的同一回执同时交给模块，只计一次。改动一个计数后抛出 `TypeError`。 |
+
+示例中输入与输出的统计只包含回执的 `input_tokens` 和 `output_tokens`。真实制作的两个数分别为 267 和 336，合计 603。Codex 的五次操作单独统计。未对供应商账单金额、接收完毕前的网络中断、跨机器故障或多机并行作出验证。
+
+~~~js
+import { summarizeUsage } from './ops/deepseek/usage.mjs'
+
+// operations 来自已授权的 status.team.command_center.audit.operations
+const rows = operations
+  .filter(op => op.event === 'receipt' && op.facts.provider?.provider === 'deepseek-account')
+  .map(op => op.facts.provider)
+const usage = summarizeUsage(rows)
+~~~
+
+未决操作没有完整用量回执，须另查 `reserved` 和 `receipt`。不能将缺失记录计为免费调用。
+
+~~~powershell
+node --test checks/dsh_api.test.mjs checks/dsh_delivery.test.mjs checks/dsh_maker.test.mjs checks/dsh_usage.test.mjs
+~~~
+
 ## 只读插件日常操作
 
 在已绑定的工程根目录用 PowerShell 7.3 或更新版本执行。Windows 需按用户安装对应版本的官方桌面客户端。首次接入本机实例才需要安装与连接。正常使用只查状态。
