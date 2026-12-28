@@ -2,6 +2,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use workflow_application::model_policy::{self, Complexity, Conditions, Effective, Role};
 
+#[path = "preflight.rs"]
+mod preflight;
+
 const ASTRA: &str = "gpt-6.3-astra";
 const SOL: &str = "gpt-6.2-sol";
 const DEEPSEEK: &str = "deepseek-v4-pro";
@@ -579,7 +582,12 @@ impl Job<'_> {
         ))
     }
 
-    fn dispatch(&self, policy: &Value, supplemented_resume: bool) -> Result<Value, String> {
+    fn dispatch(
+        &self,
+        s: &Value,
+        policy: &Value,
+        supplemented_resume: bool,
+    ) -> Result<Value, String> {
         let id = &self.card["id"];
         if self.card["group"] != *id {
             return Ok(wait("派发许可仅可覆盖原队首单独目标"));
@@ -665,10 +673,17 @@ impl Job<'_> {
         });
         let permits = rows(&self.center["permits"]);
         let last_permit = permits.iter().rev().find(|p| self.permit_scope(p));
+        let pin = &policy["routine"]["preflight_resume"];
+        let preflight =
+            pin["job"] == *id && self.card["phase"] == "work" && self.card["attempt"] == 0;
+        if preflight && !preflight::verified(s, policy, self, row, answer).unwrap_or(false) {
+            return Ok(wait("原号预检续办缺少未启动证明、换绑摘要或本代专项许可"));
+        }
         let fallback = self.card["phase"] == "work"
             && self.card["reason"] == FALLBACK_REASON
             && self.fallback_ready(policy);
         if !fallback
+            && !preflight
             && last_permit.is_some_and(|p| {
                 (matches!(
                     p["op"].as_str(),
@@ -719,7 +734,7 @@ impl Job<'_> {
                 || self.card["reason"] != ""
                 || self.card["candidate"] != ""
                 || self.operations().next().is_some()
-                || last_permit.is_some()
+                || (last_permit.is_some() && !preflight)
             {
                 return Ok(wait("制作或退修已有原操作，禁止另批或再次付费"));
             }
@@ -816,6 +831,9 @@ impl Job<'_> {
             (Value::Null, limit)
         };
 
+        if preflight && (limit != 3 || self.gate["models"]["grant"] != grant) {
+            return Ok(wait("预检续办与原单模型、额度或策略版本不一致"));
+        }
         if let Some(answer) = answer {
             let Some(until) = answer["until"].as_u64().filter(|&n| n > self.now) else {
                 return Ok(wait("原答复已拒绝、暂缓或到期"));
@@ -844,10 +862,14 @@ impl Job<'_> {
                 "until":until,"models":grant,"evidence":self.evidence}),
             ));
         }
-        if previously_answered || row["approval"] != "approval" {
+        if (previously_answered && !preflight) || row["approval"] != "approval" {
             return Ok(wait("原阶段已有答复或申请不再待批，须沿原号核对"));
         }
-        let until = self.now.checked_add(3600).ok_or("核准期限超出范围")?;
+        let until = if preflight {
+            pin["until"].as_u64().ok_or("预检续办缺少截止时间")?
+        } else {
+            self.now.checked_add(3600).ok_or("核准期限超出范围")?
+        };
         Ok(team(
             "command_center",
             json!({"op":"ballot","answers":[{"key":key,"choice":"approve",
@@ -994,6 +1016,13 @@ pub fn step(s: &Value, policy: &Value, id: u64, now: u64) -> Result<Value, Strin
     if resume {
         evidence.push_str(" · 补证后依原决定仅限标准档 Astra，禁止付费补发");
     }
+    let pin = &policy["routine"]["preflight_resume"];
+    if pin["job"] == id && card["phase"] == "work" && card["attempt"] == 0 {
+        evidence.push_str(&format!(
+            " · 预检未启动，核原许可 #{}",
+            pin["permit"].as_u64().unwrap_or_default()
+        ));
+    }
     let job = Job {
         card,
         rule,
@@ -1068,7 +1097,7 @@ pub fn step(s: &Value, policy: &Value, id: u64, now: u64) -> Result<Value, Strin
         return Ok(wait("队首、停令、审计或原操作占用尚待核对"));
     }
     match card["state"].as_str() {
-        Some("queued") => job.dispatch(policy, resume),
+        Some("queued") => job.dispatch(s, policy, resume),
         Some("acceptance") => Ok(job.acceptance()),
         Some("blocked") if card["reason"] == "" && job.fallback_ready(policy) => {
             Ok(command("retry", card, json!(FALLBACK_REASON)))
@@ -1365,6 +1394,98 @@ mod tests {
 
     fn waiting(s: &Value, policy: &Value) {
         assert!(step(s, policy, 88, NOW).unwrap()["wait"].is_string());
+    }
+
+    #[test]
+    fn preflight_failure_is_not_a_reservation_or_an_automatic_regrant() {
+        let mut s = snapshot();
+        let mut p = policy();
+        p["jobs"][0]["paid"] = json!(true);
+        p["jobs"][0]["allow_failover"] = json!(true);
+        p["jobs"][0]["fingerprint"] = json!(hash("original"));
+        let original = step(&s, &p, 88, NOW - 30).unwrap();
+        answered(&mut s, &original);
+        let grant = original["body"]["answers"][0]["models"].clone();
+        let until = original["body"]["answers"][0]["until"].clone();
+        let binding = json!({"grant":grant});
+        s["items"][0].as_object_mut().unwrap().extend(
+            json!({"origin":"KM-R1/simple/88","split":false,
+            "checks":0,"review":"","author":"","reviewer":""})
+            .as_object()
+            .unwrap()
+            .clone(),
+        );
+        s["build"] = json!("build");
+        s["history"] = json!([{"time":NOW-10,"message":"模型预检未通过，未启动 · Codex 不可用，无法保证复核"}]);
+        let c = &mut s["team"]["command_center"];
+        c["answers"][0]["actor"] = json!(1);
+        c["permits"] = json!([{"id":11,"op":"activate","groups":[88],"answers":[20],"version":42,
+            "actor":1,"epoch":"epoch","time":NOW-20,"until":until,"limit":3,"models":grant,
+            "retry":0,"overlap":false,"pending":null,"used":55}]);
+        c["requests"][0]["active"] = json!(false);
+        c["requests"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":13,"job":88,"group":88,
+            "attempt":0,"run":0,"phase":"work","kind":"dispatch","active":true,"version":43,
+            "approval":"approval","key":"next","affected":[88],"references":[]}));
+        c["next"]["88"] = json!({"kind":"approval","key":"next","request":13});
+        s["team"]["gateway"] = json!({"epoch":"replacement","codex_binding_sha256":hash("new"),
+            "codex":{"version":43,"remaining":0,"pending":null,"failures":0,"used":55,
+            "same_epoch":false,"enabled":false,"groups":[88],"retry_left":0,"until":until,"models":binding}});
+        p["epoch"] = json!("replacement");
+        p["build"] = json!("build");
+        p["routine"] = json!({"until":NOW+900});
+        waiting(&s, &p);
+        p["routine"]["preflight_resume"] = json!({"job":88,"request":13,"permit":11,"version":43,
+            "failure_time":NOW-10,"codex_sha256":hash("new"),"until":NOW+600});
+        let ballot = step(&s, &p, 88, NOW).unwrap();
+        assert_eq!(ballot["body"]["op"], "ballot", "{ballot}");
+        let mut fresh = ballot["body"]["answers"][0].clone();
+        assert_eq!(fresh["models"], grant);
+        assert_eq!(fresh["until"], NOW + 600);
+        for (path, value) in [
+            ("/items/0/attempt", json!(1)),
+            ("/items/0/run", json!(82)),
+            (
+                "/team/command_center/audit/operations",
+                json!([{"job":88,"group":99,"permit":1}]),
+            ),
+            (
+                "/team/command_center/audit/operations",
+                json!([{"job":99,"group":99,"permit":11}]),
+            ),
+            ("/team/command_center/permits/0/op", json!("withdraw")),
+            ("/team/command_center/permits/0/version", json!(40)),
+            ("/team/gateway/codex/used", json!(56)),
+            ("/team/gateway/codex/pending", json!(12)),
+            ("/team/gateway/codex/remaining", json!(1)),
+            ("/team/gateway/codex_binding_sha256", json!(hash("other"))),
+            ("/team/gateway/codex/same_epoch", json!(true)),
+            ("/history/0/time", json!(NOW - 40)),
+            ("/history/0/message", json!("not proven")),
+        ] {
+            let mut changed = s.clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            waiting(&changed, &p);
+        }
+        fresh.as_object_mut().unwrap().extend(json!({"id":21,"actor":1,"group":88,"time":NOW,
+            "version":43,"request":13,"references":[],"epoch":"replacement","role_policy":ROLE_POLICY,
+            "model_binding":binding}).as_object().unwrap().clone());
+        let c = &mut s["team"]["command_center"];
+        c["answers"].as_array_mut().unwrap().push(fresh);
+        c["next"]["88"]["kind"] = json!("activate");
+        c["requests"][1]["approval"] = json!("activate");
+        let act = step(&s, &p, 88, NOW).unwrap();
+        assert_eq!(act["body"]["op"], "activate", "{act}");
+        assert_eq!(act["body"]["models"], grant);
+        assert_eq!(act["body"]["limit"], 3);
+        assert!(step(&s, &p, 88, NOW + 600).unwrap()["wait"].is_string());
+        s["team"]["command_center"]["permits"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"op":"activate","id":12,"groups":[88],"answers":[21]}));
+        waiting(&s, &p);
     }
 
     #[test]

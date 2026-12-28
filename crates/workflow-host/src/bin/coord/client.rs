@@ -32,6 +32,7 @@ pub struct Client {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Submission {
     Confirmed,
+    ChangedBeforeSend,
     StaleClose,
 }
 
@@ -86,6 +87,22 @@ impl Client {
 
         let (path, area, op) = action_route(action)?;
         let (fresh, token) = self.read_status()?;
+        // This is the only retryable preflight race. No request number or
+        // pending entry exists yet. Never infer it from a later status read.
+        if watch
+            && let (Some(old), Some(new)) = (
+                s["team"]["version"].as_u64(),
+                fresh["team"]["version"].as_u64(),
+            )
+            && new > old
+            && s["runtime"] == fresh["runtime"]
+            && s["team"]["gateway"]["epoch"] == fresh["team"]["gateway"]["epoch"]
+            && s["build"] == fresh["build"]
+            && s["baseline"] == fresh["baseline"]
+            && s["pid"] == fresh["pid"]
+        {
+            return Ok(Submission::ChangedBeforeSend);
+        }
         let version = preflight(s, &fresh, area, op, &action["body"])?;
         let request = request_id()?;
         let envelope = if let Some(area) = area {
@@ -370,7 +387,7 @@ fn can_confirm(dir: &Path, request: &str, audit: &[u8]) -> bool {
     absent(&dir.join(format!("rejected-stale-{request}.json"))) && unchanged_pending(dir, audit)
 }
 
-fn metadata(path: &Path) -> Result<fs::Metadata, String> {
+pub(super) fn metadata(path: &Path) -> Result<fs::Metadata, String> {
     let meta = fs::symlink_metadata(path).map_err(|_| "指定本机路径不存在或不可用")?;
     #[cfg(windows)]
     {

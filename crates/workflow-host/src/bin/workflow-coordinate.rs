@@ -251,6 +251,21 @@ fn bind(c: &client::Client, dir: &Path, s: &Value, p: &Value, id: u64) -> Result
     c.submit(dir,&next,&json!({"api":"team","area":"board","body":{"op":"move","id":id,"version":j["plan"]["version"],"column":"todo","brief":brief}}), false).map(|_| ())
 }
 
+fn consuming(s: &Value, p: &Value) -> bool {
+    let gateway = &s["team"]["gateway"]["codex"];
+    gateway["enabled"] == true
+        && gateway["remaining"].as_u64().is_some_and(|n| n > 0)
+        && s["items"].as_array().is_some_and(|js| {
+            js.iter().all(|j| {
+                j["state"] != "acceptance"
+                    || (s["scheduler"]["item"] != j["id"]
+                        && p["local_wait"]
+                            .as_array()
+                            .is_some_and(|ids| ids.contains(&j["id"])))
+            })
+        })
+}
+
 fn run() -> Result<(), String> {
     let args: Vec<_> = env::args().skip(1).collect();
     let [mode, home, root, port, state, manifest, pin, verb] = &args[..] else {
@@ -310,6 +325,7 @@ fn run() -> Result<(), String> {
         return resident::supervise(dir, &args);
     }
     let mut monitor = resident::Monitor::default();
+    let mut contention = resident::Contention::restore(dir)?;
     let mut waiting = Instant::now();
     let mut last = None;
     let mut prev = String::new();
@@ -378,9 +394,15 @@ fn run() -> Result<(), String> {
         } else {
             choose(&s, &p)?
         };
-        let tag=json!({"revision":s["revision"],"area":a["area"],"op":a["body"]["op"],"id":a["body"]["id"],"wait":a["wait"]}).to_string();
+        let mut status = json!({"area":a["area"],"op":a["body"]["op"],"id":a["body"]["id"],
+            "wait":a["wait"],"selected":s["scheduler"]["item"],"run":s["scheduler"]["run"]});
+        if let Some(gates) = a.get("gates") {
+            status["gates"] = gates.clone();
+        }
+        let tag = status.to_string();
         if prev != tag {
-            println!("{tag}");
+            status["revision"] = s["revision"].clone();
+            println!("{status}");
             prev = tag;
             waiting = Instant::now()
         }
@@ -414,17 +436,7 @@ fn run() -> Result<(), String> {
             {
                 return Err("job needs reconciliation".into());
             }
-            if verb != "run"
-                || !(busy
-                    || s["team"]["gateway"]["codex"]["enabled"] == true
-                        && s["team"]["gateway"]["codex"]["remaining"]
-                            .as_u64()
-                            .unwrap_or(0)
-                            > 0
-                        && s["items"]
-                            .as_array()
-                            .is_some_and(|js| js.iter().all(|j| j["state"] != "acceptance")))
-            {
+            if verb != "run" || !(busy || consuming(&s, &p)) {
                 return Ok(());
             }
             if waiting.elapsed() > Duration::from_secs(1800) {
@@ -438,6 +450,13 @@ fn run() -> Result<(), String> {
             continue;
         }
         let version = s["team"]["version"].as_u64().ok_or("no revision")?;
+        if let Some(reason) = contention.hold(&a, version) {
+            if !resident {
+                return Err(format!("{reason}: 关期版本争用，请核对原拒绝回执"));
+            }
+            monitor.sleep(dir, mode == "pilot", reason, &s);
+            continue;
+        }
         if last.is_some_and(|v| version <= v)
             || changes >= 16 * s["items"].as_array().ok_or("items")?.len() + 8
         {
@@ -448,22 +467,21 @@ fn run() -> Result<(), String> {
             return Err("authorization changed".into());
         }
         match c.submit(dir, &s, &a, resident) {
-            Ok(client::Submission::Confirmed) => {}
+            Ok(client::Submission::Confirmed) => contention.confirmed(&a),
+            Ok(client::Submission::ChangedBeforeSend) => {
+                contention.raced(None);
+                monitor.sleep(dir, mode == "pilot", "changed-before-send", &s);
+                continue;
+            }
             Ok(client::Submission::StaleClose) => {
                 // The original rejection is already proven and archived.
                 // Re-enter the regular read loop even if the host goes offline.
+                contention.raced(Some(&a));
                 monitor.sleep(dir, mode == "pilot", "changed", &s);
                 continue;
             }
             Err(error) => {
                 if resident && fs::symlink_metadata(dir.join("pending")).is_ok() {
-                    continue;
-                }
-                if resident
-                    && clear(dir).is_ok()
-                    && c.status().is_ok_and(|now| now["revision"] != s["revision"])
-                {
-                    monitor.sleep(dir, mode == "pilot", "changed", &s);
                     continue;
                 }
                 return Err(error);
@@ -488,5 +506,25 @@ fn main() {
         } else {
             1
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manual_acceptance_does_not_end_an_independent_active_run() {
+        let p = json!({"local_wait":[110]});
+        let mut s = json!({"team":{"gateway":{"codex":{"enabled":true,"remaining":2}}},
+            "items":[{"id":110,"state":"acceptance"},{"id":116,"state":"queued"}],
+            "scheduler":{"item":116}});
+        assert!(consuming(&s, &p));
+        assert!(!consuming(&s, &json!({})));
+        s["scheduler"]["item"] = json!(110);
+        assert!(!consuming(&s, &p));
+        s["scheduler"]["item"] = json!(116);
+        s["team"]["gateway"]["codex"]["remaining"] = json!(0);
+        assert!(!consuming(&s, &p));
     }
 }

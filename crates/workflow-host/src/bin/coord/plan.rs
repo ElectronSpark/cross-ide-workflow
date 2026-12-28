@@ -272,7 +272,7 @@ impl<'a> Office<'a> {
             && unique(affected)? == unique(originals)?)
     }
 
-    fn dispatchable(&self, id: u64, active: Option<u64>) -> Result<bool, String> {
+    fn dispatch_gate(&self, id: u64, active: Option<u64>) -> Result<Option<&'static str>, String> {
         let item = self.items[&id];
         let row = self.by_job[&id];
         let mapping = self.mappings[&id];
@@ -285,15 +285,34 @@ impl<'a> Office<'a> {
             _ => false,
         };
         let group = number(item, "group")?;
-        Ok(in_scope
-            && self.selected(id)
-            && self.group_selected(group)
-            && item["state"] == "queued"
-            && self.dependencies[&id].is_empty()
-            && row["sprint_blocked"] != true
-            && row["scope_conflict"].is_null()
-            && self.resource_ready(id)
-            && self.request_ready(id)?)
+        Ok(
+            if item["plan"]["held"] == true
+                || item["plan"]["cancelled"] == true
+                || self.deferred.contains(&id)
+            {
+                Some("保留挂起、取消或延期")
+            } else if item["state"] == "acceptance" {
+                Some("核对原单签收权限和验收证据")
+            } else if !self.selected(id) {
+                Some("核对原单分类、许可及 inventory 补证清单")
+            } else if !self.group_selected(group) {
+                Some("核对同组未结条款的许可")
+            } else if item["state"] != "queued" {
+                Some("核对原操作回件及处置决定")
+            } else if !self.dependencies[&id].is_empty() {
+                Some("等待原前置")
+            } else if !in_scope || row["sprint_blocked"] == true {
+                Some("核对 Sprint 范围、积压池或跨期许可")
+            } else if !row["scope_conflict"].is_null() {
+                Some("核对范围冲突")
+            } else if !self.resource_ready(id) {
+                Some("核对本阶段资源及使用许可")
+            } else if !self.request_ready(id)? {
+                Some("核对原派发申请、版本和影响范围")
+            } else {
+                None
+            },
+        )
     }
 
     fn resource_ready(&self, id: u64) -> bool {
@@ -600,7 +619,7 @@ pub fn plan(s: &Value, policy: &Value) -> Result<Value, String> {
         && (!office.fresh(id) || office.advice(id)["kind"] == "activate")
         && office.by_job[&id]["selected"] == true
         && scheduler["item"] == id
-        && office.dispatchable(id, active)?
+        && office.dispatch_gate(id, active)?.is_none()
     {
         return Ok(job_action(id, "dispatch"));
     }
@@ -638,11 +657,16 @@ pub fn plan(s: &Value, policy: &Value) -> Result<Value, String> {
 
     // Prefer the active scope, and keep disjoint continuous work available when
     // a different target lacks an approved prerequisite or is held.
+    let mut gates = Vec::new();
     for active_first in [true, false] {
         for row in office.queue {
             let id = number(row, "job")?;
             let member = active.is_some_and(|sid| office.mappings[&id]["sprint"] == sid);
-            if active_first != member || !office.dispatchable(id, active)? {
+            if active_first != member {
+                continue;
+            }
+            if let Some(reason) = office.dispatch_gate(id, active)? {
+                gates.push(json!({"job":id,"reason":reason,"after":office.dependencies[&id]}));
                 continue;
             }
             if let Some(action) = office.order_action(id, active)? {
@@ -651,12 +675,15 @@ pub fn plan(s: &Value, policy: &Value) -> Result<Value, String> {
             if head == Some(id) && row["selected"] == true && scheduler["item"] == id {
                 return Ok(job_action(id, "dispatch"));
             }
+            gates.push(json!({"job":id,"reason":"核对队首、排程锁及实际调度选择"}));
         }
     }
-    Ok(match sprint {
+    let mut result = match sprint {
         SprintPlan::Waiting(reason) => wait(reason),
         _ => wait("没有可按原号领取或签收的已核任务"),
-    })
+    };
+    result["gates"] = Value::Array(gates);
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -733,6 +760,38 @@ mod tests {
 
     fn first_batch() -> Value {
         json!({"name":"批次一","goal":"原单条款","jobs":[89]})
+    }
+
+    #[test]
+    fn wait_explains_originals_outside_scope_or_missing_a_prerequisite() {
+        let mut p = policy(&[110, 116, 117], json!([]));
+        p["local_wait"] = json!([110]);
+        let mut s = status(&[
+            (110, 110, "acceptance"),
+            (60, 60, "queued"),
+            (115, 115, "queued"),
+            (116, 116, "queued"),
+            (117, 117, "queued"),
+        ]);
+        s["team"]["resource_center"]["queue"][3]["after"] = json!([115]);
+        s["team"]["resource_center"]["dependencies"]["current"] =
+            json!([{"job":117,"phase":"work","ready":false}]);
+        let a = plan(&s, &p).unwrap();
+        assert!(a["wait"].is_string());
+        assert_eq!(a["gates"][0]["job"], 110);
+        assert_eq!(a["gates"][1]["reason"], "保留挂起、取消或延期");
+        assert_eq!(a["gates"][2]["job"], 115);
+        assert_eq!(
+            a["gates"][2]["reason"],
+            "核对原单分类、许可及 inventory 补证清单"
+        );
+        assert_eq!(a["gates"][3]["after"], json!([115]));
+        assert_eq!(a["gates"][4]["reason"], "核对本阶段资源及使用许可");
+        s["team"]["resource_center"]["dependencies"]["current"][0]["ready"] = json!(true);
+        assert_eq!(
+            plan(&s, &p).unwrap()["body"]["groups"],
+            json!([117, 110, 60, 115, 116])
+        );
     }
 
     #[test]
