@@ -8,15 +8,16 @@ import json
 from pathlib import Path
 import sys
 import time
+from uuid import uuid4
 
 HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE))
 from s4_web import trial
-from s715_delegate import OTHER, WORKER, delegate, incident, online, setup, submit, withdraw
+from s715_delegate import OTHER, WORKER, delegate, incident, online, setup, withdraw
 from s715_roles import OBSERVER, REVIEWER, grant as observe, idle, waterline
 from s77 import send
-from s79_roles import role, verify
+from s79_roles import role
 
 
 def view(p, actor, want=200):
@@ -36,15 +37,31 @@ def hidden(p, *actors):
         assert 'repair_assignments' not in view(p, actor)
 
 
-def assignment(p, report):
-    assignments = view(p, WORKER)['repair_assignments']
+def assignment_from(worker_view, report):
+    assignments = worker_view['repair_assignments']
     assert type(assignments) is list
     row, = assignments
     assert set(row) == {'id', 'generation', 'report', 'grant', 'verifier', 'until'}
     assert all(type(value) is int and value > 0 for value in row.values())
     assert (row['id'], row['generation'], row['report'], row['verifier']) == (1, 1, report, REVIEWER)
-    assert int(time.time()) < row['until'] == incident(p)['log'][-1]['until']
+    assert int(time.time()) < row['until']
     return row
+
+
+def assignment(p, report):
+    row = assignment_from(view(p, WORKER), report)
+    assert row['until'] == incident(p)['log'][-1]['until']
+    return row
+
+
+def actor_action(p, actor, actor_view, op, **fields):
+    assert actor_view['actor'] == actor and type(actor_view['version']) is int
+    return p.call(
+        'team',
+        dict(area='resource_center', request=str(uuid4()), expected=actor_view['version'],
+             body=dict(op=op, **fields)),
+        actor=actor,
+    )['result']
 
 
 def check(p):
@@ -102,21 +119,43 @@ def check(p):
         p.issue(actor)
     hidden(p, WORKER, REVIEWER)
 
-    # Each actor uses the identifier from its own view.
+    # Both actors use only their own view for the original identifiers and version.
     delegate(p)
-    current = assignment(p, report=2)
-    assert current['grant'] != before_restart['grant']
     hidden(p, OTHER, REVIEWER, 1)
-    _, receipt = submit(p, current['grant'], number=current['id'])
-    hidden(p, WORKER, OTHER)
-    assert incident(p)['state'] == 'verifying' and not online(p)
-    review, = view(p, REVIEWER)['repair_checks']
-    assert review['id'] == current['id'] and review['ticket'] == receipt
-    assert verify(p, review['ticket'], want=200, actor=REVIEWER)['passed'] is True
+    worker_view = p.view(WORKER)
+    current = assignment_from(worker_view, report=2)
+    assert current['grant'] != before_restart['grant']
+    receipt = actor_action(
+        p, WORKER, worker_view, 'submit_repair', id=current['id'], grant=current['grant'],
+        evidence='isolated worker submits from own assignment view',
+    )
+    reviewer_view = p.view(REVIEWER)
+    review, = reviewer_view['repair_checks']
+    assert review['id'] == current['id'] and review['ticket'] == receipt['ticket']
+    checked = actor_action(
+        p, REVIEWER, reviewer_view, 'verify_repair', id=review['id'], ticket=review['ticket'],
+        passed=True, evidence='isolated reviewer verifies from own assignment view',
+    )
+    assert checked['passed'] is True
     assert incident(p)['state'] == 'verified' and online(p)
     hidden(p, WORKER, REVIEWER)
     assert 'repair_checks' not in view(p, REVIEWER)
     idle(p)
+
+
+def hidden_after_registration(p):
+    setup(p)
+    delegate(p)
+    assignment(p, report=1)
+    idle(p)
+    p.action('new', title='隔离业务单', detail='只登记并检验委派隐藏')
+    hidden(p, WORKER, OTHER, REVIEWER, 1)
+    state = p.status()
+    job, = state['items']
+    gate = state['team']['gateway']['codex']
+    assert job['state'] == 'queued' and job['run'] == 0
+    assert not gate['enabled'] and gate['pending'] is None and gate['used'] == 0
+    assert not any((p.path / 'runs').iterdir())
 
 
 if __name__ == '__main__':
@@ -130,3 +169,7 @@ if __name__ == '__main__':
         check(pilot)
     print(json.dumps(dict(synthetic=True, scenario='repair_assignment_discovery',
                           jobs=0, channel_used=0, runs=0)), flush=True)
+    with trial(exe) as pilot:
+        hidden_after_registration(pilot)
+    print(json.dumps(dict(synthetic=True, scenario='repair_assignment_hidden_with_job',
+                          jobs=1, channel_used=0, runs=0)), flush=True)

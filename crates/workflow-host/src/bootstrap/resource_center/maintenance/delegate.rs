@@ -17,7 +17,10 @@ struct Handoff {
 
 impl Handoff {
     fn last(incident: &Incident) -> Option<Self> {
-        let event = incident.log.last()?;
+        Self::from_event(incident.log.last()?)
+    }
+
+    fn from_event(event: &Value) -> Option<Self> {
         if event["op"] != "delegate_repair" {
             return None;
         }
@@ -56,6 +59,43 @@ impl Handoff {
             && self.time <= at
             && at < self.until
             && self.until - self.time <= HOLD_SECONDS
+    }
+}
+
+impl Incident {
+    fn stale_delegated_verification(
+        &self,
+        scope: [u64; 3],
+        epoch: &str,
+        at: u64,
+    ) -> Option<&'static str> {
+        if self.state != "verifying" || self.epoch.is_empty() || self.until == 0 {
+            return None;
+        }
+        let reason = if self.epoch != epoch {
+            "原委派复验票入口代次已变，按原故障重新委派"
+        } else if self.until <= at {
+            "原委派复验票已到期，按原故障重新委派"
+        } else {
+            return None;
+        };
+        let ticket = self.ticket.filter(|&ticket| ticket != 0)?;
+        let issued = self.issued?;
+        let (repair, prior) = self.log.split_last()?;
+        let handoff = Handoff::from_event(prior.last()?)?;
+        (repair["op"] == "repair"
+            && repair["ticket"].as_u64() == Some(ticket)
+            && repair["issued"] == json!(issued)
+            && repair["verifier"].as_u64() == Some(self.verifier)
+            && issued.0 == self.verifier
+            && handoff.scope == scope
+            && handoff.epoch == self.epoch
+            && handoff.verifier_binding == issued
+            && handoff.worker_binding.0 != self.verifier
+            && repair["worker"].as_u64() == Some(handoff.worker_binding.0)
+            && handoff.grant != 0
+            && repair["grant"].as_u64() == Some(handoff.grant))
+        .then_some(reason)
     }
 }
 
@@ -99,12 +139,20 @@ impl Center {
         self.watch_incident(id)
             .filter(|(incident, _, _)| incident.state == "open")
     }
-    fn record_delegation(&mut self, id: u64, event: Value) -> R<()> {
+    fn record_delegation(
+        &mut self,
+        id: u64,
+        event: Value,
+        withdraw_verification: Option<&str>,
+    ) -> R<()> {
         let incident = self
             .incidents
             .iter_mut()
             .find(|incident| incident.id == id)
             .ok_or("没有故障记录")?;
+        if let Some(reason) = withdraw_verification {
+            incident.withdraw(reason);
+        }
         incident.log.push(event);
         Ok(())
     }
@@ -143,14 +191,23 @@ impl Center {
             }
             workflow_application::control::check_global(tx)?;
         }
-        let Some((incident, _, scope)) = self.open_repair_scope(id) else {
-            return Ok(Err("须使用当前代离线逻辑池的原故障".into()));
-        };
         let at = now();
         if let Change::DelegateRepair {
             worker, verifier, ..
         } = action
         {
+            let Some((incident, _, scope)) = self.watch_incident(id) else {
+                return Ok(Err("须使用当前代离线逻辑池的原故障".into()));
+            };
+            let withdraw_verification = if incident.state == "open" {
+                None
+            } else if let Some(reason) = incident.stale_delegated_verification(scope, epoch, at) {
+                Some(reason)
+            } else {
+                return Ok(Err(
+                    "仅可委派待处置故障，或重派已到期、入口换代的原委派复验".into(),
+                ));
+            };
             let (Some(worker_binding), Some(verifier_binding)) = (
                 team::reviewer(tx, worker, epoch)?.binding(),
                 team::reviewer(tx, verifier, epoch)?.binding(),
@@ -179,10 +236,13 @@ impl Center {
             event["verifier"] = json!(verifier);
             event["evidence"] = json!(note);
             return Ok(self
-                .record_delegation(id, event)
+                .record_delegation(id, event, withdraw_verification)
                 .map(|()| json!({"id":id,"grant":grant,"worker":worker,"verifier":verifier})));
         }
 
+        let Some((incident, _, scope)) = self.open_repair_scope(id) else {
+            return Ok(Err("须使用当前代离线逻辑池的原故障".into()));
+        };
         let Some(handoff) = Handoff::current(incident, scope) else {
             return Ok(Err("原故障没有当前处置授权".into()));
         };
@@ -191,6 +251,7 @@ impl Center {
                 .record_delegation(
                     id,
                     json!({"time":at,"op":"withdraw_repair","grant":grant,"evidence":note}),
+                    None,
                 )
                 .map(|()| json!({"id":id,"grant":grant,"withdrawn":true}))),
             Change::SubmitRepair {
@@ -214,11 +275,17 @@ mod tests {
     use workflow_store::MemoryLedger;
 
     const EPOCH: &str = "test-epoch";
+    const NEXT_EPOCH: &str = "test-next-epoch";
 
     fn seats(db: &MemoryLedger, worker_credential: u64) {
+        seats_for_epoch(db, worker_credential, EPOCH);
+    }
+
+    fn seats_for_epoch(db: &MemoryLedger, worker_credential: u64, epoch: &str) {
         let registry = json!({
-            "4":{"identity":1,"credential":worker_credential,"epoch":EPOCH,"writable":true},
+            "4":{"identity":1,"credential":worker_credential,"epoch":epoch,"writable":true},
             "5":{"identity":1,"credential":1,"epoch":EPOCH,"writable":true},
+            "6":{"identity":1,"credential":1,"epoch":epoch,"writable":true},
         });
         db.transact(|tx| {
             tx.put(
@@ -235,8 +302,18 @@ mod tests {
     }
 
     fn call(db: &MemoryLedger, office: &mut Office, actor: u64, body: Value) -> R<Value> {
+        call_for_epoch(db, office, actor, EPOCH, body)
+    }
+
+    fn call_for_epoch(
+        db: &MemoryLedger,
+        office: &mut Office,
+        actor: u64,
+        epoch: &str,
+        body: Value,
+    ) -> R<Value> {
         db.transact(|tx| {
-            let result = apply(tx, office, &body, true, EPOCH, actor)?;
+            let result = apply(tx, office, &body, true, epoch, actor)?;
             if result.is_ok() {
                 office.put(tx)?;
             }
@@ -249,7 +326,7 @@ mod tests {
         let db = MemoryLedger::default();
         let mut office = Office::default();
         let mut inbox = Inbox::default();
-        for actor in [4, 5] {
+        for actor in [4, 5, 6] {
             inbox
                 .apply(
                     1,
@@ -280,6 +357,30 @@ mod tests {
 
     fn verify(ticket: u64, passed: bool) -> Value {
         json!({"op":"verify_repair","id":1,"ticket":ticket,"passed":passed,"evidence":"test independent check"})
+    }
+
+    fn submit(grant: u64) -> Value {
+        json!({"op":"submit_repair","id":1,"grant":grant,"evidence":"test correction"})
+    }
+
+    fn submitted_ticket(db: &MemoryLedger, office: &mut Office) -> u64 {
+        let grant = call(db, office, 1, delegate(4, 5)).unwrap()["grant"]
+            .as_u64()
+            .unwrap();
+        call(db, office, 4, submit(grant)).unwrap()["ticket"]
+            .as_u64()
+            .unwrap()
+    }
+
+    fn snapshot(db: &MemoryLedger) -> (u64, Vec<u8>, Vec<u8>) {
+        db.transact(|tx| {
+            Ok((
+                tx.revision(),
+                tx.get("office", "v1")?.unwrap(),
+                tx.get("office", KEY)?.unwrap(),
+            ))
+        })
+        .unwrap()
     }
 
     #[test]
@@ -411,6 +512,132 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn expiry_redelegates_only_after_validation_and_commits_one_handoff() {
+        let (db, mut office) = office_with_incident();
+        let old_ticket = submitted_ticket(&db, &mut office);
+        let active = snapshot(&db);
+        assert!(call(&db, &mut office, 1, delegate(4, 5)).is_err());
+        assert_eq!(snapshot(&db), active);
+
+        db.transact(|tx| {
+            let mut center = Center::load(tx)?;
+            let (incident, _, scope) = center.watch_incident(1).unwrap();
+            assert_eq!(
+                incident.stale_delegated_verification(scope, EPOCH, incident.until - 1),
+                None
+            );
+            assert!(
+                incident
+                    .stale_delegated_verification(scope, EPOCH, incident.until)
+                    .is_some()
+            );
+            center.incidents[0].until = now();
+            center.save(tx)
+        })
+        .unwrap();
+        let expired = snapshot(&db);
+        assert!(call(&db, &mut office, 4, delegate(4, 5)).is_err());
+        assert!(call(&db, &mut office, 1, delegate(5, 4)).is_err());
+        assert!(call(&db, &mut office, 1, delegate(4, 7)).is_err());
+        let mut missing_evidence = delegate(4, 5);
+        missing_evidence["evidence"] = json!("");
+        assert!(call(&db, &mut office, 1, missing_evidence).is_err());
+        assert_eq!(snapshot(&db), expired);
+
+        let aborted: Result<(), Error> = db.transact(|tx| {
+            let mut state = Office::get(tx)?;
+            assert!(apply(tx, &state, &delegate(4, 5), true, EPOCH, 1)?.is_ok());
+            state.put(tx)?;
+            Err(Error::InvalidData)
+        });
+        assert_eq!(aborted, Err(Error::InvalidData));
+        assert_eq!(snapshot(&db), expired);
+
+        let new_grant = call(&db, &mut office, 1, delegate(4, 5)).unwrap()["grant"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(snapshot(&db).0, expired.0 + 1);
+        db.transact(|tx| {
+            let center = Center::load(tx)?;
+            let (incident, pool, scope) = center.open_repair_scope(1).unwrap();
+            assert_eq!(scope, [1, 1, 1]);
+            assert!(!pool.online);
+            assert_eq!(incident.ticket, None);
+            assert_eq!(incident.issued, None);
+            let (new, prior) = incident.log.split_last().unwrap();
+            assert_eq!(new["grant"], new_grant);
+            assert_eq!(prior.last().unwrap()["op"], "withdraw");
+            assert_eq!(prior.last().unwrap()["ticket"], old_ticket);
+            assert_eq!(
+                repair_assignments(tx, &office, 4, EPOCH)?[0]["grant"],
+                new_grant
+            );
+            assert!(repair_assignments(tx, &office, 5, EPOCH)?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+        let new_ticket = call(&db, &mut office, 4, submit(new_grant)).unwrap()["ticket"]
+            .as_u64()
+            .unwrap();
+        assert_ne!(old_ticket, new_ticket);
+        assert!(call(&db, &mut office, 5, verify(old_ticket, true)).is_err());
+        assert!(call(&db, &mut office, 4, verify(new_ticket, true)).is_err());
+        call(&db, &mut office, 5, verify(new_ticket, true)).unwrap();
+        assert_eq!(
+            db.transact(|tx| watch_projection(tx, [1, 1, 1]))
+                .unwrap()
+                .unwrap()["online"],
+            true
+        );
+    }
+
+    #[test]
+    fn an_entry_epoch_change_leaves_other_tickets_alone() {
+        let (db, mut office) = office_with_incident();
+        let old_ticket = submitted_ticket(&db, &mut office);
+        let pool = db
+            .transact(|tx| Ok(Center::load(tx)?.incidents[0].pool.clone()))
+            .unwrap();
+        call(&db, &mut office, 1, json!({"op":"fault","pool":pool,"generation":1,"cause":"separate fault","evidence":"test observation"})).unwrap();
+        let legacy = call(
+            &db,
+            &mut office,
+            1,
+            json!({"op":"repair","id":2,"verifier":5,"evidence":"test manual repair"}),
+        )
+        .unwrap();
+        seats_for_epoch(&db, 2, NEXT_EPOCH);
+        let existing = snapshot(&db);
+        let mut legacy_handoff = delegate(4, 6);
+        legacy_handoff["id"] = json!(2);
+        assert!(call_for_epoch(&db, &mut office, 1, NEXT_EPOCH, legacy_handoff).is_err());
+        assert_eq!(snapshot(&db), existing);
+
+        let new_grant =
+            call_for_epoch(&db, &mut office, 1, NEXT_EPOCH, delegate(4, 6)).unwrap()["grant"]
+                .as_u64()
+                .unwrap();
+        let new_ticket = call_for_epoch(&db, &mut office, 4, NEXT_EPOCH, submit(new_grant))
+            .unwrap()["ticket"]
+            .as_u64()
+            .unwrap();
+        assert!(call_for_epoch(&db, &mut office, 6, NEXT_EPOCH, verify(old_ticket, true)).is_err());
+        assert!(call_for_epoch(&db, &mut office, 5, NEXT_EPOCH, verify(new_ticket, true)).is_err());
+        call_for_epoch(&db, &mut office, 6, NEXT_EPOCH, verify(new_ticket, true)).unwrap();
+        let before: Value = serde_json::from_slice(&existing.2).unwrap();
+        let after: Value = serde_json::from_slice(&snapshot(&db).2).unwrap();
+        assert_eq!(after["incidents"][0]["state"], "verified");
+        assert_eq!(after["incidents"][1], before["incidents"][1]);
+        assert_eq!(after["incidents"][1]["ticket"], legacy["ticket"]);
+        assert_eq!(
+            db.transact(|tx| watch_projection(tx, [1, 1, 1]))
+                .unwrap()
+                .unwrap()["online"],
+            false
+        );
     }
 
     #[test]
