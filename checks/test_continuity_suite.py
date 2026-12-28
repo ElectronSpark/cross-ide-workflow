@@ -422,6 +422,27 @@ class ContinuitySuite(unittest.TestCase):
                 self.assertTrue(failed[0]['exit_ok'])
                 self.assertFalse(failed[0]['evidence_ok'])
 
+    def test_recovery_requires_the_additional_sweep_evidence(self):
+        marker = 'S7.16d 通过 · 批量查效冷重开保留终态，不新增投递'
+        for change in ('omit', 'repeat'):
+            with self.subTest(change=change):
+                def corrupt_sweep(phase, stdout, stderr):
+                    if phase.name == 's716-receipt':
+                        self.assertEqual(stdout.splitlines().count(marker), 1)
+                        replacement = '' if change == 'omit' else marker + '\n' + marker + '\n'
+                        stdout = stdout.replace(marker + '\n', replacement)
+                    return stdout, stderr
+
+                self.alter = corrupt_sweep
+                result, output, _ = self.cli('--suite', 'recovery')
+                self.assertEqual(result, 1)
+                report = json.loads(output)
+                self.assertEqual(len(report['phases']), 19)
+                failed = [row for row in report['phases'] if not row['passed']]
+                self.assertEqual([row['phase'] for row in failed], ['s716-receipt'])
+                self.assertTrue(failed[0]['exit_ok'])
+                self.assertFalse(failed[0]['evidence_ok'])
+
     def test_previous_pr_binary_drift_invalidates_only_its_comparison(self):
         def change_previous_pr(phase, stdout, stderr):
             if phase.name == 's716-inbox':

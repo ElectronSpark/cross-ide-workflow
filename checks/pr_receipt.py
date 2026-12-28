@@ -115,9 +115,9 @@ def workspace(directory):
 
 
 @contextmanager
-def exclusive(path):
-    physical(path, stat.S_ISREG, optional=True)
-    with path.open('a+b') as lock:
+def exclusive(path, *, existing=False):
+    physical(path, stat.S_ISREG, optional=not existing)
+    with path.open('r+b' if existing else 'a+b') as lock:
         lock.seek(0)
         try:
             if os.name == 'nt':
@@ -144,6 +144,12 @@ def read_json(path):
     return json.loads(data, object_pairs_hook=unique)
 
 
+def reserve_terminal_space(data, pending_count):
+    growth = max(map(len, STATES)) - len('pending')
+    require(len(wire(data)) + pending_count * growth <= MAX_SIZE,
+            'PR checkpoint has insufficient room for terminal receipts')
+
+
 def atomic_json(path, value):
     data = wire(value)
     require(len(data) <= MAX_SIZE, 'PR checkpoint exceeds the size limit')
@@ -165,15 +171,12 @@ def atomic_json(path, value):
         scratch.unlink(missing_ok=True)
 
 
-def load(path, lock, instance_sha256):
+def load(path, lock, instance_sha256, *, initialize=True):
     lock.seek(0)
     marker = lock.read(2)
     exists = physical(path, stat.S_ISREG, optional=True)
-    if marker == b'' and not exists:
+    if initialize and marker == b'' and not exists:
         require(all(item.name == LOCK for item in path.parent.iterdir()), 'use an empty PR checkpoint directory')
-        lock.write(b'1')
-        lock.flush()
-        os.fsync(lock.fileno())
         return dict(version=1, instance_sha256=instance_sha256, receipts={})
     require(marker == b'1' and exists, 'the original PR checkpoint is missing or incomplete')
     data = read_json(path)
@@ -276,14 +279,25 @@ def confirm(directory, instance, original, *, query, send):
         if row is None:
             if any(prior['request'].lower() == request.lower() for prior in rows.values()):
                 raise ReceiptConflict('request belongs to another PR delivery')
+            first = not rows
             row = dict(request=request, envelope_sha256=fingerprint, state='pending')
             rows[delivery] = row
+            reserve_terminal_space(data, sum(entry['state'] == 'pending' for entry in rows.values()))
+            if first:
+                # Mark only after validation: the nonempty marker fails closed
+                # if the process stops before the first checkpoint is durable.
+                lock.seek(0)
+                lock.write(b'1')
+                lock.flush()
+                os.fsync(lock.fileno())
             atomic_json(path, data)
             status, response = invoke(send, json.loads(encoded))
             result = sent(status, response, original['body'])
         else:
             if row['request'] != request or row['envelope_sha256'] != fingerprint:
                 raise ReceiptConflict('delivery differs from the original checkpoint')
+            if row['state'] == 'pending':
+                reserve_terminal_space(data, 1)
             status, response = invoke(query, dict(area='receipt_query', body=original))
             result = queried(status, response, request)
         if result != 'pending' and result != row['state']:
@@ -292,3 +306,66 @@ def confirm(directory, instance, original, *, query, send):
             row['state'] = result
             atomic_json(path, data)
         return result
+
+
+@contextmanager
+def existing_checkpoint(directory, instance):
+    require(type(instance) is str and re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', instance)
+            is not None, 'invalid Pilot identifier')
+    root = workspace(directory)
+    path = root / CHECKPOINT
+    fingerprint = sha256(instance.encode('ascii')).hexdigest()
+    require(physical(root / LOCK, stat.S_ISREG, optional=True), 'no original PR checkpoint')
+    with exclusive(root / LOCK, existing=True) as lock:
+        yield path, load(path, lock, fingerprint, initialize=False)
+
+
+def disposition(rows):
+    counts = dict.fromkeys(STATES, 0)
+    pending = []
+    for key, row in rows.items():
+        counts[row['state']] += 1
+        if row['state'] == 'pending':
+            pending.append(tuple(map(int, key.split('/'))))
+    return dict(total=len(rows), confirmed=counts['confirmed'], rejected=counts['rejected'],
+                pending=counts['pending'],
+                pending_ids=[dict(repo_id=repo_id, delivery=delivery)
+                             for repo_id, delivery in sorted(pending)])
+
+
+def summary(directory, instance):
+    """Read counts and pending repository/delivery IDs without creating a checkpoint."""
+    with existing_checkpoint(directory, instance) as (_, data):
+        return disposition(data['receipts'])
+
+
+def sweep(directory, instance, originals, *, query):
+    """Check each supplied pending original once. Only the caller retains original envelopes."""
+    require(type(originals) in (list, tuple) and 1 <= len(originals) <= 32 and callable(query),
+            'sweep requires 1 to 32 original envelopes and one query callback')
+    with existing_checkpoint(directory, instance) as (path, data):
+        rows = data['receipts']
+        verified = {}
+        for original in originals:
+            encoded = envelope(original)
+            frozen = json.loads(encoded)
+            event = frozen['body']['event']
+            key = f"{event['repo_id']}/{event['delivery']}"
+            row = rows.get(key)
+            if (key in verified or row is None or row['request'] != frozen['request']
+                    or row['envelope_sha256'] != sha256(encoded).hexdigest()):
+                raise ReceiptConflict('sweep originals do not match the checkpoint')
+            verified[key] = frozen
+        reserve_terminal_space(data, sum(rows[key]['state'] == 'pending' for key in verified))
+        for key, frozen in verified.items():
+            row = rows[key]
+            if row['state'] != 'pending':
+                continue
+            expected_request = row['request']
+            lookup = dict(area='receipt_query', body=json.loads(wire(frozen)))
+            status, response = invoke(query, lookup)
+            state = queried(status, response, expected_request)
+            if state != 'pending':
+                row['state'] = state
+                atomic_json(path, data)
+        return disposition(rows)

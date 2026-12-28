@@ -169,6 +169,70 @@ def exercise(p, engine, root):
     assert checkpoint['receipts'] == rows
     for private in (p.access, token_a, p.token, instance, 'observe_pr', opened['head'], key):
         assert private not in local_record
+    # Two new sends lose their responses: the actual merge is accepted and an
+    # independently numbered, well-shaped event for the wrong PR is rejected.
+    accepted = request(p, 'observe_pr', binding=key, event=dict(merged, delivery=704))
+    assert pr_receipt.confirm(directory, instance, accepted, query=unavailable_query,
+                              send=lost_response) == 'pending'
+    final_row = wait_observed(p, batch, key, 3)
+    assert final_row['state'] == 'merged' and final_row['merged'] == merged['merge'] and final_row['unique'] == 2
+    # Freeze the rejecting envelope after the accepted event has changed the Office version.
+    denied = request(p, 'observe_pr', binding=key,
+                     event=dict(opened, delivery=705, remote_pr=opened['remote_pr'] + 1))
+    assert denied['expected'] > accepted['expected']
+    assert pr_receipt.confirm(directory, instance, denied, query=unavailable_query,
+                              send=lost_response) == 'pending'
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        lookup = p.call('team', dict(area='receipt_query', body=denied))['result']
+        if lookup['found']:
+            assert lookup['accepted'] is False
+            break
+        time.sleep(.1)
+    else:
+        raise AssertionError('detached rejection not observed')
+    tidy = [original, accepted, denied, unseen, mismatched]
+    before_sweep = status(p, batch)
+    expected_sends = [original, repeated_fact, mismatched, accepted, denied]
+    assert wire_sends == expected_sends
+    queried_before = len(confirmed_queries)
+
+    class InterruptedSweep(Exception):
+        pass
+
+    def interrupt(envelope):
+        if envelope['body'] == denied:
+            raise InterruptedSweep
+        return query(envelope)
+
+    try:
+        pr_receipt.sweep(directory, instance, tidy, query=interrupt)
+    except InterruptedSweep:
+        pass
+    else:
+        raise AssertionError('sweep interruption did not reach the second pending entry')
+    assert confirmed_queries[queried_before:] == [accepted]
+    assert pr_receipt.summary(directory, instance) == dict(
+        total=6, confirmed=3, rejected=1, pending=2,
+        pending_ids=[dict(repo_id=opened['repo_id'], delivery=event['delivery'])
+                     for event in (merged, denied['body']['event'])],
+    )
+    assert status(p, batch) == before_sweep
+    before_cold = p.p
+    p.action('stop')
+    assert before_cold.wait(15) == 0
+    p.start()
+    assert p.p.pid != before_cold.pid
+    cold = status(p, batch)
+    assert cold[1:] == before_sweep[1:]
+    decision = pr_receipt.sweep(directory, instance, tidy, query=query)
+    assert decision == pr_receipt.summary(directory, instance) == dict(
+        total=6, confirmed=3, rejected=2, pending=1,
+        pending_ids=[dict(repo_id=opened['repo_id'], delivery=merged['delivery'])],
+    )
+    assert confirmed_queries[queried_before:] == [accepted, denied, unseen]
+    assert status(p, batch) == cold and projections(p, batch)[key] == final_row
+    assert wire_sends == expected_sends
     p.action('stop')
     assert p.p.wait(15) == 0
 
@@ -198,6 +262,8 @@ def main():
         print(f'S7.16b 失败 · 第 {line} 行', file=sys.stderr)
         return 1
     print('S7.16b 通过 · 单次发送、断线后原回执查效与冷重开，无派发')
+    print('S7.16d 通过 · 批量查效冷重开保留终态，不新增投递')
+
     return 0
 
 

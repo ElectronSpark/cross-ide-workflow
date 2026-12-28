@@ -1,0 +1,208 @@
+"""Offline tests for bounded, query-only PR receipt recovery."""
+from copy import deepcopy
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, call, patch
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pr_receipt
+
+
+INSTANCE = 'sweep-pilot'
+
+
+def original(delivery, request_id=None, repo_id=808):
+    request_id = delivery if request_id is None else request_id
+    return dict(area='integration', request=f'00000000-0000-4000-8000-{request_id:012x}', expected=7,
+                body=dict(op='observe_pr', binding='c' * 64,
+                          event=dict(delivery=delivery, repo_id=repo_id, target_ref='refs/heads/main',
+                                     remote_pr=201, base='a' * 40, head='b' * 40,
+                                     merge=None, merge_parents=[])))
+
+
+def query_result(original, accepted):
+    return 200, dict(ok=True, result=dict(request=original['request'], found=accepted is not None,
+                                         accepted=accepted))
+
+
+def query_call(original):
+    return call(dict(area='receipt_query', body=original))
+
+
+class ReceiptSweepTests(unittest.TestCase):
+    def setUp(self):
+        temp = self.enterContext(TemporaryDirectory())
+        self.directory = Path(temp).resolve() / 'receipts'
+        self.directory.mkdir()
+        self.checkpoint = self.directory / pr_receipt.CHECKPOINT
+
+    def seed(self, *originals):
+        for record in originals:
+            self.assertEqual(pr_receipt.confirm(
+                self.directory, INSTANCE, record, query=Mock(side_effect=AssertionError('unexpected lookup')),
+                send=Mock(side_effect=OSError('lost reply')),
+            ), 'pending')
+
+    def test_empty_and_damaged_checkpoint_create_nothing(self):
+        payload = original(1)
+        query = Mock()
+        for missing in (False, True):
+            if missing:
+                (self.directory / pr_receipt.LOCK).write_bytes(b'1')
+            before = {file.name: file.read_bytes() for file in self.directory.iterdir()}
+            with self.assertRaises(ValueError):
+                pr_receipt.summary(self.directory, INSTANCE)
+            with self.assertRaises(ValueError):
+                pr_receipt.sweep(self.directory, INSTANCE, [payload], query=query)
+            self.assertEqual({file.name: file.read_bytes() for file in self.directory.iterdir()}, before)
+        query.assert_not_called()
+
+    def test_batch_preflight_rejects_any_invalid_original_before_query(self):
+        valid, second = original(10), original(11)
+        self.seed(valid, second)
+        before = self.checkpoint.read_bytes()
+        wrong_digest = deepcopy(second)
+        wrong_digest['expected'] += 1
+        wrong_request = dict(second, request=original(99)['request'])
+        wrong_repository = original(11, repo_id=809)
+        bad_shape = dict(second, token='private')
+        for batch in [[], [valid] * 33, [valid, second, second], [valid, original(12)],
+                      [valid, wrong_digest], [valid, wrong_request], [valid, wrong_repository],
+                      [valid, bad_shape]]:
+            with self.subTest(batch_size=len(batch)):
+                query = Mock()
+                with self.assertRaises(ValueError):
+                    pr_receipt.sweep(self.directory, INSTANCE, batch, query=query)
+                query.assert_not_called()
+                self.assertEqual(self.checkpoint.read_bytes(), before)
+        with self.assertRaises(pr_receipt.ReceiptConflict):
+            pr_receipt.summary(self.directory, 'another-instance')
+
+    def test_counts_cover_all_records_and_only_selected_pending_are_queried(self):
+        accepted, refused, missing, dropped, omitted = [
+            original(10), original(9), original(73), original(2), original(9, request_id=91, repo_id=900),
+        ]
+        self.seed(accepted, refused, missing, dropped, omitted)
+        lookup = Mock(side_effect=[query_result(refused, False), OSError('offline'),
+                                   query_result(accepted, True), query_result(missing, None)])
+        expected = dict(total=5, confirmed=1, rejected=1, pending=3, pending_ids=[
+            dict(repo_id=808, delivery=2), dict(repo_id=808, delivery=73), dict(repo_id=900, delivery=9),
+        ])
+        self.assertEqual(pr_receipt.sweep(self.directory, INSTANCE, [refused, dropped, accepted, missing],
+                                          query=lookup), expected)
+        self.assertEqual(lookup.call_args_list, [query_call(item) for item in (refused, dropped, accepted, missing)])
+        before = self.checkpoint.read_bytes()
+        self.assertEqual(pr_receipt.summary(self.directory, INSTANCE), expected)
+        terminal_query = Mock()
+        self.assertEqual(pr_receipt.sweep(self.directory, INSTANCE, [accepted, refused],
+                                          query=terminal_query), expected)
+        self.assertEqual(self.checkpoint.read_bytes(), before)
+        terminal_query.assert_not_called()
+        self.assertNotIn('observe_pr', self.checkpoint.read_text(encoding='utf8'))
+
+    def test_first_pending_requires_terminal_space_before_marking_or_sending(self):
+        payload = original(1)
+        self.seed(payload)
+        pending_size = self.checkpoint.stat().st_size
+        self.checkpoint.unlink()
+        lock = self.directory / pr_receipt.LOCK
+        lock.unlink()
+        send, query = Mock(side_effect=OSError('lost reply')), Mock()
+        with patch.object(pr_receipt, 'MAX_SIZE', pending_size + 1):
+            with self.assertRaises(ValueError):
+                pr_receipt.confirm(self.directory, INSTANCE, payload, query=query, send=send)
+        send.assert_not_called()
+        query.assert_not_called()
+        self.assertFalse(self.checkpoint.exists())
+        self.assertEqual(lock.read_bytes(), b'')
+        with patch.object(pr_receipt, 'MAX_SIZE', pending_size + 2):
+            self.assertEqual(pr_receipt.confirm(self.directory, INSTANCE, payload, query=query, send=send),
+                             'pending')
+            query.return_value = query_result(payload, True)
+            self.assertEqual(pr_receipt.confirm(self.directory, INSTANCE, payload, query=query, send=send),
+                             'confirmed')
+            self.assertEqual(self.checkpoint.stat().st_size, pending_size + 2)
+        send.assert_called_once_with(payload)
+        query.assert_called_once_with(query_call(payload).args[0])
+
+    def test_existing_pending_reserve_before_query_or_admitting_another(self):
+        first, second = original(1), original(2)
+        self.seed(first, second)
+        before = self.checkpoint.read_bytes()
+        size = len(before)
+        query, send = Mock(), Mock()
+        with patch.object(pr_receipt, 'MAX_SIZE', size + 1):
+            with self.assertRaises(ValueError):
+                pr_receipt.confirm(self.directory, INSTANCE, first, query=query, send=send)
+        with patch.object(pr_receipt, 'MAX_SIZE', size + 3):
+            with self.assertRaises(ValueError):
+                pr_receipt.sweep(self.directory, INSTANCE, [first, second], query=query)
+        saved = json.loads(before)
+        third = original(3)
+        event = third['body']['event']
+        saved['receipts'][f"{event['repo_id']}/{event['delivery']}"] = dict(
+            request=third['request'], envelope_sha256='a' * 64, state='pending',
+        )
+        pending_three = len(pr_receipt.wire(saved))
+        with patch.object(pr_receipt, 'MAX_SIZE', pending_three + 5):
+            with self.assertRaises(ValueError):
+                pr_receipt.confirm(self.directory, INSTANCE, third, query=query, send=send)
+        self.assertEqual(self.checkpoint.read_bytes(), before)
+        query.assert_not_called()
+        send.assert_not_called()
+
+        with patch.object(pr_receipt, 'MAX_SIZE', size + 4):
+            query.side_effect = [query_result(first, True), query_result(second, True)]
+            self.assertEqual(pr_receipt.sweep(self.directory, INSTANCE, [first, second], query=query),
+                             dict(total=2, confirmed=2, rejected=0, pending=0, pending_ids=[]))
+            self.assertEqual(self.checkpoint.stat().st_size, size + 4)
+        self.assertEqual(query.call_args_list, [query_call(first), query_call(second)])
+        send.assert_not_called()
+
+    def test_callback_cannot_substitute_another_original_receipt(self):
+        first, second = original(41), original(42)
+        self.seed(first, second)
+        before = json.loads(self.checkpoint.read_bytes())
+        frozen = deepcopy([first, second])
+        requests = []
+
+        def query(envelope):
+            requests.append(envelope['body']['request'])
+            if len(requests) == 1:
+                self.assertEqual(envelope['body'], frozen[0])
+                envelope['body'].update(second)
+                return query_result(second, True)
+            self.assertEqual(envelope['body'], frozen[1])
+            return query_result(second, False)
+
+        self.assertEqual(pr_receipt.sweep(self.directory, INSTANCE, [first, second], query=query),
+                         dict(total=2, confirmed=0, rejected=1, pending=1,
+                              pending_ids=[dict(repo_id=808, delivery=41)]))
+        self.assertEqual(requests, [first['request'], second['request']])
+        self.assertEqual([first, second], frozen)
+        after = json.loads(self.checkpoint.read_bytes())
+        before['receipts']['808/42']['state'] = 'rejected'
+        self.assertEqual(after, before)
+
+    def test_interrupted_sweep_resumes_only_the_remaining_original(self):
+        first, second = original(1), original(2)
+        self.seed(first, second)
+        lookup = Mock(side_effect=[query_result(first, True), RuntimeError('interrupted')])
+        with self.assertRaises(RuntimeError):
+            pr_receipt.sweep(self.directory, INSTANCE, [first, second], query=lookup)
+        self.assertEqual(pr_receipt.summary(self.directory, INSTANCE), dict(
+            total=2, confirmed=1, rejected=0, pending=1,
+            pending_ids=[dict(repo_id=808, delivery=2)],
+        ))
+        next_query = Mock(return_value=query_result(second, False))
+        self.assertEqual(pr_receipt.sweep(self.directory, INSTANCE, [first, second], query=next_query),
+                         dict(total=2, confirmed=1, rejected=1, pending=0, pending_ids=[]))
+        next_query.assert_called_once_with(query_call(second).args[0])
+
+
+if __name__ == '__main__':
+    unittest.main()

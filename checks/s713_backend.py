@@ -299,7 +299,10 @@ def recovery_phases(checks, programs, version):
         Phase('pr-receipt-tests', (*python, checks / RECOVERY_SCRIPTS[3]), (), test_count=9),
         Phase('pr-process-tests', (*python, checks / RECOVERY_SCRIPTS[4]), (), test_count=2),
         Phase('s716-receipt', (*python, checks / RECOVERY_SCRIPTS[5], host), ('host', 'batch'),
-              markers=('S7.16b 通过 · 单次发送、断线后原回执查效与冷重开，无派发',), timeout=600),
+              markers=(
+                  'S7.16b 通过 · 单次发送、断线后原回执查效与冷重开，无派发',
+                  'S7.16d 通过 · 批量查效冷重开保留终态，不新增投递',
+              ), timeout=600),
     )
 
 
