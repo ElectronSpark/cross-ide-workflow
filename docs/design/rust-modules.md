@@ -4,6 +4,7 @@
 ## S7.14 [接续与回执核对](s714.md)
 
 写入权沿用 `workflow-store::cutover::Gate`，`workflow-host/tests/cutover_ingress.rs` 验证接收和落账的次序。协作命令和回执仍属于 `bootstrap/team.rs`，进程令牌由 `bootstrap/web.rs` 持有。换代试验不增加生产写入口。
+- `Gate::preview` 与 `commit` 在各自事务执行同一检查。主控的 `team/receipt_query.rs` 比对原协作信封，`engine::command_receipt` 比对原工单命令，`web.rs` 用只读路由分隔两类回执。
 
 <a id="s713"></a>
 ## S7.13 复验与批次接续

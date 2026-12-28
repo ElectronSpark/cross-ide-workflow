@@ -955,7 +955,7 @@ fn user_action(app: &App, s: &mut Office, d: &Input) -> E<()> {
     persist(s, idx, j, event);
     Ok(())
 }
-pub(super) fn command(home: &Path, cfg: &Config, db: &SqliteLedger, bytes: &[u8]) -> R<String> {
+fn command_input(bytes: &[u8]) -> R<Input> {
     let d: Input = serde_json::from_slice(bytes).map_err(err)?;
     if d.request.len() != 36
         || !d
@@ -970,6 +970,35 @@ pub(super) fn command(home: &Path, cfg: &Config, db: &SqliteLedger, bytes: &[u8]
     {
         return Err("需提供核对依据或修订原因".into());
     }
+    Ok(d)
+}
+
+pub(super) fn command_receipt(db: &SqliteLedger, bytes: &[u8]) -> R<Value> {
+    super::team::filter::strict(bytes)?;
+    if !serde_json::from_slice::<Value>(bytes).is_ok_and(|value| value.is_object()) {
+        return Err("请提供原命令对象".into());
+    }
+    let d = command_input(bytes)?;
+    if !matches!(
+        d.op.as_str(),
+        "recover" | "new" | "accept" | "return" | "retry" | "split"
+    ) {
+        return Err("该命令不支持账本回执核对".into());
+    }
+    let expected = serde_json::to_vec(&d).map_err(err)?;
+    let recorded = match db
+        .transact(|tx| tx.get("web_requests", &d.request))
+        .map_err(err)?
+    {
+        Some(stored) if stored == expected => true,
+        Some(_) => return Err("请求编号已用于不同操作".into()),
+        None => false,
+    };
+    Ok(json!({"request":d.request,"recorded":recorded}))
+}
+
+pub(super) fn command(home: &Path, cfg: &Config, db: &SqliteLedger, bytes: &[u8]) -> R<String> {
+    let d = command_input(bytes)?;
     let data = serde_json::to_vec(&d).map_err(err)?;
     if let Some(old) = db
         .transact(|tx| tx.get("web_requests", &d.request))
@@ -1131,3 +1160,83 @@ fn snapshot_digest(dir: &Path) -> R<String> {
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod command_receipt_tests {
+    use super::*;
+
+    const REQUEST: &str = "00000000-0000-4000-8000-000000000001";
+
+    #[test]
+    fn command_receipt_uses_existing_record_and_never_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("pilot");
+        let source = tmp.path().join("source");
+        fs::create_dir(&source).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        init(
+            &home,
+            "pilot",
+            source.to_str().unwrap(),
+            &"a".repeat(40),
+            17135,
+            exe.to_str().unwrap(),
+        )
+        .unwrap();
+        let cfg = Config::load(&home).unwrap();
+        let db = open(&home).unwrap();
+        let original = json!({"op":"new","request":REQUEST,"title":"查效","detail":"原件"});
+        let request = serde_json::to_vec(&original).unwrap();
+        let before = db.head().unwrap();
+        assert_eq!(
+            command_receipt(&db, &request).unwrap(),
+            json!({"request":REQUEST,"recorded":false})
+        );
+        assert_eq!(db.head().unwrap(), before);
+        command(&home, &cfg, &db, &request).unwrap();
+        let after = db.head().unwrap();
+        let normalized = format!(
+            r#"{{"detail":"原件","run":0,"title":"查效","request":"{REQUEST}","op":"new"}}"#
+        );
+        assert_eq!(
+            command_receipt(&db, normalized.as_bytes()).unwrap(),
+            json!({"request":REQUEST,"recorded":true})
+        );
+        let different = serde_json::to_vec(&json!({"op":"new","request":REQUEST,
+            "title":"查效","detail":"不同"}))
+        .unwrap();
+        assert_eq!(
+            command_receipt(&db, &different).unwrap_err(),
+            "请求编号已用于不同操作"
+        );
+        assert_eq!(db.head().unwrap(), after);
+    }
+
+    #[test]
+    fn command_receipt_rejects_invalid_and_external_effect_envelopes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = SqliteLedger::init(&tmp.path().join("db"), PROJECT).unwrap();
+        let before = db.head().unwrap();
+        for op in [
+            "backup",
+            "stop",
+            "restart",
+            "pause",
+            "unsupported",
+            "",
+            "recover",
+        ] {
+            let bytes = serde_json::to_vec(&json!({"op":op,"request":REQUEST})).unwrap();
+            assert!(command_receipt(&db, &bytes).is_err(), "{op}");
+        }
+        for invalid in [
+            format!(r#"["new","{REQUEST}",0,0,0,"标题","详情",""]"#),
+            format!(r#"{{"op":"new","op":"new","request":"{REQUEST}"}}"#),
+            format!(r#"{{"op":"new","request":"{REQUEST}","extra":true}}"#),
+            r#"{"op":"new","request":"short"}"#.into(),
+        ] {
+            assert!(command_receipt(&db, invalid.as_bytes()).is_err());
+        }
+        assert_eq!(db.head().unwrap(), before);
+    }
+}

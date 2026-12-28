@@ -184,6 +184,7 @@ enum Route {
     Pair(String),
     Approve(String),
     Command(Vec<u8>),
+    CommandReceipt(Vec<u8>),
     Seat(Vec<u8>),
     Team(Option<String>, Vec<u8>),
 }
@@ -238,11 +239,22 @@ fn route(req: &mut Request, access: &Access) -> Result<Route, u16> {
         (&Method::Get, "/api/status")
         | (
             &Method::Post,
-            "/api/command" | "/api/pair" | "/api/approve-browser" | "/api/seat" | "/api/team",
+            "/api/command"
+            | "/api/command/receipt"
+            | "/api/pair"
+            | "/api/approve-browser"
+            | "/api/seat"
+            | "/api/team",
         ) => {}
         (
             _,
-            "/" | "/health" | "/api/status" | "/api/command" | "/api/pair" | "/api/approve-browser",
+            "/"
+            | "/health"
+            | "/api/status"
+            | "/api/command"
+            | "/api/command/receipt"
+            | "/api/pair"
+            | "/api/approve-browser",
         ) => return Err(405),
         _ => return Err(404),
     }
@@ -323,6 +335,7 @@ fn route(req: &mut Request, access: &Access) -> Result<Route, u16> {
         return Ok(Route::Approve(code.into()));
     }
     match req.url() {
+        "/api/command/receipt" => Ok(Route::CommandReceipt(data)),
         "/api/seat" => Ok(Route::Seat(data)),
         "/api/team" => Ok(Route::Team(seat, data)),
         _ => Ok(Route::Command(data)),
@@ -625,6 +638,10 @@ pub(super) fn serve(home: &Path, cfg: Config, db: SqliteLedger) -> R<bool> {
                 }
                 Err(_) => reject(503, "项目状态暂不可用，请检查原库"),
             },
+            Route::CommandReceipt(bytes) => match engine::command_receipt(&db, &bytes) {
+                Ok(result) => json_reply(200, json!({"ok":true,"result":result})),
+                Err(error) => reject(409, &error),
+            },
             Route::Command(bytes) => match engine::command(home, &cfg, &db, &bytes) {
                 Ok(action) => {
                     match action.as_str() {
@@ -714,6 +731,37 @@ mod tests {
 
     fn check(req: TestRequest) -> Result<Route, u16> {
         route(&mut req.into(), &access())
+    }
+
+    #[test]
+    fn command_receipt_requires_controller_and_never_wakes_dispatch() {
+        const PATH: &str = "/api/command/receipt";
+        let post = || {
+            get(PATH)
+                .with_method(Method::Post)
+                .with_header(field("Origin", "http://127.0.0.1:39500"))
+                .with_header(field("Content-Type", "application/json"))
+                .with_body(r#"{"op":"new"}"#)
+        };
+        let key = || field("X-Workflow-Access", &access().key);
+        let token = || field("X-Workflow-Token", &access().token);
+        assert_eq!(check(get(PATH)), Err(405));
+        assert_eq!(check(post().with_header(key())), Err(403));
+        assert_eq!(
+            check(
+                post()
+                    .with_header(key())
+                    .with_header(field("X-Workflow-Token", "old"))
+            ),
+            Err(403)
+        );
+        assert_eq!(
+            check(post().with_header(field("X-Workflow-Seat", &"a".repeat(64)))),
+            Err(403)
+        );
+        let route = check(post().with_header(key()).with_header(token())).unwrap();
+        assert!(matches!(&route, Route::CommandReceipt(_)));
+        assert!(!wakes_scheduler(&route));
     }
 
     #[test]

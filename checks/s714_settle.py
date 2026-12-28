@@ -1,4 +1,4 @@
-"""Verify settlement replay and the next job on a disposable Pilot.
+"""Verify read-only command receipts and settlement replay on a disposable Pilot.
 
 python -I -B -X utf8 checks/s714_settle.py WORKFLOW_EXE S7_FIXTURE_EXE
 """
@@ -41,6 +41,42 @@ def original_receipt(state, run):
     rows = [row for row in operations(state) if row['event'] == 'receipt' and row['run'] == run]
     assert len(rows) <= 1
     return rows[0] if rows else None
+
+
+def command_receipt(p, cmd, *, recorded=None, actor=1, want=200):
+    before = active(p)['head']
+    response = p.call('command/receipt', cmd, actor=actor, want=want)
+    if want == 200:
+        assert type(recorded) is bool
+        expected = dict(ok=True, result=dict(request=cmd['request'], recorded=recorded))
+        assert response == expected and type(response['result']['recorded']) is bool
+    else:
+        assert response['ok'] is False and 'result' not in response
+    assert active(p)['head'] == before
+
+
+def send_unread(p, connection, cmd):
+    headers = {'Origin': f'http://127.0.0.1:{p.port}', 'Content-Type': 'application/json',
+               'X-Workflow-Access': p.access, 'X-Workflow-Token': p.token}
+    connection.request('POST', '/api/command', json.dumps(cmd).encode('utf8'), headers)
+
+
+def register_first(p):
+    cmd = dict(op='new', title='结算确认丢失的原单', detail='S7-A1', request=str(uuid4()))
+    command_receipt(p, cmd, recorded=False)
+    with closing(HTTPConnection('127.0.0.1', p.port, timeout=10)) as unacknowledged:
+        send_unread(p, unacknowledged, cmd)
+        state = wait_for(p, lambda s: bool(s['items']), 'original registration missing')
+
+    original, = state['items']
+    assert (original['id'], original['title'], original['detail']) == (1, cmd['title'], cmd['detail'])
+    assert original['state'] == 'queued' and original['attempt'] == original['run'] == 0
+    command_receipt(p, cmd, recorded=True)
+    assert p.status()['items'] == [original]
+    p.issue(4)
+    p.view(4)  # Confirm this is a live seat credential before testing the master-only route.
+    command_receipt(p, cmd, actor=4, want=403)
+    return cmd
 
 
 def settlement_revision(p, before, observed, cmd, held, committed, receipt):
@@ -91,7 +127,7 @@ def settlement_revision(p, before, observed, cmd, held, committed, receipt):
 
 
 def exercise(p):
-    p.action('new', title='结算确认丢失的原单', detail='S7-A1')
+    registered = register_first(p)
     p.action('new', title='恢复后继续的原后继单', detail='S7-A2')
     permit = scoped_budget(p, 3, groups=[1])
     running = wait_for(p, lambda s: s['busy'] and bool(calls(p)), 'fixture work did not start')
@@ -130,6 +166,7 @@ def exercise(p):
     before = active(p)['head']
     request = str(uuid4())
     cmd = dict(op='recover', id=1, attempt=attempt, run=run, reason='隔离试验核对原件', request=request)
+    command_receipt(p, cmd, recorded=False)
 
     def settled():
         state = p.status()
@@ -140,9 +177,7 @@ def exercise(p):
     # Allow the complete request to reach the writer, but never read its reply.
     # A separate client confirms the durable outcome before killing this host.
     with closing(HTTPConnection('127.0.0.1', p.port, timeout=10)) as unacknowledged:
-        headers = {'Origin': f'http://127.0.0.1:{p.port}', 'Content-Type': 'application/json',
-                   'X-Workflow-Access': p.access, 'X-Workflow-Token': p.token}
-        unacknowledged.request('POST', '/api/command', json.dumps(cmd).encode('utf8'), headers)
+        send_unread(p, unacknowledged, cmd)
         committed, receipt = until(settled, 'original settlement did not commit')
         assert (receipt['job'], receipt['attempt'], receipt['phase']) == (1, attempt, 'work')
         facts = receipt['facts']
@@ -158,14 +193,23 @@ def exercise(p):
                                     cmd, held, committed, receipt)
 
     p.start()
+    assert active(p)['head'] == settled_head
+    command_receipt(p, cmd, recorded=True)
+    command_receipt(p, registered, recorded=True)
     replay = quiet(p, 1)
     assert replay['paused'] and not native(replay)['enabled']
     assert replay['team']['gateway']['epoch'] not in (first_epoch, second_epoch)
     assert replay['items'] == committed['items'] and original_receipt(replay, run) == receipt
     assert active(p)['head'] == settled_head
     assert p.call('command', cmd) == {'ok': True, 'action': 'ok'}
-    p.call('command', dict(cmd, request=str(uuid4())), want=409)
-    p.call('command', dict(cmd, reason='修改原请求的理由'), want=409)
+    rejected = dict(cmd, request=str(uuid4()))
+    p.call('command', rejected, want=409)
+    command_receipt(p, rejected, recorded=False)  # No recorded command supplies no authority to resend.
+    conflicting = dict(cmd, reason='修改原请求的理由')
+    command_receipt(p, conflicting, want=409)
+    p.call('command', conflicting, want=409)
+    for op in ('backup', 'stop', 'restart', 'publish', 'restore'):
+        command_receipt(p, dict(op=op, request=str(uuid4())), want=409)
     assert p.call('team', permit)['result'] == {'replay': True}
     after_replay = p.status()
     assert after_replay['revision'] == replay['revision'] and active(p)['head'] == settled_head
@@ -200,8 +244,17 @@ def exercise(p):
     audit_request, = [seq for seq, encoded in cold.entries
                       if any(bucket == 'web_requests' and key == request for bucket, key, _ in json.loads(encoded))]
     assert audit_request == recovered
+    registration, = [(seq, json.loads(bytes(raw))) for seq, encoded in cold.entries
+                     for bucket, key, raw in json.loads(encoded)
+                     if bucket == 'web_requests' and key == registered['request']]
+    registration_head, stored_new = registration
+    assert registration_head < audit_request
+    assert all(stored_new[name] == value for name, value in registered.items())
+    assert not any(bucket == 'web_requests' and key == rejected['request']
+                   for _, encoded in cold.entries for bucket, key, _ in json.loads(encoded))
     print(json.dumps(dict(synthetic=True, job=1, run=run, attempt=attempt, request=request,
                           result_sha256=result_sha256, settlement_head=audit_request, final_head=cold.seq,
+                          registration_head=registration_head,
                           process_interruptions=2, accepted=[1, 2], successor_run=expected[3][1],
                           codex_calls=6, quota_used=6)), flush=True)
 
