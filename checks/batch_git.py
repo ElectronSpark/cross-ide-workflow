@@ -1,16 +1,31 @@
 """Trusted local Git adapter to workflow-batch. Never pushes, fetches a URL, or runs PR commands."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
+from queue import Empty, Queue
 import re
+import stat
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import time
 import uuid
 import http.client
+
+
+class Retryable(ValueError):
+    """A failed operation with no confirmed receipt, eligible for bounded retry."""
+
+
+def remaining(limit, deadline):
+    value = limit if deadline is None else min(limit, deadline - time.monotonic())
+    if value <= 0:
+        raise Retryable('watch deadline elapsed')
+    return value
 
 
 def require(value, msg):
@@ -22,7 +37,76 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def git(root, *args, data=None, conflict=False, binary=False):
+def wire(value):
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf8')
+
+
+def read_json(raw):
+    def unique(items):
+        value = dict(items)
+        require(len(value) == len(items), 'duplicate JSON field')
+        return value
+    return json.loads(raw, object_pairs_hook=unique)
+
+
+def physical(path, kind, optional=False):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if optional:
+            return None
+        raise
+    require(kind(info.st_mode) and not getattr(info, 'st_file_attributes', 0)
+            & stat.FILE_ATTRIBUTE_REPARSE_POINT, 'unexpected file type: ' + path.name)
+    return info
+
+
+def read_regular(path, limit=1024 * 1024):
+    physical(path, stat.S_ISREG)
+    with path.open('rb') as stream:
+        raw = stream.read(limit + 1)
+    require(len(raw) <= limit, 'file too large: ' + path.name)
+    return raw
+
+
+@contextmanager
+def exclusive(path):
+    physical(path, stat.S_ISREG, optional=True)
+    with path.open('a+b') as stream:
+        # Windows permits locking one byte beyond EOF. The persistent file is
+        # only a lock rendezvous; its presence never denotes an active process.
+        stream.seek(0)
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise Retryable('another batch listener owns the repository or report directory') from None
+        yield
+
+
+def atomic_json(target, value, replace):
+    scratch = tempfile.NamedTemporaryFile(dir=target.parent, prefix='.batch-write-', delete=False)
+    path = Path(scratch.name)
+    try:
+        with scratch:
+            scratch.write(wire(value))
+            scratch.flush()
+            os.fsync(scratch.fileno())
+        if replace:
+            os.replace(path, target)
+        elif os.name == 'nt':
+            os.rename(path, target)
+        else:
+            os.link(path, target)
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def git(root, *args, data=None, conflict=False, binary=False, deadline=None):
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_')}
     env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1', GIT_ATTR_NOSYSTEM='1',
                GIT_TERMINAL_PROMPT='0', GIT_ALLOW_PROTOCOL='file', GIT_NO_REPLACE_OBJECTS='1',
@@ -30,7 +114,7 @@ def git(root, *args, data=None, conflict=False, binary=False):
     proc = subprocess.run(['git', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false',
                            '-c', 'core.autocrlf=false', '-c', 'user.name=Integration',
                            '-c', 'user.email=fixture@example.invalid', *args], input=data, cwd=root,
-                          capture_output=True, env=env, timeout=120)
+                          capture_output=True, env=env, timeout=remaining(120, deadline))
     if conflict and proc.returncode == 1:
         return None
     require(proc.returncode == 0, 'Git precondition failed: '+args[0])
@@ -38,7 +122,8 @@ def git(root, *args, data=None, conflict=False, binary=False):
 
 
 def oid(value):
-    require(type(value) is str and re.fullmatch('(?:[0-9a-f]{40}|[0-9a-f]{64})',value), 'object ID')
+    require(type(value) is str and re.fullmatch('(?:[0-9a-f]{40}|[0-9a-f]{64})',value)
+            and any(c != '0' for c in value), 'object ID')
     return value
 
 
@@ -60,75 +145,174 @@ def provision(source, destination, base, jobs):
     return repo
 
 
-def probe(repo, base, changes, ids, checker, suite, timeout):
+def probe(repo, base, changes, ids, checker, suite, timeout, deadline=None):
     """Assemble a prospective merge without touching any developer working tree."""
     current = base
     for pr in ids:
         head = changes[pr]
-        tree = git(repo,'merge-tree','--write-tree',current,head,conflict=True)
+        tree = git(repo,'merge-tree','--write-tree',current,head,conflict=True,deadline=deadline)
         if tree is None:
             return dict(prs=ids, commit=None, merge=False, test=None,
                         proof=sha((current+' '+head+' conflict').encode()))
         current = oid(git(repo,'commit-tree',oid(tree),'-p',current,'-p',head,
-                          data=f'Integrate local PR {pr}\n'.encode()))
+                          data=f'Integrate local PR {pr}\n'.encode(),deadline=deadline))
     require(sha(checker.read_bytes())==suite, 'changed suite')
     with tempfile.TemporaryDirectory(prefix='integration-test-') as tmp:
         work = Path(tmp).resolve()/'snapshot'
-        git(repo,'worktree','add','--detach',str(work),current)
         try:
+            git(repo,'worktree','add','--detach',str(work),current,deadline=deadline)
             # Only a locally reviewed, pinned checker can choose the test commands.
             child = subprocess.run([sys.executable,'-I','-B',str(checker)],cwd=work,
                                    env={k:v for k,v in os.environ.items() if k.upper() in
                                         {'PATH','SYSTEMROOT','WINDIR','COMSPEC','TEMP','TMP','PATHEXT',
                                          'PROGRAMFILES','PROGRAMFILES(X86)','PROGRAMDATA','USERPROFILE','HOME','LOCALAPPDATA','APPDATA',
                                          'CARGO_HOME','RUSTUP_HOME','NODE_PATH'}},
-                                   stdin=subprocess.DEVNULL, capture_output=True,timeout=timeout)
-            require(child.returncode in (0,10),'test environment unavailable')
-            require(git(work,'rev-parse','HEAD')==current and not git(work,'status','--porcelain'),
+                                   stdin=subprocess.DEVNULL, capture_output=True,timeout=remaining(timeout, deadline))
+            if child.returncode not in (0, 10):
+                raise Retryable('test environment unavailable')
+            require(git(work,'rev-parse','HEAD',deadline=deadline)==current
+                    and not git(work,'status','--porcelain',deadline=deadline),
                     'test changed the tested checkout')
             require(sha(checker.read_bytes())==suite,'checker changed')
             proof=sha(current.encode()+suite.encode()+bytes([child.returncode])+child.stdout+b'\0'+child.stderr)
             return dict(prs=ids,commit=current,merge=True,test=child.returncode==0,proof=proof)
         finally:
-            git(repo,'worktree','remove','--force',str(work))
+            if work.is_dir():
+                git(repo,'worktree','remove','--force',str(work),deadline=time.monotonic()+10)
 
 
-def integrate(bin_path, repo, batch, checker, timeout=240, suite=None):
-    """Only for trusted local revisions. The controller never executes manifest text."""
+def normalized_batch(batch):
+    def positive(n):
+        return type(n) is int and 0 < n < 2**64
+    require(type(batch) is dict and set(batch) == {'base', 'changes'}, 'batch shape')
+    base = oid(batch['base'])
+    changes = batch['changes']
+    require(type(changes) is list and 0 < len(changes) <= 16, 'invalid count')
+    seen, heads, rows = set(), set(), []
+    for row in changes:
+        require(type(row) is dict and {'pr', 'jobs', 'head'} <= set(row) <= {'pr', 'jobs', 'head', 'needs'},
+                'change shape')
+        pr, jobs, head, needs = row['pr'], row['jobs'], oid(row['head']), row.get('needs', [])
+        require(positive(pr) and pr not in seen and head != base and head not in heads and len(head) == len(base)
+                and type(jobs) is list and jobs and all(map(positive, jobs)) and len(set(jobs)) == len(jobs)
+                and type(needs) is list and all(positive(n) and n in seen for n in needs)
+                and len(set(needs)) == len(needs), 'invalid local batch binding')
+        seen.add(pr)
+        heads.add(head)
+        rows.append(dict(pr=pr, jobs=jobs, head=head, needs=needs))
+    require(sum(len(row['jobs']) for row in rows) <= 16, 'invalid link count')
+    return dict(base=base, changes=rows)
+
+
+def batch_id(batch, suite):
+    # Match the field order used by Rust's Report::id.
+    return sha(wire([batch, suite]))
+
+
+def digest64(value):
+    return isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value) and value != '0' * 64
+
+
+def prepare(repo, batch, checker, suite, deadline=None):
     require(repo.is_dir() and repo.resolve()==repo and (repo/'.git').is_dir(), 'local repository required')
-    require(not git(repo,'remote'), 'use an offline copy')
-    require(0 < len(batch['changes']) <= 16, 'invalid count')
+    require(not git(repo,'remote',deadline=deadline), 'use an offline copy')
     checker=checker.resolve(strict=True)
     require(not checker.is_relative_to(repo) and checker.is_file(), 'checker must be external')
-    require(sha(checker.read_bytes())==suite, 'explicit suite pin required')
+    require(digest64(suite) and sha(checker.read_bytes())==suite, 'explicit suite pin required')
     base=oid(batch['base'])
     changes={c['pr']:oid(c['head']) for c in batch['changes']}
     for key in [base,*changes.values()]:
-        require(git(repo,'rev-parse','--verify',key+'^{commit}')==key, 'not a local commit')
+        require(git(repo,'rev-parse','--verify',key+'^{commit}',deadline=deadline)==key, 'not a local commit')
         if key!=base:
-            require(git(repo,'merge-base',base,key)==base,'head must include frozen base')
+            require(git(repo,'merge-base',base,key,deadline=deadline)==base,'head must include frozen base')
+    return checker, base, changes
+
+
+def observation(result):
+    require(type(result) is dict and set(result) == {'prs', 'commit', 'merge', 'test', 'proof'}
+            and type(result['prs']) is list and all(type(pr) is int for pr in result['prs'])
+            and digest64(result['proof']), 'invalid probe receipt')
+    merge, test = result['merge'], result['test']
+    if merge is True and type(test) is bool:
+        return dict(prs=result['prs'], outcome='passed' if test else 'regression',
+                    commit=oid(result['commit']), proof=result['proof'])
+    require(merge is False and test is None and result['commit'] is None, 'invalid probe outcome')
+    return dict(prs=result['prs'], outcome='conflict', commit=None, proof=result['proof'])
+
+
+def check_report(proof, batch, suite, observed):
+    require(type(proof) is dict and set(proof) == {'id', 'report'} and proof['id'] == batch_id(batch, suite),
+            'wrong batch receipt identity')
+    report = proof['report']
+    require(type(report) is dict and set(report) == {'batch','suite','attempts','diagnosis','passed','excluded','tip'}
+            and report['batch'] == batch and report['suite'] == suite and report['attempts'] == observed
+            and 2 <= len(observed) <= 128 and observed[0]['prs'] == [] and observed[0]['commit'] == batch['base']
+            and observed[0]['outcome'] == 'passed' and observed[-1]['outcome'] == 'passed'
+            and observed[-1]['commit'] == report['tip'] and observed[-1]['prs'] == report['passed'],
+            'report is not bound to local probe receipts')
+    ids = [row['pr'] for row in batch['changes']]
+    passed, excluded, diagnosis = (report[key] for key in ('passed', 'excluded', 'diagnosis'))
+    require(type(passed) is list and type(excluded) is list and all(type(pr) is int for pr in passed + excluded)
+            and sorted(passed + excluded) == sorted(ids) and passed == [pr for pr in ids if pr in passed]
+            and type(diagnosis) is list and bool(diagnosis) == bool(excluded)
+            and all(type(group) is list and group and all(type(pr) is int and pr in excluded for pr in group)
+                    for group in diagnosis), 'invalid batch result partition')
+    return oid(report['tip'])
+
+
+def exchange(worker, message, timeout):
+    results = Queue(maxsize=1)
+
+    def transfer():
+        try:
+            worker.stdin.write(json.dumps(message)+'\n')
+            worker.stdin.flush()
+            results.put((worker.stdout.readline(65537), None))
+        except (OSError, UnicodeError, ValueError) as exc:
+            results.put((None, exc))
+
+    Thread(target=transfer, daemon=True).start()
+    try:
+        line, error = results.get(timeout=timeout)
+    except Empty:
+        raise Retryable('engine response deadline elapsed') from None
+    if error is not None:
+        raise error
+    require(line and len(line) <= 65536 and line.endswith('\n'), 'engine closed or returned invalid response')
+    return read_json(line)
+
+
+def integrate(bin_path, repo, batch, checker, timeout=240, suite=None, checkpoint=None, deadline=None):
+    """Only for trusted local revisions. The controller never executes manifest text."""
+    batch = normalized_batch(batch)
+    checker, base, changes = prepare(repo, batch, checker, suite, deadline)
+    observed = []
+    remaining(timeout, deadline)
     with subprocess.Popen([bin_path.resolve(strict=True)], text=True, encoding='utf8',
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as worker:
         try:
             message=dict(version=1, suite=suite, batch=batch)
             for _ in range(129):
-                worker.stdin.write(json.dumps(message)+'\n')
-                worker.stdin.flush()
-                line=worker.stdout.readline()
-                require(line, 'integration blocked, inspect the runner error')
-                reply=json.loads(line)
+                reply = exchange(worker, message, remaining(timeout, deadline))
+                require(type(reply) is dict, 'invalid engine response')
                 if 'report' in reply:
-                    require(worker.wait(timeout=10)==0,'invalid result')
+                    require(worker.wait(timeout=remaining(10, deadline))==0,'invalid result')
                     # A private ref keeps the candidate reachable. Never update a developer branch.
+                    tip=check_report(reply, batch, suite, observed)
                     target='refs/workflow/candidates/'+reply['id']
-                    tip=oid(reply['report']['tip'])
-                    known=git(repo,'for-each-ref','--format=%(objectname)',target)
+                    known=git(repo,'for-each-ref','--format=%(objectname)',target,deadline=deadline)
                     if not known:
-                        git(repo,'update-ref',target,tip,'0'*len(tip))
+                        git(repo,'update-ref',target,tip,'0'*len(tip),deadline=deadline)
                     else:
                         require(known==tip,'unstable candidate')
                     return reply
-                message=probe(repo,base,changes,reply['probe'],checker,suite,timeout)
+                ids = reply['probe']
+                require(set(reply) == {'probe'} and type(ids) is list and all(type(pr) is int and pr in changes for pr in ids)
+                        and ids == [pr for pr in changes if pr in ids], 'invalid probe request')
+                def run():
+                    return probe(repo,base,changes,ids,checker,suite,timeout,deadline)
+                message = run() if checkpoint is None else checkpoint(len(observed), ids, run)
+                observed.append(observation(message))
             raise RuntimeError('probe limit')
         finally:
             if worker.poll() is None:
@@ -155,7 +339,39 @@ def revise(repo, report, pr, destination):
     return git(destination,'status','--porcelain')
 
 
-def publish(home, root, proof):
+UNPUBLISHED = object()
+PUBLICATION_PENDING = {'pending': True}
+
+
+def valid_issue(issue, report):
+    return (type(issue) is int and 0 < issue < 2**64) if report['diagnosis'] else issue is None
+
+
+def pending_publication(marker):
+    return type(marker) is dict and set(marker) == {'pending'} and marker['pending'] is True
+
+
+def prior_publication(state, proof, expected_issue):
+    reports = state['team']['integration']
+    require(type(reports) is list, 'invalid office integration status')
+    matches = [row for row in reports if type(row) is dict and row.get('id') == proof['id']]
+    require(len(matches) <= 1, 'ambiguous office integration record')
+    if not matches:
+        require(expected_issue is UNPUBLISHED, 'original office receipt missing; reconcile before any resubmission')
+        return None
+    report = proof['report']
+    row = matches[0]
+    fields = ('batch', 'suite', 'passed', 'excluded', 'diagnosis', 'tip')
+    require(all(field in row and row[field] == report[field] for field in fields)
+            and row.get('probes') == len(report['attempts'])
+            and row.get('failures') == [attempt for attempt in report['attempts'] if attempt['outcome'] != 'passed']
+            and 'issue' in row and valid_issue(row['issue'], report), 'office receipt conflicts with original report')
+    if expected_issue is not UNPUBLISHED and not pending_publication(expected_issue):
+        require(row['issue'] == expected_issue, 'office issue changed; reconcile original receipt')
+    return row
+
+
+def publish(home, root, proof, *, expected_issue=UNPUBLISHED, before_send=None, deadline=None):
     """Explicit local opt-in. No credential enters the test runner, arguments or evidence."""
     cfg=json.loads((home/'config.json').read_text(encoding='utf8'))
     require(root.resolve()==Path(cfg['root']).resolve() and cfg['mode'] in ('pilot','selfhost'), 'office mismatch')
@@ -163,7 +379,7 @@ def publish(home, root, proof):
              'Content-Type':'application/json'}
 
     def call(endpoint, body=None):
-        con=http.client.HTTPConnection('127.0.0.1', cfg['port'],timeout=30)
+        con=http.client.HTTPConnection('127.0.0.1', cfg['port'],timeout=remaining(30, deadline))
         try:
             con.request('GET' if body is None else 'POST','/api/'+endpoint,
                         None if body is None else json.dumps(body,separators=(',',':')).encode(),headers)
@@ -176,40 +392,166 @@ def publish(home, root, proof):
     state=call('status')
     require(Path(state['root']).resolve()==root.resolve() and state['mode']==cfg['mode']
             and 'integration' in state['team'],'office binding changed')
+    existing = prior_publication(state, proof, expected_issue)
+    if expected_issue is not UNPUBLISHED:
+        return {'issue': existing['issue']}
     headers['X-Workflow-Token']=state['token']
     body=dict(op='record', reason='已复核来源的本地专用批次，按固定套件自动回传',id=proof['id'],report=proof['report'])
-    return call('team',dict(area='integration',expected=state['team']['version'],
+    if before_send is not None:
+        remaining(30, deadline)
+        before_send()
+    result = call('team',dict(area='integration',expected=state['team']['version'],
                             request=str(uuid.uuid4()),body=body))['result']
+    require(type(result) is dict and 'issue' in result and valid_issue(result['issue'], proof['report']),
+            'office acknowledgment missing or invalid')
+    return result
 
 
-def process(args, manifest):
-    raw=manifest.read_bytes()
-    require(len(raw)<65536, 'batch too large')
-    batch=json.loads(raw)
-    # A bound delivery must start from a local commit of the declared project.
+def process(args, manifest, *, deadline=None):
+    remaining(args.timeout, deadline)
+    raw = read_regular(manifest, 65535)
+    batch = normalized_batch(read_json(raw))
+    source_repo = args.repo.resolve(strict=True)
+    git_dir = physical(source_repo / '.git', stat.S_ISDIR)
+    physical(args.out, stat.S_ISDIR)
+    out = args.out.resolve(strict=True)
+    suite = args.pin
+    receipt_id = batch_id(batch, suite)
     if args.office:
-        require(args.project and git(args.project,'rev-parse','--verify',oid(batch['base'])+'^{commit}')
-                ==batch['base'],'wrong source')
-    proof=integrate(args.engine, args.repo.resolve(),batch,args.checker,args.timeout,args.pin)
-    target=args.out/(proof['id']+'.json')
-    if not target.exists():
-        with target.open('x',encoding='utf8') as f:
-            json.dump(proof,f,separators=(',',':'))
-    else:
-        prior=json.loads(target.read_bytes())
-        for k in ['id','report']:
-            require(k in prior, 'incomplete report')
-        # Logs can contain durations. Never replace earlier observations for the same batch.
-        def key(p):
-            return (p['id'],{k:v for k,v in p['report'].items() if k!='attempts'},
-                    [(a['prs'],a['commit'],a['outcome']) for a in p['report']['attempts']])
-        require(key(prior)==key(proof),'result drift, inspect original')
-        proof=prior
-    if args.office:
-        result=publish(args.office,args.project,proof)
-        print('office issue',result.get('issue'))
+        require(args.project and git(args.project, 'rev-parse', '--verify', batch['base']+'^{commit}',deadline=deadline)
+                == batch['base'], 'wrong source')
+    with exclusive(source_repo / '.git' / 'workflow-batch.lock'), exclusive(out / '.workflow-batch.lock'):
+        checker, _, _ = prepare(source_repo, batch, args.checker, suite, deadline)
+        engine = args.engine.resolve(strict=True)
+        physical(engine, stat.S_ISREG)
+        with engine.open('rb') as stream:
+            engine_sha = hashlib.file_digest(stream, 'sha256').hexdigest()
+        origin = dict(repo=str(source_repo), git=[git_dir.st_dev, git_dir.st_ino], engine=engine_sha, suite=suite)
+        receipts = out / '.workflow-batch'
+        receipts.mkdir(exist_ok=True)
+        physical(receipts, stat.S_ISDIR)
+        cursor = receipts / (receipt_id+'.json')
+        target = out / (receipt_id+'.json')
+        cursor_exists = physical(cursor, stat.S_ISREG, optional=True) is not None
+        if cursor_exists:
+            record = read_json(read_regular(cursor))
+            require(type(record) is dict and set(record) == {'version','origin','manifest_sha256','batch',
+                    'probes','completed','publications'} and record['version'] == 1 and record['origin'] == origin
+                    and digest64(record['manifest_sha256']) and record['batch'] == batch
+                    and type(record['probes']) is list and len(record['probes']) <= 128
+                    and type(record['publications']) is dict, 'receipt source or format changed; retain original')
+        else:
+            record = dict(version=1, origin=origin, manifest_sha256=sha(raw), batch=batch,
+                          probes=[], completed=None, publications={})
+        completed = record['completed']
+        target_exists = physical(target, stat.S_ISREG, optional=True) is not None
+        ref = 'refs/workflow/candidates/'+receipt_id
+        if completed is None:
+            require(not target_exists, 'existing report has no verified local receipt; retain original')
+            known_candidate = git(source_repo, 'for-each-ref', '--format=%(objectname)',ref,deadline=deadline)
+            if not cursor_exists:
+                require(not known_candidate,
+                        'candidate survives without local receipt; reconcile original before running probes')
+                atomic_json(cursor, record, replace=False)
+
+            def checkpoint(index, ids, run):
+                probes = record['probes']
+                if index < len(probes):
+                    stored = probes[index]
+                    require(type(stored) is dict and set(stored) == {'sha256', 'result'}
+                            and sha(wire(stored['result'])) == stored['sha256'], 'stored probe receipt changed')
+                    result = stored['result']
+                    row = observation(result)
+                    require(row['prs'] == ids, 'stored probes no longer match runner order')
+                    if row['commit'] is not None:
+                        require(git(source_repo, 'rev-parse', '--verify', row['commit']+'^{commit}',deadline=deadline)
+                                == row['commit'], 'stored probe candidate is missing')
+                    return result
+                require(index == len(probes) < 128, 'invalid probe cursor')
+                require(not known_candidate, 'candidate survives but its probe receipt is incomplete; reconcile original')
+                result = run()
+                require(observation(result)['prs'] == ids, 'probe result order changed')
+                probes.append(dict(sha256=sha(wire(result)), result=result))
+                atomic_json(cursor, record, replace=True)
+                return result
+
+            proof = integrate(engine, source_repo, batch, checker, args.timeout, suite, checkpoint, deadline)
+            require(len(proof['report']['attempts']) == len(record['probes']), 'runner stopped before prior probes')
+            completed = dict(sha256=sha(wire(proof)), proof=proof)
+            record['completed'] = completed
+            atomic_json(cursor, record, replace=True)
+        else:
+            require(type(completed) is dict and set(completed) == {'sha256', 'proof'}, 'invalid completed receipt')
+            proof = completed['proof']
+        require(sha(wire(proof)) == completed['sha256'], 'completed report digest changed')
+        observed = []
+        for item in record['probes']:
+            require(type(item) is dict and set(item) == {'sha256','result'} and sha(wire(item['result'])) == item['sha256'],
+                    'stored probe receipt changed')
+            observed.append(observation(item['result']))
+        tip = check_report(proof, batch, suite, observed)
+        require(git(source_repo, 'rev-parse', '--verify', ref+'^{commit}',deadline=deadline) == tip,
+                'original candidate changed')
+        recorded = record['publications']
+        require(all(digest64(key) and (pending_publication(issue) or valid_issue(issue, proof['report']))
+                    for key, issue in recorded.items()),
+                'invalid saved office receipt')
+        if target_exists:
+            require(sha(read_regular(target)) == completed['sha256'], 'exported report conflicts with receipt')
+        else:
+            atomic_json(target, proof, replace=False)
+        if args.office:
+            destination = sha(wire([str(args.office.resolve()), str(args.project.resolve())]))
+            expected_issue = recorded.get(destination, UNPUBLISHED)
+            def mark_sending():
+                recorded[destination] = PUBLICATION_PENDING
+                atomic_json(cursor, record, replace=True)
+            result = publish(args.office,args.project,proof,expected_issue=expected_issue,
+                             before_send=mark_sending,deadline=deadline)
+            require(type(result) is dict and 'issue' in result and valid_issue(result['issue'], proof['report']),
+                    'office acknowledgment missing or invalid')
+            if expected_issue is UNPUBLISHED or pending_publication(expected_issue):
+                recorded[destination] = result['issue']
+                atomic_json(cursor, record, replace=True)
+            else:
+                require(result['issue'] == expected_issue, 'office issue changed; reconcile original receipt')
+            print('office issue', recorded[destination])
     print('report',proof['id'], 'passed',proof['report']['passed'],'held',proof['report']['excluded'],flush=True)
     return proof
+
+
+def watch(args):
+    require(0 < args.seconds <= 86400 and args.input.is_dir() and args.out.resolve() != args.input.resolve(),
+            'separate trusted inbox and bounded window required')
+    end = time.monotonic() + args.seconds
+    states = {}
+    while time.monotonic() < end:
+        for path in sorted(args.input.glob('*.json')):
+            if time.monotonic() >= end:
+                break
+            stamp = None
+            prior = states.get(path)
+            try:
+                info = path.lstat()
+                stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+                if prior is not None and stamp == prior[0] and time.monotonic() < prior[3]:
+                    continue
+                physical(path, stat.S_ISREG)
+                excluded = process(args, path, deadline=end)['report']['excluded']
+                states[path] = (stamp, 'held' if excluded else 'done', 0, float('inf'))
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError,
+                    subprocess.SubprocessError, http.client.HTTPException) as exc:
+                same = prior is not None and stamp == prior[0] and prior[1] == 'blocked'
+                attempt = prior[2] + 1 if same else 1
+                retry = isinstance(exc, (Retryable, OSError, subprocess.TimeoutExpired, http.client.HTTPException)) \
+                    and not isinstance(exc, PermissionError)
+                if not same:
+                    reason = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else type(exc).__name__
+                    print('blocked', json.dumps(path.name), reason, flush=True)
+                next_at = time.monotonic() + min(30, 2**min(attempt - 1, 5)) if retry else float('inf')
+                states[path] = (stamp, 'blocked', attempt, next_at)
+        time.sleep(min(1, max(0, end - time.monotonic())))
+    return any(value[1] != 'done' for value in states.values())
 
 
 def main():
@@ -251,24 +593,7 @@ def main():
             if process(args,args.input)['report']['excluded']:
                 raise SystemExit(10)
             return
-        require(0<args.seconds<=86400 and args.input.is_dir() and args.out.resolve()!=args.input.resolve(),
-                'separate trusted inbox and bounded window required')
-        end=time.monotonic()+args.seconds
-        seen=set()
-        failed=False
-        while time.monotonic()<end:
-            for f in sorted(args.input.glob('*.json')):
-                if f in seen:
-                    continue
-                require(f.is_file() and not f.is_symlink(),'only atomically deposited files')
-                seen.add(f)
-                try:
-                    failed=bool(process(args,f)['report']['excluded']) or failed
-                except (OSError,ValueError,RuntimeError,KeyError,TypeError,subprocess.SubprocessError):
-                    print('blocked',f.name,flush=True)
-                    failed=True
-            time.sleep(1)
-        if failed:
+        if watch(args):
             raise SystemExit(10)
 
 

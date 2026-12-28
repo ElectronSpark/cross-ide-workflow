@@ -1,0 +1,124 @@
+"""Verify lost batch acknowledgments on a new local Pilot with real Git and Rust."""
+import argparse
+import http.client
+import json
+from pathlib import Path
+import shutil
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
+
+
+HERE = Path(__file__).resolve().parent
+SUPPORT = next(parent / 'checks' for parent in HERE.parents if (parent / 'checks' / 's4_web.py').is_file())
+sys.path[:0] = [str(HERE), str(SUPPORT)]
+import batch_git as runner
+from s4_web import trial
+
+
+def commit(tree, value):
+    (tree / 'value.txt').write_text(str(value)+'\n', encoding='ascii')
+    runner.git(tree, 'add', '--', 'value.txt')
+    runner.git(tree, 'commit', '-qm', 'synthetic value')
+    return runner.git(tree, 'rev-parse', 'HEAD')
+
+
+def verify(exe):
+    engine = exe.with_name('workflow-batch'+exe.suffix).resolve(strict=True)
+    connection = http.client.HTTPConnection
+    calls = []
+    dropped = []
+
+    class LoseOneAcknowledgment(connection):
+        def request(self, method, url, *args, **kwargs):
+            self.operation = method, url
+            calls.append(self.operation)
+            return super().request(method, url, *args, **kwargs)
+
+        def getresponse(self):
+            response = super().getresponse()
+            if self.operation == ('POST', '/api/team') and not dropped:
+                result = json.load(response)
+                assert response.status == 200 and type(result['result']['issue']) is int
+                dropped.append(result['result']['issue'])
+                raise http.client.IncompleteRead(b'')
+            return response
+
+    with trial(exe) as pilot:
+        root = pilot.work / 'source'
+        runner.git(root, 'init', '-q', '-b', 'main')
+        base = commit(root, 1)
+        lab = pilot.work / 'batch'
+        repo = runner.provision(root, lab, base, [1])
+        head = commit(lab / '1', 2)
+        manifest = pilot.work / 'candidate.json'
+        manifest.write_bytes(runner.wire({'base':base,'changes':[{'pr':7,'jobs':[1],'head':head}]}))
+        count = pilot.work / 'checker-count'
+        checker = pilot.work / 'checker.py'
+        checker.write_text(
+            'from pathlib import Path\n'
+            f'with Path({str(count)!r}).open("a") as tally: tally.write("checked\\n")\n'
+            'raise SystemExit(10 if Path("value.txt").read_text().strip()=="2" else 0)\n', encoding='utf8')
+        out = pilot.work / 'reports'
+        out.mkdir()
+        args = SimpleNamespace(repo=repo, engine=engine, checker=checker, out=out, timeout=30,
+                               pin=runner.sha(checker.read_bytes()), office=pilot.path, project=root)
+        pilot.action('new', title='Synthetic batch ticket', detail='Isolated integration exercise')
+        pilot.action('pause')
+        assert len(pilot.status()['items']) == 1 and not pilot.status()['team']['integration']
+        pilot.kill()
+        before = pilot.work / 'before-report'
+        shutil.copytree(pilot.path, before)
+        pilot.start()
+
+        with patch.object(runner.http.client, 'HTTPConnection', LoseOneAcknowledgment):
+            try:
+                runner.process(args, manifest)
+            except http.client.IncompleteRead:
+                assert len(dropped) == 1
+            else:
+                raise AssertionError('real successful POST response was not dropped')
+            report_path, = out.glob('*.json')
+            packet = json.loads(report_path.read_bytes())
+            assert packet['report']['excluded'] == [7]
+            probe_count = len(count.read_text(encoding='ascii').splitlines())
+            assert probe_count == len(packet['report']['attempts']) >= 3
+            before_restart = pilot.status()
+            assert len(before_restart['items']) == 2
+            row, = before_restart['team']['integration']
+            assert (row['id'], row['issue']) == (packet['id'], dropped[0])
+
+            pilot.kill()
+            pilot.start()
+            assert runner.process(args, manifest) == packet
+            replay = pilot.status()
+            row, = replay['team']['integration']
+            assert (row['id'], row['issue']) == (packet['id'], dropped[0]) and len(replay['items']) == 2
+            assert len(count.read_text(encoding='ascii').splitlines()) == probe_count
+            assert calls == [('GET', '/api/status'), ('POST', '/api/team'), ('GET', '/api/status')]
+
+            pilot.kill()
+            pilot.path.rename(pilot.work / 'after-report')
+            before.rename(pilot.path)
+            pilot.start()
+            try:
+                runner.process(args, manifest)
+            except ValueError as exc:
+                assert 'original office receipt missing' in str(exc)
+            else:
+                raise AssertionError('pre-publication Pilot falsely claimed the original receipt')
+            restored = pilot.status()
+            assert not restored['team']['integration'] and len(restored['items']) == 1
+            assert len(count.read_text(encoding='ascii').splitlines()) == probe_count
+            assert calls[-1] == ('GET', '/api/status') and len(calls) == 4
+        assert not list((pilot.path / 'runs').iterdir())
+        print('PASS real Pilot, lost successful POST, one fault, restart reconciliation and stale snapshot refusal')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('exe', type=Path)
+    args = parser.parse_args()
+    if not __debug__:
+        raise SystemExit('Run with assertions enabled')
+    verify(args.exe.resolve(strict=True))

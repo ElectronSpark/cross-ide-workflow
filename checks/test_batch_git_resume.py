@@ -1,0 +1,292 @@
+"""Offline Git worktrees and synthetic protocol; no host, remote or provider."""
+import hashlib
+import http.client
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import batch_git as runner
+
+
+ENGINE = '''
+import hashlib, json, sys
+start = json.loads(input())
+batch, suite = start['batch'], start['suite']
+ids = [row['pr'] for row in batch['changes']]
+attempts = []
+def probe(subset):
+    print(json.dumps({'probe': subset}), flush=True)
+    raw = json.loads(input())
+    outcome = 'passed' if raw['test'] else 'regression'
+    attempts.append(dict(prs=subset, outcome=outcome, commit=raw['commit'], proof=raw['proof']))
+    return raw
+probe([])
+confirmed = probe(ids)
+failed = not confirmed['test']
+if failed:
+    probe(ids)
+    confirmed = probe([])
+encoded = json.dumps([batch, suite], separators=(',', ':')).encode()
+report = dict(batch=batch, suite=suite, attempts=attempts, diagnosis=[ids] if failed else [],
+              passed=[] if failed else ids, excluded=ids if failed else [], tip=confirmed['commit'])
+print(json.dumps(dict(id=hashlib.sha256(encoded).hexdigest(), report=report)), flush=True)
+'''
+
+
+class ResumeTest(unittest.TestCase):
+    def setUp(self):
+        self.local = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.repo = self.local / 'repo'
+        self.repo.mkdir()
+        runner.git(self.repo, 'init')
+        (self.repo / 'module.txt').write_text('before\n', encoding='utf8')
+        runner.git(self.repo, 'add', '--', 'module.txt')
+        runner.git(self.repo, 'commit', '-m', 'base')
+        base = runner.git(self.repo, 'rev-parse', 'HEAD')
+        (self.repo / 'module.txt').write_text('after\n', encoding='utf8')
+        runner.git(self.repo, 'commit', '-am', 'candidate')
+        head = runner.git(self.repo, 'rev-parse', 'HEAD')
+        self.batch = dict(base=base, changes=[dict(pr=7, jobs=[11], head=head)])
+        self.inbox = self.local / 'inbox'
+        self.out = self.local / 'reports'
+        self.inbox.mkdir()
+        self.out.mkdir()
+        self.counter = self.local / 'checker-count.txt'
+        self.once = self.local / 'fail-next-candidate'
+        self.checker = self.local / 'checker.py'
+        self.checker.write_text(
+            'from pathlib import Path\n'
+            f'counter=Path({str(self.counter)!r})\n'
+            f'once=Path({str(self.once)!r})\n'
+            'with counter.open("a") as f: f.write("checked\\n")\n'
+            'if once.exists() and Path("module.txt").read_text().strip()=="after":\n'
+            '    once.unlink()\n'
+            '    raise SystemExit(11)\n', encoding='utf8')
+        installed = os.environ.get('WORKFLOW_BATCH_TEST_ENGINE')
+        self.engine = Path(installed).resolve(strict=True) if installed else self.local / 'engine.py'
+        if not installed:
+            self.engine.write_text(ENGINE, encoding='utf8')
+        manifest = self.inbox / 'batch.json'
+        manifest.write_text(json.dumps(self.batch, indent=2), encoding='utf8')
+        self.args = SimpleNamespace(repo=self.repo, engine=self.engine, checker=self.checker,
+                                    input=manifest, out=self.out, pin=runner.sha(self.checker.read_bytes()),
+                                    timeout=10, office=None, project=None, seconds=4)
+        self.engines = 0
+        real = subprocess.Popen
+
+        def offline_engine(command, *args, **kwargs):
+            if list(command) == [self.engine]:
+                self.engines += 1
+                if self.engine.suffix == '.py':
+                    command = [sys.executable, '-I', '-B', str(self.engine)]
+            return real(command, *args, **kwargs)
+
+        self.enterContext(patch.object(runner.subprocess, 'Popen', side_effect=offline_engine))
+
+    def count(self):
+        return len(self.counter.read_text().splitlines()) if self.counter.exists() else 0
+
+    def run_batch(self, manifest=None):
+        return runner.process(self.args, manifest or self.args.input)
+
+    def test_restart_and_missing_export_reuse_verified_report(self):
+        proof = self.run_batch()
+        target = self.out / (proof['id']+'.json')
+        self.assertEqual(runner.git(self.repo, 'rev-parse', 'refs/workflow/candidates/'+proof['id']),
+                         proof['report']['tip'])
+        self.assertEqual(self.count(), 2)
+        self.assertEqual(self.engines, 1)
+        target.unlink()
+        another = self.inbox / 'same-content.json'
+        another.write_text(json.dumps(self.batch), encoding='utf8')
+        self.assertEqual(self.run_batch(another), proof)
+        self.assertEqual(self.count(), 2)
+        self.assertEqual(self.engines, 1)
+        self.assertEqual(json.loads(target.read_bytes()), proof)
+
+    def test_transient_probe_failure_resumes_with_original_green_baseline(self):
+        self.once.touch()
+        with self.assertRaisesRegex(runner.Retryable, 'test environment unavailable'):
+            self.run_batch()
+        self.assertEqual(self.count(), 2)
+        self.assertFalse(list(self.out.glob('*.json')))
+        self.assertEqual(self.run_batch()['report']['passed'], [7])
+        self.assertEqual(self.count(), 3)
+        self.assertEqual(self.engines, 2)
+
+    def test_confirmed_exclusion_keeps_the_original_failed_and_passing_probes(self):
+        text = self.checker.read_text(encoding='utf8')
+        self.checker.write_text(text + 'if Path("module.txt").read_text().strip()=="after":\n'
+                                '    raise SystemExit(10)\n', encoding='utf8')
+        self.args.pin = runner.sha(self.checker.read_bytes())
+        first = self.run_batch()
+        self.assertEqual(first['report']['excluded'], [7])
+        count = self.count()
+        self.assertGreater(count, 2)
+        self.assertEqual(self.run_batch(), first)
+        self.assertEqual(self.count(), count)
+
+    def test_forged_export_or_receipt_never_starts_another_probe(self):
+        ident = runner.batch_id(runner.normalized_batch(self.batch), self.args.pin)
+        target = self.out / (ident+'.json')
+        target.write_text('{"forged":true}', encoding='utf8')
+        with self.assertRaisesRegex(ValueError, 'no verified local receipt'):
+            self.run_batch()
+        self.assertEqual(self.count(), 0)
+        target.unlink()
+        self.run_batch()
+        original = target.read_bytes()
+        target.write_bytes(original+b'\n')
+        with self.assertRaisesRegex(ValueError, 'conflicts with receipt'):
+            self.run_batch()
+        self.assertEqual(target.read_bytes(), original+b'\n')
+        target.write_bytes(original)
+        cursor = self.out / '.workflow-batch' / (ident+'.json')
+        damaged = json.loads(cursor.read_bytes())
+        damaged['probes'][0]['result']['proof'] = hashlib.sha256(b'substitution').hexdigest()
+        cursor.write_bytes(runner.wire(damaged))
+        with self.assertRaisesRegex(ValueError, 'stored probe receipt changed'):
+            self.run_batch()
+        self.assertEqual(self.count(), 2)
+
+    def test_source_lock_blocks_concurrent_work_before_probe(self):
+        with runner.exclusive(self.repo / '.git' / 'workflow-batch.lock'):
+            with self.assertRaisesRegex(runner.Retryable, 'another batch listener'):
+                self.run_batch()
+        self.assertEqual(self.count(), 0)
+        self.assertEqual(self.engines, 0)
+
+    def test_candidate_without_its_receipt_blocks_new_output_directory(self):
+        self.run_batch()
+        new_output = self.local / 'new-reports'
+        new_output.mkdir()
+        self.args.out = new_output
+        with self.assertRaisesRegex(ValueError, 'candidate survives without local receipt'):
+            self.run_batch()
+        self.assertEqual(self.count(), 2)
+        self.assertEqual(self.engines, 1)
+
+    def test_lost_office_reply_recovers_and_cold_restore_cannot_reuse_marker(self):
+        self.args.project = self.repo
+        self.args.office = self.local / 'synthetic-office'
+        self.args.office.mkdir()
+        (self.args.office / 'config.json').write_bytes(runner.wire({
+            'root': str(self.repo), 'port': 1, 'mode': 'pilot', 'access': 'synthetic-only',
+        }))
+        records = []
+        calls = []
+
+        class Connection:
+            def __init__(self, address, port, timeout):
+                self.request_data = None
+
+            def request(self, method, endpoint, body, headers):
+                self.request_data = method, endpoint, body
+                calls.append((method, endpoint))
+
+            def getresponse(self):
+                method, endpoint, body = self.request_data
+                if method == 'GET':
+                    value = {'root': str(self.repo), 'mode':'pilot', 'token':'synthetic-only',
+                             'team': {'version': len(records), 'integration': records}}
+                else:
+                    command = json.loads(body)['body']
+                    proof = command['report']
+                    if not records:
+                        row = {key: proof[key] for key in ('batch','suite','passed','excluded','diagnosis','tip')}
+                        row.update(id=command['id'], probes=len(proof['attempts']), failures=[], issue=None)
+                        records.append(row)
+                        raise http.client.IncompleteRead(b'')
+                    value = {'result': {'issue': None, 'unchanged': True}}
+                stream = io.BytesIO(runner.wire(value))
+                stream.status = 200
+                return stream
+
+            def close(self):
+                pass
+
+        Connection.repo = self.repo
+        with patch.object(runner.http.client, 'HTTPConnection', Connection):
+            with self.assertRaises(http.client.IncompleteRead):
+                self.run_batch()
+            observed = records.pop()
+            with self.assertRaisesRegex(ValueError, 'original office receipt missing'):
+                self.run_batch()
+            records.append(observed)
+            self.assertEqual(self.run_batch(), self.run_batch())
+            cursor = next((self.out / '.workflow-batch').glob('*.json'))
+            original = cursor.read_bytes()
+            manufactured = json.loads(original)
+            key = next(iter(manufactured['publications']))
+            manufactured['publications'][key] = 700
+            cursor.write_bytes(runner.wire(manufactured))
+            with self.assertRaisesRegex(ValueError, 'invalid saved office receipt'):
+                self.run_batch()
+            cursor.write_bytes(original)
+            records[0]['probes'] += 1
+            with self.assertRaisesRegex(ValueError, 'conflicts with original report'):
+                self.run_batch()
+            records.clear()
+            with self.assertRaisesRegex(ValueError, 'original office receipt missing'):
+                self.run_batch()
+        self.assertEqual([method for method, _ in calls], ['GET','POST','GET','GET','GET','GET','GET'])
+        self.assertEqual(self.count(), 2)
+        self.assertEqual(self.engines, 1)
+
+    def test_silent_engine_is_terminated_at_response_deadline(self):
+        self.engine = self.local / 'silent.py'
+        self.engine.write_text('import time\ntime.sleep(30)\n', encoding='utf8')
+        self.args.engine = self.engine
+        self.args.timeout = 0.2
+        start = time.monotonic()
+        with self.assertRaisesRegex(runner.Retryable, 'engine response deadline'):
+            self.run_batch()
+        self.assertLess(time.monotonic()-start, 5)
+        self.assertEqual(self.engines, 1)
+        self.assertEqual(self.count(), 0)
+
+    def test_checker_cannot_run_past_watch_deadline(self):
+        source = self.checker.read_text(encoding='utf8')
+        self.checker.write_text(source+'\nimport time\ntime.sleep(30)\n', encoding='utf8')
+        self.args.pin = runner.sha(self.checker.read_bytes())
+        self.args.timeout = 20
+        start = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            runner.process(self.args, self.args.input, deadline=start+4)
+        self.assertEqual(self.count(), 1)
+        self.assertLess(time.monotonic()-start, 8)
+
+    def test_bounded_watch_retries_without_marking_failed_input_done(self):
+        self.args.input = self.inbox
+        clock = [0.0]
+        def sleep(delay):
+            clock[0] += delay
+        with patch.object(runner.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(runner.time, 'sleep', side_effect=sleep), \
+                patch.object(runner, 'process', side_effect=[http.client.IncompleteRead(b''),
+                                                             {'report': {'excluded': []}}]) as run:
+            self.assertFalse(runner.watch(self.args))
+        self.assertEqual(run.call_count, 2)
+
+    def test_watch_does_not_retry_permanent_input_failure(self):
+        self.args.input = self.inbox
+        clock = [0.0]
+        def sleep(delay):
+            clock[0] += delay
+        with patch.object(runner.time, 'monotonic', side_effect=lambda: clock[0]), \
+                patch.object(runner.time, 'sleep', side_effect=sleep), \
+                patch.object(runner, 'process', side_effect=ValueError('invalid manifest')) as run:
+            self.assertTrue(runner.watch(self.args))
+        self.assertEqual(run.call_count, 1)
+
+
+if __name__ == '__main__':
+    unittest.main()
