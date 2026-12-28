@@ -994,7 +994,7 @@ pub(super) fn command(home: &Path, cfg: &Config, db: &SqliteLedger, bytes: &[u8]
             Err("请求编号已用于不同操作".into())
         };
     }
-    let mut design_error = None;
+    let mut acceptance_error = None;
     let result = db.transact(|tx| {
         let mut s = Office::get(tx)?;
         let mut reply = "ok";
@@ -1057,10 +1057,16 @@ pub(super) fn command(home: &Path, cfg: &Config, db: &SqliteLedger, bytes: &[u8]
                         && job.state == "acceptance"
                         && job.run == d.run
                         && job.attempt == d.attempt
-                        && let Err(reason) = super::escalation::plan::before_accept(tx, &s, job)?
                     {
-                        design_error = Some(reason);
-                        return Err(Error::Pending);
+                        if let Err(reason) = super::escalation::plan::before_accept(tx, &s, job)? {
+                            acceptance_error = Some(reason);
+                            return Err(Error::Pending);
+                        }
+                        if let Err(reason) = super::escalation::parent::before_accept(tx, &s, job)?
+                        {
+                            acceptance_error = Some(reason);
+                            return Err(Error::Pending);
+                        }
                     }
                 }
                 if matches!(d.op.as_str(), "accept" | "return") {
@@ -1109,7 +1115,7 @@ pub(super) fn command(home: &Path, cfg: &Config, db: &SqliteLedger, bytes: &[u8]
     result.map_err(|e| match e {
         Error::StaleVersion => "原单或版本已变化，请刷新核对".into(),
         Error::Pending => {
-            design_error.unwrap_or_else(|| "存在未决操作、无回件或当前状态不允许该动作".into())
+            acceptance_error.unwrap_or_else(|| "存在未决操作、无回件或当前状态不允许该动作".into())
         }
         _ => err(e),
     })

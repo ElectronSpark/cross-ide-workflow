@@ -1,5 +1,7 @@
 # KMOrchestrator（KanaMemoryOrchestrator）· 多代理与跨 IDE 协作框架第四版设计
 
+**[S7.13 复验与批次接续](s713.md)**　[分段计划](roadmap.md#s713) · [Rust 接口](rust-modules.md#s713) · [验收矩阵](acceptance.md#s713)。从父单运行回归和批次断线两处入手。先以 API 验证，正式版、控制台及原工单验收分别记录。
+
 **[S7.12 分级上报与模型分工](s712.md)**　[离线原型](index.html#s712) · [分段计划](roadmap.md#s712) · [Rust 边界](rust-modules.md#s712) · [验收矩阵](acceptance.md#s712)。规划由 Astra 负责设计、拆分、协调、复杂修复和独立审查，Sol 与 DeepSeek V4 Pro 承接普通制作。简单修订用 Sol，DeepSeek 仅限获批的单次制作。按原单留证和续办，本轮以本机 API 为操作入口，S7d 仍暂缓。
 
 [S7.11 模型资源与自动选择](s711.md) · [离线原型](index.html#s711) · [Rust 边界](rust-modules.md#s711) · [验收矩阵](acceptance.md#s711)。以角色和工作范围筛选模型，审批限定允许发往何处，调度器在预扣前作最后选择。

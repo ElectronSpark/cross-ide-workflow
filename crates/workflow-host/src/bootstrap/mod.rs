@@ -34,7 +34,7 @@ mod web;
 mod workflow;
 
 const PROJECT: &str = "workflow-35";
-const BUILD: &str = "5.43.1";
+const BUILD: &str = "5.44.0";
 const ORDER_FLOOR: &[u8] = b"1+order";
 // Resource layout 1 with a reader requirement. A 5.25 reader would silently
 // discard a seat withdrawal and could permit an obsolete decision to pass.
@@ -239,6 +239,12 @@ fn reader_features(tx: &dyn Tx, trust: bool, delivery: bool, stages: bool) -> Re
     }
     if tx.get("office", escalation::KEY)?.is_some() {
         features.push("escalation-v1");
+    }
+    if let Some(version) = tx.get("office", escalation::parent::KEY)? {
+        if version != b"1" || !features.contains(&"escalation-v1") {
+            return Err(Error::InvalidData);
+        }
+        features.push("parent-checks-v1");
     }
     Ok(if features.is_empty() {
         Value::Null

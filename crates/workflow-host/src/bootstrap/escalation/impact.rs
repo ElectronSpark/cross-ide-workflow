@@ -90,7 +90,7 @@ fn object_shape(body: &Value) -> bool {
         })
 }
 
-fn text_valid(text: &str) -> bool {
+pub(super) fn text_valid(text: &str) -> bool {
     let folded = text.to_ascii_lowercase();
     !text.trim().is_empty()
         && text.chars().count() <= 400
@@ -377,6 +377,19 @@ fn update_parent_assignment(parent: &mut Job, design: &Design) {
     ));
 }
 
+pub(super) fn blocked(tx: &dyn Tx, s: &Office, epoch: &str) -> Result<bool, Error> {
+    Ok(s.paused
+        || !s.issue.is_empty()
+        || s.native.order_locked(epoch)
+        || s.native.recorded_scope().is_some()
+        || s.items
+            .iter()
+            .any(|job| matches!(job.state.as_str(), "running" | "reviewing" | "uncertain"))
+        || logical_seat(tx, "office-codex")?
+            .is_some_and(|(_, state)| !matches!(state, Phase::Done | Phase::Cancelled))
+        || !validation::idle(tx)?)
+}
+
 pub(in crate::bootstrap) fn apply(
     tx: &mut dyn Tx,
     s: &mut Office,
@@ -450,17 +463,7 @@ fn apply_at(
     {
         return Ok(Err("原单检查点或待核条件已变化，请核对原号".into()));
     }
-    if s.paused
-        || !s.issue.is_empty()
-        || s.native.order_locked(epoch)
-        || s.native.recorded_scope().is_some()
-        || s.items
-            .iter()
-            .any(|job| matches!(job.state.as_str(), "running" | "reviewing" | "uncertain"))
-        || logical_seat(tx, "office-codex")?
-            .is_some_and(|(_, state)| !matches!(state, Phase::Done | Phase::Cancelled))
-        || !validation::idle(tx)?
-    {
+    if blocked(tx, s, epoch)? {
         return Ok(Err("请先解除停令、核清在途和未决并撤销剩余通道额度".into()));
     }
     let plan = case.plan.as_ref().ok_or(Error::InvalidData)?;
@@ -635,6 +638,10 @@ fn apply_at(
     record["parent_run"] = json!(parent.run);
     record["parent_attempt"] = json!(parent.attempt);
     response["digest"] = json!(plan.digest);
+    if updated.is_some() {
+        response["verify_sha256"] = json!(super::parent::verify_sha256(&record)?);
+        super::parent::mark(tx)?;
+    }
     let case = &mut book.cases[index];
     case.history.push(record);
     if updated.is_some() {

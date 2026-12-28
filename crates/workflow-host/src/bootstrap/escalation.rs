@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use workflow_application::escalation::Report;
 pub(super) mod decision;
 pub(super) mod impact;
+pub(super) mod parent;
 pub(super) mod plan;
 
 pub(super) const KEY: &str = "escalations_v1";
@@ -162,7 +163,13 @@ pub(super) fn model_context(tx: &dyn Tx, id: u64) -> Result<(bool, bool), Error>
         .max_by_key(|case| case.run)
         .filter(|case| case.state == "closed");
     let complex = latest
-        .and_then(|case| case.history.last().map(|event| (case, event)))
+        .and_then(|case| {
+            case.history
+                .iter()
+                .rev()
+                .find(|event| event["event"] != "check_parent")
+                .map(|event| (case, event))
+        })
         .is_some_and(|(case, event)| match event["event"].as_str() {
             Some("decision") => {
                 event["decision"] == "resume" && case.report.complexity == "complex"
@@ -196,6 +203,14 @@ pub(super) fn view(tx: &dyn Tx) -> Result<Value, Error> {
         redact_projection(&mut row["history"]);
         row["overdue"] = json!(case.pending() && time >= case.deadline);
         row["suggested_priority"] = json!(case.report.suggested_priority());
+        for (i, record) in case.history.iter().enumerate() {
+            if record["event"] == "check_parent" {
+                row["history"][i]["binding_sha256"] = json!(parent::binding(record)?);
+            }
+        }
+        if let Some(verification) = parent::projection(&case)? {
+            row["parent_verification"] = verification;
+        }
         rows.push(row);
     }
     Ok(json!({"version": book.version, "cases": rows}))

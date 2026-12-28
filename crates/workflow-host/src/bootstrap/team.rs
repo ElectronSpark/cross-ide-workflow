@@ -683,6 +683,7 @@ fn handle(
             cmd.body["op"].as_str(),
             Some("impact" | "check_parts" | "verify")
         );
+    let check_parent = cmd.area == "escalations" && cmd.body["op"] == "check_parent";
     if delivery {
         delivery::check_call(bytes)?;
     } else if cmd.area == "planning" {
@@ -721,7 +722,9 @@ fn handle(
     } else if cmd.area == "retrieval" {
         retrieval::check_call(bytes)?;
     } else if cmd.area == "escalations" {
-        if impact {
+        if check_parent {
+            escalation::parent::check_call(bytes)?;
+        } else if impact {
             escalation::impact::check_call(bytes)?;
         } else if decomposition {
             escalation::plan::check_call(bytes)?;
@@ -787,6 +790,9 @@ fn handle(
                     escalation::plan::apply(tx, &mut s, epoch, &cmd.body)?
                 }
                 "escalations" if impact => escalation::impact::apply(tx, &mut s, epoch, &cmd.body)?,
+                "escalations" if check_parent => {
+                    escalation::parent::apply(tx, &s, epoch, &cmd.body)?
+                }
                 "escalations" => escalation::decision::apply(tx, &mut s, epoch, &cmd.body)?,
                 "board" if delivery => delivery::apply(tx, &s, &cmd.body)?,
                 "board" if cmd.body["op"] == "close" => close(tx, &mut s, &cmd.body)?,

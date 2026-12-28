@@ -120,7 +120,144 @@ def check_child(card):
                 evidence='合成候选回读并核对签收后的模块产物')
 
 
-def complete(p):
+def set_parent_candidate(p, integration):
+    candidate = json.dumps(dict(producer=[], reader=[], integration=integration),
+                           separators=(',', ':'))
+    (p.work / 's712-report').write_text(json.dumps(candidate), encoding='ascii')
+    return candidate
+
+
+def check_parent_payload(p, card):
+    key, case = basis(p)
+    verification = case['parent_verification']
+    children = verification['children']
+    assert {child['module'] for child in children} == {'producer', 'reader'}
+    assert len(children) == 2
+    candidate = json.loads(card['candidate'])
+    assert set(candidate) == {'producer', 'reader', 'integration'}
+
+    def record(test, observed):
+        try:
+            test()
+        except AssertionError:
+            return dict(passed=False, evidence=f'Python 断言失败，读取值 {observed!r}')
+        return dict(passed=True, evidence=f'Python 断言通过，读取值 {observed!r}')
+
+    def producer():
+        assert candidate['producer'] == []
+
+    def reader():
+        assert candidate['reader'] == candidate['producer'] == []
+
+    def integration():
+        assert candidate['integration'] == candidate['reader'] == candidate['producer'] == []
+
+    tests = dict(producer=producer, reader=reader)
+    checks = [dict(job=child['job'],
+                   **record(tests[child['module']], candidate[child['module']]))
+              for child in children]
+    return dict(**key, verify_sha256=verification['verify_sha256'],
+                job=card['id'], run=card['run'], attempt=card['attempt'],
+                candidate_sha256=digest(card['candidate']),
+                suite_sha256=sha256(Path(__file__).read_bytes()).hexdigest(),
+                checks=checks, integration=record(integration, candidate['integration']))
+
+
+def deny_parent_accept(p, card, detail):
+    denied = p.call('command', dict(op='accept', request=str(uuid4()), id=card['id'],
+                                   attempt=card['attempt'], run=card['run']), want=409)
+    assert detail in denied['error'], denied
+
+
+def record_parent_check(p, payload, passed):
+    command = request(p, 'escalations', 'check_parent', **payload)
+    result = p.call('team', command)['result']
+    expected = {k: payload[k] for k in ('id', 'job', 'run', 'attempt')}
+    expected.update(version=payload['version'] + 1, passed=passed,
+                    source='controller_external')
+    assert result == expected
+    key, case = basis(p)
+    assert key == dict(id=payload['id'], version=expected['version'])
+    event = case['history'][-1]
+    assert event['event'] == 'check_parent' and event['source'] == expected['source']
+    assert event['passed'] is passed
+    for field in ('job', 'run', 'attempt', 'integration'):
+        assert event[field] == payload[field], field
+    for field in ('verify_sha256', 'candidate_sha256', 'suite_sha256'):
+        assert event[field] is None
+    binding = [payload[k] for k in ('verify_sha256', 'job', 'run', 'attempt',
+                                     'candidate_sha256', 'suite_sha256')]
+    assert event['binding_sha256'] == digest(json.dumps(binding, separators=(',', ':')))
+    assert event['checks'] == sorted(payload['checks'], key=lambda row: row['job'])
+    assert p.call('team', command)['result'] == {'replay': True}
+    unchanged = dict(payload, version=key['version'], checks=list(reversed(payload['checks'])))
+    assert escalation(p, 'check_parent', **unchanged) == dict(expected, unchanged=True)
+    assert basis(p) == (key, case)
+    return event
+
+
+def revise_failed_parent(p, card, payload, failed_event):
+    key, case = basis(p)
+    # Intentionally submit a contradictory pass to test the permanent failure fence.
+    overwrite = dict(payload, version=key['version'],
+                     integration=dict(passed=True, evidence='反例输入：尝试覆盖同候选失败'))
+    denied = p.call('team', request(p, 'escalations', 'check_parent', **overwrite), want=409)
+    assert '曾复验失败' in denied['error'], denied
+    deny_parent_accept(p, card, '外部实测失败')
+    stable = quiet(p, 13)
+    original_calls = calls(p)
+    assert job(stable, card['id']) == card and basis(p) == (key, case)
+
+    p.action('stop')
+    assert p.p.wait(15) == 0
+    p.start()
+    restarted = quiet(p, 13)
+    assert calls(p) == original_calls and restarted['items'] == stable['items']
+    # The new epoch can supersede outstanding approval requests, appending to the audit chain.
+    old_center = stable['team']['command_center']
+    new_center = restarted['team']['command_center']
+    before, after = old_center['audit'], new_center['audit']
+    assert after['ok'] and before['ok']
+    assert after['operations'] == before['operations'] and after['legacy'] == before['legacy']
+    assert after['imported'] == before['imported']
+    assert old_center['answers'] == new_center['answers'] and old_center['permits'] == new_center['permits']
+    delta = len(new_center['requests']) - len(old_center['requests'])
+    assert delta >= 0 and after['count'] == before['count'] + delta, (before['count'], after['count'], delta)
+    assert (after['head'] == before['head']) == (delta == 0)
+    assert basis(p) == (key, case)
+    deny_parent_accept(p, card, '外部实测失败')
+
+    identity = dict(id=card['id'], run=card['run'], attempt=card['attempt'])
+    p.action('return', reason='组合空批次输出 null，修订为显式空列表', **identity)
+    # A first return can already be queued. Never retry a queued request.
+    returned = job(p.status(), card['id'])
+    assert returned['state'] in ('queued', 'returned')
+    assert returned['prior'][-1]['candidate'] == card['candidate']
+    assert returned['prior'][-1]['review'] == card['review']
+    assert returned['run'] == card['run'] and returned['attempt'] == card['attempt']
+    if returned['state'] == 'returned':
+        p.action('retry', reason='沿原父单重新制作并独验', **identity)
+    queued = quiet(p, 13)
+    assert job(queued, card['id'])['state'] == 'queued' and calls(p) == original_calls
+    revised_text = set_parent_candidate(p, [])
+    permit = approve(p, card['id'])
+    revised = wait_job(p, card['id'], 'acceptance')
+    assert revised['candidate'] == revised_text and revised['task'] == card['task']
+    assert revised['run'] != card['run'] and revised['attempt'] == card['attempt'] + 1
+    assert revised['author'] != card['author'] and revised['reviewer'] != card['reviewer']
+    deny_parent_accept(p, revised, '缺当前父单候选')
+    new_payload = check_parent_payload(p, revised)
+    assert new_payload['verify_sha256'] == payload['verify_sha256']
+    assert new_payload['candidate_sha256'] != payload['candidate_sha256']
+    assert all(row['passed'] for row in new_payload['checks']) and new_payload['integration']['passed']
+    escalation(p, 'check_parent', want=409,
+               **dict(new_payload, candidate_sha256=payload['candidate_sha256']))
+    record_parent_check(p, new_payload, True)
+    assert failed_event in basis(p)[1]['history']
+    return revised, permit
+
+
+def complete(p, *, repair=False):
     setup(p)
     for tail in (2, 3):
         p.action('new', title=f'隔离后继 {tail}', detail=f'仅登记后继 {tail}')
@@ -177,19 +314,54 @@ def complete(p):
     assert parent['run'] == original['run'] and parent['attempt'] == 1
     assert evidence['integration'] in parent['reason'] and native(state)['remaining'] == 0
 
-    (p.work / 's712-report').unlink()
+    key, case = basis(p)
+    verification = case['parent_verification']
+    assert verification['design_sha256'] == design_digest and verification['designer'] == designer
+    assert verification['parent_run'] == original['run'] and verification['parent_attempt'] == 1
+    assert verification['children'] == [
+        dict(job=child['id'], module=module, run=child['run'], attempt=child['attempt'],
+             sha256=digest(child['candidate']))
+        for module, child in [('producer', producer_job), ('reader', reader_job)]
+    ]
+    candidate_text = set_parent_candidate(p, None if repair else [])
     last = approve(p, 1)
-    accepted = accept(p, wait_job(p, 1, 'acceptance'))
-    assert accepted['task'] == original['task'] and accepted['attempt'] == 2
-    assert accepted['candidate'] == 'candidate-S712-PARENT'
-    final = quiet(p, 13)
+    card = wait_job(p, 1, 'acceptance')
+    assert card['task'] == original['task'] and card['attempt'] == 2
+    assert card['candidate'] == candidate_text and card['review'].startswith('PASS\n')
+    payload = check_parent_payload(p, card)
+    assert all(row['passed'] for row in payload['checks'])
+    assert payload['integration']['passed'] is not repair
+
+    deny_parent_accept(p, card, '缺当前父单候选')
+    p.issue(4)
+    assert 'escalations' not in p.view(4)
+    escalation(p, 'check_parent', actor=4, want=409, **payload)
+    escalation(p, 'check_parent', want=409, **dict(payload, checks=payload['checks'][:-1]))
+    escalation(p, 'check_parent', want=409, **dict(payload, version=key['version'] - 1))
+    escalation(p, 'check_parent', want=409, **dict(payload, verify_sha256='0' * 64))
+    escalation(p, 'check_parent', want=409, **dict(payload, attempt=card['attempt'] - 1))
+    escalation(p, 'check_parent', want=409, **dict(payload, suite_sha256='0' * 64))
+    if not repair:
+        p.action('pause')
+        escalation(p, 'check_parent', want=409, **payload)
+        p.action('resume')
+    assert basis(p) == (key, case) and job(quiet(p, 13), 1) == card
+    event = record_parent_check(p, payload, not repair)
+
+    rounds = [(designer, plan_permit), (producer, producer_permit), (reader, reader_permit), (1, last)]
+    if repair:
+        card, revised_permit = revise_failed_parent(p, card, payload, event)
+        rounds.append((1, revised_permit))
+    accepted = accept(p, card)
+    assert accepted['task'] == original['task'] and accepted['attempt'] == (3 if repair else 2)
+    final = quiet(p, 16 if repair else 13)
     assert final['team']['planning']['groups'] == [2, 3]
     assert all(job(final, tail)['attempt'] == 0 for tail in (2, 3))
-    assert native(final)['codex_used'] == 13 and native(final)['deepseek_used'] == 0
+    assert native(final)['codex_used'] == (16 if repair else 13)
+    assert native(final)['deepseek_used'] == 0
     audit = final['team']['command_center']['audit']
     assert audit['ok'] and not audit['legacy']
     reserves = [row for row in audit['operations'] if row['event'] == 'reserved']
-    rounds = [(designer, plan_permit), (producer, producer_permit), (reader, reader_permit), (1, last)]
     expected = [(1, 'work', first)] + [(item, phase, permit) for item, permit in rounds
                                       for phase in ('work', 'check', 'review')]
     assert [(row['job'], row['phase'], row['permit']) for row in reserves] == expected
@@ -200,7 +372,11 @@ def complete(p):
         assert pick['executor'] == 'codex' and pick['model'] == model, (row['job'], row['phase'], pick)
         receipt, = [op for op in audit['operations'] if op['event'] == 'receipt' and op['run'] == row['run']]
         assert receipt['facts']['meter']['reported_model'] == model
-    print('S7.12 full pilot: design and two children signed, impact checked, original signed, 13 calls')
+    print(f'S7.13a parent pilot: {len(reserves)} calls, parent signed, repair={repair}')
+
+
+def parent_failure_and_retry(p):
+    complete(p, repair=True)
 
 
 def decisions(p):
@@ -324,5 +500,6 @@ if __name__ == '__main__':
         raise SystemExit('请启用断言，使用独立编译的 checks/s7_fixture.rs 假执行器')
     host_digest = sha256(exe.read_bytes()).hexdigest()
     print('host', host_digest, 'fixture', sha256(fixture.read_bytes()).hexdigest(), flush=True)
-    for scenario in (decisions, complete, invalid_design_return, replace_conflicted_design):
+    for scenario in (decisions, complete, parent_failure_and_retry,
+                     invalid_design_return, replace_conflicted_design):
         trial(exe, fixture, host_digest, scenario)
