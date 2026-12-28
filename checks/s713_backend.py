@@ -24,7 +24,10 @@ REPAIR_SCRIPTS = ('test_repair_receipt.py', 's718_receipt.py', 's718_parallel.py
                   's719_plan.py', 'test_repair_binding.py', 'test_revision_inspection.py',
                   'test_repair_handoff.py', 's719_handoff.py')
 REPAIR_DEPENDENCIES = ('batch_revision_scan.py', 'repair_handoff.py', 'batch_git.py')
+REPLAY_SCRIPTS = ('s720_packet.py', 's720_replay.py', 's720_resume.py')
+REPLAY_DEPENDENCIES = (*REPAIR_DEPENDENCIES, 'repair_replay.py', 'repair_replay_receipt.py', 's719_handoff.py')
 PREVIOUS_REPAIR_VERSION = '5.47.0'
+PREVIOUS_REPLAY_VERSION = '5.49.0'
 PREVIOUS_VERSION = '5.45.0'
 PREVIOUS_PR_VERSION = '5.46.0'
 SYSTEM_ENV = {'PATH', 'SYSTEMROOT', 'WINDIR', 'SYSTEMDRIVE', 'COMSPEC', 'PATHEXT',
@@ -81,9 +84,13 @@ def digest_matches(programs, pinned, names):
         return False
 
 
-def checks_directory(continuity=False, recovery=False, repair=False):
+def checks_directory(continuity=False, recovery=False, repair=False, replay=False):
     checks = Path(__file__).resolve(strict=True).parent
-    scripts = (*SCRIPTS[1:3], *REPAIR_SCRIPTS, *REPAIR_DEPENDENCIES) if repair else SCRIPTS
+    scripts = SCRIPTS
+    if repair:
+        scripts = (*SCRIPTS[1:3], *REPAIR_SCRIPTS, *REPAIR_DEPENDENCIES)
+    if replay:
+        scripts = (*REPLAY_SCRIPTS, *REPLAY_DEPENDENCIES)
     require(all((checks / script).is_file() for script in scripts), 'Required sibling backend check scripts are unavailable')
     if continuity:
         require(all((checks / script).is_file() for script in CONTINUITY_SCRIPTS),
@@ -147,8 +154,11 @@ class Phase:
     exclusive_prefixes: tuple = ()
     terminal_marker: str = ''
     strict_test_output: bool = False
+    exact_markers: bool = False
 
     def verified(self, stdout, stderr):
+        if self.exact_markers:
+            return not stderr and stdout.replace('\r\n', '\n') == '\n'.join((*self.markers, ''))
         lines = stdout.splitlines()
         if self.terminal_marker:
             return lines == [self.terminal_marker] and not stderr
@@ -381,6 +391,29 @@ def repair_phases(checks, programs, version):
     )
 
 
+def replay_phases(checks, programs, version):
+    python = (sys.executable, '-I', '-B', '-X', 'utf8')
+    common = (programs['host'], programs['fixture'], '--expected-version', version)
+    inputs = ('host', 'batch', 'fixture')
+    packet_inputs, baseline = inputs, ()
+    labels = ('pilot', 'selfhost')
+    if 'previous_replay' in programs:
+        baseline = ('--baseline', programs['previous_replay'])
+        packet_inputs += ('previous_replay',)
+        labels += ('baseline',)
+    packet = tuple(f'S7.20a {label} 通过 · 独立 Pilot/自托管边界，无派发' for label in labels)
+    return (
+        Phase('s720-packet', (*python, checks / REPLAY_SCRIPTS[0], *common, *baseline),
+              packet_inputs, markers=packet, exact_markers=True, timeout=600),
+        Phase('s720-replay', (*python, checks / REPLAY_SCRIPTS[1], *common), inputs,
+              markers=('PASS Pilot replay: isolated revision, divergence, restart and no dispatch',),
+              exact_markers=True, timeout=600),
+        Phase('s720-resume', (*python, checks / REPLAY_SCRIPTS[2], *common), inputs,
+              markers=('PASS Pilot replay receipt: lost final read, cold history and no rerun',),
+              exact_markers=True, timeout=600),
+    )
+
+
 def run_phase(phase, directory, programs, pinned):
     start = time.monotonic()
     result = {'phase':phase.name, 'started':False, 'exit_ok':False, 'evidence_ok':False, 'programs_unchanged':False}
@@ -420,9 +453,14 @@ def report_destination(path, checks):
     return target
 
 
-def read_version(program, directory):
-    code, stdout, _ = launch((program, '--version'), directory, child_environment(directory), timeout=15)
-    version = re.fullmatch(r'KMOrchestrator（KanaMemoryOrchestrator） ([0-9]+\.[0-9]+\.[0-9]+)\s*', stdout)
+def read_version(program, directory, *, strict=False):
+    code, stdout, stderr = launch((program, '--version'), directory, child_environment(directory), timeout=15)
+    if strict and stderr:
+        return None
+    segment = r'(?:0|[1-9][0-9]{0,8})' if strict else r'[0-9]+'
+    suffix = r'\r?\n' if strict else r'\s*'
+    number = r'\.'.join((segment,) * 3)
+    version = re.fullmatch(r'KMOrchestrator（KanaMemoryOrchestrator） (' + number + ')' + suffix, stdout)
     return version[1] if code == 0 and version is not None else None
 
 
@@ -432,8 +470,10 @@ def run(args):
     suite = getattr(args, 'suite', 's713')
     recovery = suite == 'recovery'
     repair = suite == 'repair'
+    replay = suite == 'replay'
     continuity = suite in ('continuity', 'recovery')
     previous_repair = getattr(args, 'previous_repair', None)
+    previous_replay = getattr(args, 'previous_replay', None)
     previous_pr = getattr(args, 'previous_pr', None)
     previous = getattr(args, 'previous', None)
     if previous is not None:
@@ -444,12 +484,15 @@ def run(args):
     if previous_repair is not None:
         require(repair and previous_repair.is_absolute(),
                 '--previous-repair requires repair and an absolute path')
-    checks = checks_directory(continuity, recovery, repair)
+    if previous_replay is not None:
+        require(replay and previous_replay.is_absolute(),
+                '--previous-replay requires replay and an absolute path')
+    checks = checks_directory(continuity, recovery, repair, replay)
     host = isolated(args.host)
     expected = 'workflow.exe' if os.name == 'nt' else 'workflow'
     require(host.name.casefold() == expected, 'Specify the prebuilt workflow executable')
     programs = {'host':host, 'batch':host.with_name('workflow-batch'+host.suffix)}
-    if not repair:
+    if not (repair or replay):
         programs['lab'] = host.with_name('workflow-lab'+host.suffix)
     programs['fixture'] = isolated(args.fixture)
     if previous is not None:
@@ -462,10 +505,15 @@ def run(args):
     if previous_repair is not None:
         programs['previous_repair'] = isolated(previous_repair)
         require(programs['previous_repair'] != host, 'Specify a distinct trusted 5.47.0 repair host')
+    if previous_replay is not None:
+        programs['previous_replay'] = isolated(previous_replay)
+        require(programs['previous_replay'] != host, 'Specify a distinct trusted 5.49.0 replay host')
     pinned = {name: binary(path, synthetic=name == 'fixture') for name, path in programs.items()}
     require(len(set(pinned.values())) == len(programs),
-            'Supply distinct compiled executables including the previous host' if previous is not None or previous_pr is not None or previous_repair is not None
+            'Supply distinct compiled executables including the previous host' if any(
+                item is not None for item in (previous, previous_pr, previous_repair, previous_replay))
             else ('Supply distinct compiled repair executables' if repair
+                  else 'Supply distinct compiled replay executables' if replay
                   else 'Supply four different compiled executables'))
     destination = report_destination(args.report, checks) if args.report else None
     temp_root = isolated(Path(tempfile.gettempdir()))
@@ -473,9 +521,16 @@ def run(args):
     require(not temp_root.is_relative_to(checks.parent), 'The temporary directory must be outside the source checkout')
     with tempfile.TemporaryDirectory(prefix='s713-', dir=temp_root) as temporary:
         root = Path(temporary)
-        version = read_version(host, root)
+        if replay:
+            require(digest_matches(programs, pinned, ('host',)), 'Candidate host changed before the version check')
+        version = read_version(host, root, strict=True) if replay else read_version(host, root)
         require(version is not None, 'Could not read the local host version')
-        phases_to_run = repair_phases(checks, programs, version) if repair else phases(checks, programs, pinned)
+        if replay:
+            require(tuple(map(int, version.split('.'))) >= (5, 50, 0), 'Replay requires host version 5.50.0 or later')
+            require(digest_matches(programs, pinned, ('host',)), 'Candidate host changed during the version check')
+            phases_to_run = replay_phases(checks, programs, version)
+        else:
+            phases_to_run = repair_phases(checks, programs, version) if repair else phases(checks, programs, pinned)
         if 'previous' in programs:
             require(version != PREVIOUS_VERSION, 'Previous and candidate host versions must differ')
             require(digest_matches(programs, pinned, ('previous',)), 'Previous host changed before the version check')
@@ -496,13 +551,20 @@ def run(args):
                     'Previous repair host must report version 5.47.0')
             require(digest_matches(programs, pinned, ('previous_repair',)),
                     'Previous repair host changed during the version check')
+        if 'previous_replay' in programs:
+            require(digest_matches(programs, pinned, ('previous_replay',)),
+                    'Previous replay host changed before the version check')
+            require(read_version(programs['previous_replay'], root, strict=True) == PREVIOUS_REPLAY_VERSION,
+                    'Previous replay host must report version 5.49.0')
+            require(digest_matches(programs, pinned, ('previous_replay',)),
+                    'Previous replay host changed during the version check')
         if continuity:
             phases_to_run += continuity_phases(checks, programs, pinned, version)
         if recovery:
             phases_to_run += recovery_phases(checks, programs, version)
         results = []
         for index, phase in enumerate(phases_to_run, 1):
-            if continuity or repair:
+            if continuity or repair or replay:
                 progress = f'[{index}/{len(phases_to_run)}] {phase.name}'
                 phase_start = time.monotonic()
                 print(f'{progress} started', file=sys.stderr, flush=True)
@@ -513,10 +575,12 @@ def run(args):
                 row = run_phase(phase, work, programs, pinned)
                 results.append(row)
             finally:
-                if continuity or repair:
+                if continuity or repair or replay:
                     elapsed = time.monotonic() - phase_start
                     outcome = 'passed' if row is not None and row['passed'] else 'failed'
                     print(f'{progress} {outcome} in {elapsed:.3f}s', file=sys.stderr, flush=True)
+            if replay and not row['passed']:
+                break
         stable = digest_matches(programs, pinned, programs)
     if not stable:
         print('program digest changed by the end of acceptance', file=sys.stderr, flush=True)
@@ -545,6 +609,12 @@ def run(args):
             result.update(repair_cross_version='passed' if cross_ok else 'failed',
                           previous_repair_version=PREVIOUS_REPAIR_VERSION)
             result['passed'] = result['passed'] and cross_ok
+    if replay:
+        result.update(suite='replay', replay_cross_version='skipped')
+        if 'previous_replay' in programs:
+            packet_ok = results[0]['passed'] and stable
+            result.update(replay_cross_version='passed' if packet_ok else 'failed',
+                          previous_replay_version=PREVIOUS_REPLAY_VERSION)
     if destination is not None:
         with report_destination(destination, checks).open('x', encoding='ascii', newline='\n') as report:
             json.dump(result, report, ensure_ascii=True, indent=2)
@@ -555,14 +625,16 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('host', metavar='WORKFLOW', type=Path, help='prebuilt host beside workflow-batch (workflow-lab required except for repair)')
+    parser.add_argument('host', metavar='WORKFLOW', type=Path, help='prebuilt host beside workflow-batch (workflow-lab required except for repair or replay)')
     parser.add_argument('fixture', metavar='FIXTURE', type=Path, help='prebuilt executor compiled from checks/s7_fixture.rs')
     parser.add_argument('--report', type=Path, help='new path for a redacted JSON summary')
-    parser.add_argument('--suite', choices=('s713', 'continuity', 'recovery', 'repair'), default='s713')
+    parser.add_argument('--suite', choices=('s713', 'continuity', 'recovery', 'repair', 'replay'), default='s713')
     parser.add_argument('--previous', type=Path, help='absolute path to a trusted 5.45.0 host for continuity checks')
     parser.add_argument('--previous-pr', type=Path, help='absolute path to a trusted 5.46.0 host for recovery checks')
     parser.add_argument('--previous-repair', type=Path,
                         help='absolute path to a trusted 5.47.0 host for repair checks')
+    parser.add_argument('--previous-replay', type=Path,
+                        help='absolute path to a trusted 5.49.0 host for replay checks')
     args = parser.parse_args()
     try:
         return run(args)
