@@ -48,7 +48,7 @@ REPLAY_DEPENDENCIES = (*REPAIR_DEPENDENCIES, 'repair_replay.py', 'repair_replay_
 REPORT_SCRIPTS = ('s722_replay.py', 's722_dispute.py', 'test_replay_relay.py',
                   'test_reserved_replay.py', 'test_replay_start.py', 's722_relay.py')
 REPORT_DEPENDENCIES = ('s712_escalation.py', 's76.py', 'test_revision_inspection.py', 'repair_replay_relay.py',
-                       'repair_replay_start.py',
+                       'repair_replay_start.py', 'repair_replay_follow.py',
                        's715_boundary.py', 's719_plan.py', 's714_handoff.py', 's715_roles.py',
                        's77.py', 'smoke.py', 'test_repair_binding.py', 's4_web.py', 's4b_web.py',
                        's79_roles.py', 's7_native.py', 'rollout_drill.py', 'verify_snapshot.py',
@@ -489,7 +489,8 @@ def replay_phases(checks, programs, version):
             Phase('s722-relay', (*python, checks / REPORT_SCRIPTS[5], *common), inputs,
                   markers=('PASS S7.22d replay relay: different confirmed, matched pending, restart without resend',
                            'PASS S7.22i guarded replay: unresolved required, version drift retains reservation without worker',
-                           'PASS S7.22j replay start: original receipt confirmed after restart, unsent request remains pending'),
+                           'PASS S7.22j replay start: original receipt confirmed after restart, unsent request remains pending',
+                           'PASS S7.22k replay follow: original receipt gates one worker and one result send, cold lookup only'),
                   exact_markers=True, timeout=600),
         )
     return selected

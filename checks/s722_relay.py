@@ -18,6 +18,7 @@ from batch_git import read_json, report_sha256, wire
 import repair_replay_receipt as receipts
 from repair_replay_relay import relay, run_reserved
 from repair_replay_start import arm_replay
+from repair_replay_follow import follow_replay
 from s713_backend import binary, isolated as local_path, same_json_value
 from s715_boundary import isolated
 from s719_handoff import reports
@@ -360,6 +361,170 @@ def drift_after_reservation(p, material, engine, engine_digest, location):
     assert snapshot(repo, source) == before_git
 
 
+def follow_case(p, material, engine, engine_digest, host_digest, version, location):
+    source, repo, good, failed, revised = material
+    alternate = deepcopy(revised)
+    passed = next(row for row in alternate['report']['attempts'] if row['outcome'] == 'passed')
+    passed['proof'] = bad_digest(passed['proof'])
+    _, fields = register_reports(p, good, failed, alternate)
+    link(p, failed, alternate)
+    prior = frozen(p)
+    original_git = snapshot(repo, source)
+    proofs = wire([failed, revised, alternate])
+    pilot_root = Path(p.status()['root']).resolve(strict=True)
+
+    start = location.with_name(location.name + '-start') / 'receipt'
+    start.mkdir(parents=True)
+    directory = location / 'receipt'
+    outbox = directory.with_name(directory.name + '.relay')
+    directory.mkdir(parents=True)
+    outbox.mkdir()
+    packet_frame = dict(area='integration_query', body=dict(op='verification_packet', **fields))
+    packet = expected(fields, failed, alternate)
+    unresolved = projection(fields, UNRESOLVED)
+    observation = dict(kind='observed', observed_sha256=report_sha256(revised['report']))
+    terminal = projection(fields, observation)
+    assert terminal['state'] == 'different'
+    sent = {}
+    lookups = []
+    start_offline = True
+    corrupt_start = False
+    start_reservation = start / receipts.RESERVATION
+
+    def query(frame):
+        if frame == packet_frame:
+            value = p.call('team', frame)['result']
+            assert same_json_value(value, packet)
+            return value
+        assert frame['area'] == 'receipt_query'
+        original = frame['body']
+        kind = original['body']['observation']['kind']
+        assert same_json_value(frame, dict(area='receipt_query', body=sent[kind]))
+        lookups.append(kind)
+        if kind == 'unresolved' and start_offline:
+            raise RemoteDisconnected('fixture loses startup receipt lookup')
+        value = p.call('team', frame)['result']
+        assert same_json_value(value, dict(request=original['request'], found=True, accepted=True))
+        if kind == 'unresolved' and corrupt_start:
+            start_reservation.write_bytes(b'{')
+        return value
+
+    def transmit(frame, evidence, projected):
+        kind = evidence['kind']
+        assert kind not in sent
+        number = UUID(frame['request'])
+        assert number.version == 4 and str(number) == frame['request']
+        assert all(original['request'] != frame['request'] for original in sent.values())
+        assert same_json_value(frame, dict(
+            area='integration', request=frame['request'], expected=p.status()['team']['version'],
+            body=dict(op='report_replay', **fields, observation=evidence)))
+        sent[kind] = deepcopy(frame)
+        assert same_json_value(p.call('team', frame), dict(ok=True, result=projected))
+        raise RemoteDisconnected('fixture loses POST response')
+
+    def send_start(frame):
+        transmit(frame, UNRESOLVED, unresolved)
+
+    send_result = Mock(side_effect=lambda frame: transmit(frame, observation, terminal))
+
+    def follow(*, allow_worker=False, send=None):
+        return follow_replay(
+            repo, failed, alternate, issue=fields['issue'], query=query, status=p.status,
+            pilot_root=pilot_root, start=start, directory=directory, engine=engine,
+            engine_sha256=engine_digest, allow_worker=allow_worker, send_result=send)
+
+    assert arm_replay(repo, failed, alternate, issue=fields['issue'], query=query,
+                      status=p.status, pilot_root=pilot_root, directory=start, send=send_start) == 'pending'
+    assert set(sent) == {'unresolved'} and lookups == ['unresolved']
+    start_bytes = directory_bytes(start)
+    start_intent, = start.parent.glob('replay-start-*.intent')
+    intent_bytes = start_intent.read_bytes()
+    pending = cards(p, fields, prior, unresolved)
+
+    with patch.object(receipts, 'run_worker', wraps=receipts.run_worker) as worker:
+        lookups.clear()
+        assert follow(allow_worker=True, send=send_result) == 'start_pending'
+        assert lookups == ['unresolved'] and frozen(p) == pending
+        assert not directory_bytes(directory) and not directory_bytes(outbox)
+        worker.assert_not_called()
+        send_result.assert_not_called()
+
+        start_offline = False
+        lookups.clear()
+        assert follow() == 'worker_required'
+        assert lookups == ['unresolved'] and frozen(p) == pending
+        worker.assert_not_called()
+        send_result.assert_not_called()
+
+        startup_parent_entries = set(start.parent.iterdir())
+        lookups.clear()
+        corrupt_start = True
+        try:
+            reject_run(lambda: follow(allow_worker=True, send=send_result))
+            assert lookups == ['unresolved'] and start_reservation.read_bytes() == b'{'
+            assert not directory_bytes(directory) and not directory_bytes(outbox)
+            assert set(location.iterdir()) == {directory, outbox}
+            assert set(start.parent.iterdir()) == startup_parent_entries
+            worker.assert_not_called()
+            send_result.assert_not_called()
+            assert frozen(p) == pending
+        finally:
+            corrupt_start = False
+            start_reservation.write_bytes(start_bytes[receipts.RESERVATION])
+
+        lookups.clear()
+        assert follow(allow_worker=True, send=send_result) == 'result_confirmed'
+        assert lookups == ['unresolved', 'observed']
+        worker.assert_called_once()
+        send_result.assert_called_once()
+        assert set(sent) == {'unresolved', 'observed'}
+        before_cold = cards(p, fields, prior, terminal)
+        result_bytes = directory_bytes(directory), directory_bytes(outbox)
+        receipt_intent = receipts.intent_path(directory, fields)
+        receipt_intent_bytes = receipt_intent.read_bytes()
+
+        restart(p, stop(p), version, host_digest)
+        prior = cold_audit(p, prior)
+        cold = cards(p, fields, prior, terminal)
+        assert cold[1:3] == before_cold[1:3] and cold[4] == before_cold[4]
+        lookups.clear()
+        assert follow(allow_worker=True, send=send_result) == 'result_confirmed'
+        assert lookups == ['observed']
+        worker.assert_called_once()
+        send_result.assert_called_once()
+
+        preserved = location.with_name(location.name + '-preserved')
+        location.rename(preserved)
+        try:
+            directory.mkdir(parents=True)
+            outbox.mkdir()
+            lookups.clear()
+            reject_run(lambda: follow(allow_worker=True, send=send_result))
+            assert lookups == []
+            assert set(location.iterdir()) == {directory, outbox}
+            assert not directory_bytes(directory) and not directory_bytes(outbox)
+            worker.assert_called_once()
+            send_result.assert_called_once()
+            assert frozen(p) == cold
+        finally:
+            if location.exists():
+                try:
+                    if outbox.exists():
+                        outbox.rmdir()
+                    if directory.exists():
+                        directory.rmdir()
+                    location.rmdir()
+                except OSError:
+                    location.rename(location.with_name(location.name + '-unexpected'))
+            preserved.rename(location)
+
+    assert frozen(p) == cold
+    assert result_bytes == (directory_bytes(directory), directory_bytes(outbox))
+    assert receipt_intent.read_bytes() == receipt_intent_bytes
+    assert directory_bytes(start) == start_bytes and start_intent.read_bytes() == intent_bytes
+    assert original_git == snapshot(repo, source) and proofs == wire([failed, revised, alternate])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('host', type=Path)
@@ -399,6 +564,11 @@ def main():
                 assert p.status()['version'] == args.expected_version
                 drift_after_reservation(p, material, engine, digests[1], drift)
                 stop(p)
+            with isolated(host, fixture, 'pilot', digests[0]) as (p, _):
+                assert p.status()['version'] == args.expected_version
+                follow_case(p, material, engine, digests[1], digests[0], args.expected_version,
+                            work / 'follow')
+                stop(p)
         assert [binary(path, synthetic=path == fixture) for path in programs] == digests
     except Exception as exc:
         trace = exc.__traceback__
@@ -412,6 +582,7 @@ def main():
     print('PASS S7.22d replay relay: different confirmed, matched pending, restart without resend')
     print('PASS S7.22i guarded replay: unresolved required, version drift retains reservation without worker')
     print('PASS S7.22j replay start: original receipt confirmed after restart, unsent request remains pending')
+    print('PASS S7.22k replay follow: original receipt gates one worker and one result send, cold lookup only')
     return 0
 
 

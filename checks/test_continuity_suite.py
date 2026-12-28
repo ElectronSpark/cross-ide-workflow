@@ -115,6 +115,7 @@ class ContinuitySuite(unittest.TestCase):
                 'PASS S7.22d replay relay: different confirmed, matched pending, restart without resend',
                 'PASS S7.22i guarded replay: unresolved required, version drift retains reservation without worker',
                 'PASS S7.22j replay start: original receipt confirmed after restart, unsent request remains pending',
+                'PASS S7.22k replay follow: original receipt gates one worker and one result send, cold lookup only',
             ],
             's720-resume': [
                 'PASS Pilot replay receipt: lost final read, cold history and no rerun',
@@ -1249,6 +1250,7 @@ class ContinuitySuite(unittest.TestCase):
             ('wrong-marker', 's722-relay'),
             ('missing-guard-marker', 's722-relay'),
             ('missing-start-marker', 's722-relay'),
+            ('missing-follow-marker', 's722-relay'),
         )
         for defect, failed in cases:
             with self.subTest(defect=defect, failed=failed):
@@ -1267,7 +1269,10 @@ class ContinuitySuite(unittest.TestCase):
                         lines = stdout.splitlines(keepends=True)
                         return ''.join(lines[:1] + lines[2:]), stderr
                     if defect == 'missing-start-marker' and phase.name == REPORT[-1]:
-                        return ''.join(stdout.splitlines(keepends=True)[:2]), stderr
+                        lines = stdout.splitlines(keepends=True)
+                        return ''.join(lines[:2] + lines[3:]), stderr
+                    if defect == 'missing-follow-marker' and phase.name == REPORT[-1]:
+                        return ''.join(stdout.splitlines(keepends=True)[:3]), stderr
                     return stdout, stderr
 
                 self.alter = alter
@@ -1287,7 +1292,7 @@ class ContinuitySuite(unittest.TestCase):
             (self.checks / name).touch()
         with patch.object(runner, '__file__', str(entry)):
             for name in ('test_replay_relay.py', 'test_reserved_replay.py', 'test_replay_start.py',
-                         's722_relay.py', 'repair_replay_relay.py', 'repair_replay_start.py', 's76.py'):
+                         's722_relay.py', 'repair_replay_relay.py', 'repair_replay_start.py', 'repair_replay_follow.py', 's76.py'):
                 with self.subTest(name=name):
                     path = self.checks / name
                     self.assertEqual(runner.checks_directory(replay=True, replay_reports=True), self.checks)
