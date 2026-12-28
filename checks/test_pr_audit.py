@@ -1,5 +1,6 @@
 """Offline checks for read-only audit of existing PR checkpoints."""
 from copy import deepcopy
+import json
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -9,7 +10,7 @@ from unittest.mock import Mock
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pr_audit import audit
-from pr_receipt import confirm
+from pr_receipt import CHECKPOINT, LOCK, ReceiptConflict, confirm, wire
 from test_pr_receipt import INSTANCE, original, reply
 
 
@@ -101,6 +102,56 @@ class PrAuditTests(unittest.TestCase):
                          ['unverified', 'unverified', 'unverified', 'matched'])
         self.assertEqual([row['delivery'] for row in result], [1, 2, 3, 4])
         self.assertEqual(self.contents(), before)
+
+
+    def test_checkpoint_drift_stops_remaining_queries_and_preserves_incoming_bytes(self):
+        a, b, c = [item(i) for i in (1, 2, 3)]
+        for original in (a, b, c):
+            self.seed(original, 'pending')
+        path = self.directory / CHECKPOINT
+        before = self.contents()
+        foreign = json.loads(before[CHECKPOINT])
+        foreign['receipts']['808/3']['state'] = 'rejected'
+        altered = wire(foreign)
+
+        def observe(wrapper):
+            original = wrapper['body']
+            if original == b:
+                incoming = path.with_name('incoming')
+                incoming.write_bytes(altered)
+                incoming.replace(path)
+                raise OSError('second response lost after checkpoint replacement')
+            return reply(request=original['request'])
+
+        query = Mock(side_effect=observe)
+        with self.assertRaises(ReceiptConflict):
+            audit(self.directory, INSTANCE, [a, b, c], query=query)
+        self.assertEqual([entry.args[0]['body'] for entry in query.call_args_list], [a, b])
+        self.assertEqual(self.contents(), dict(before, **{CHECKPOINT: altered}))
+
+        query = Mock(return_value=reply(request=c['request'], accepted=False))
+        self.assertEqual(audit(self.directory, INSTANCE, [c], query=query),
+                         [dict(repo_id=808, delivery=3, state='rejected', conclusion='matched')])
+        query.assert_called_once_with(dict(area='receipt_query', body=c))
+        self.assertEqual(self.contents(), dict(before, **{CHECKPOINT: altered}))
+
+    def test_lock_marker_drift_stops_following_queries_without_repair(self):
+        a, b = item(1), item(2)
+        self.seed(a, 'pending')
+        self.seed(b, 'confirmed')
+        before = self.contents()
+
+        def mark(_):
+            with (self.directory / LOCK).open('r+b', buffering=0) as independent:
+                independent.seek(1)
+                self.assertEqual(independent.write(b'X'), 1)
+            return reply(request=a['request'])
+
+        query = Mock(side_effect=mark)
+        with self.assertRaises(ValueError):
+            audit(self.directory, INSTANCE, [a, b], query=query)
+        query.assert_called_once_with(dict(area='receipt_query', body=a))
+        self.assertEqual(self.contents(), dict(before, **{LOCK: b'1X'}))
 
 
 if __name__ == '__main__':

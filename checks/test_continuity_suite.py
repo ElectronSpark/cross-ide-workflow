@@ -141,7 +141,7 @@ class ContinuitySuite(unittest.TestCase):
         if phase.name == 's716-pages':
             return ('初始化完成 pilot · http://127.0.0.1:55716\n'
                     'S7.16k 通过 · 双进程按页接续，冷启后核齐 33 条并保留末条冲突，无重发\n', '')
-        strict_counts = {'repair-handoff-tests': 9, 'pr-audit-tests': 3, 'pr-sweep-tests': 9,
+        strict_counts = {'repair-handoff-tests': 9, 'pr-audit-tests': 5, 'pr-sweep-tests': 9,
                          'pr-pages-tests': 9, 'replay-relay-tests': 10}
         if phase.name in strict_counts:
             count = strict_counts[phase.name]
@@ -494,7 +494,9 @@ class ContinuitySuite(unittest.TestCase):
         def corrupt(phase, stdout, stderr):
             if phase.name == 's716-audit':
                 return stdout + stdout, stderr
-            if phase.name in ('pr-audit-tests', 'pr-sweep-tests'):
+            if phase.name == 'pr-audit-tests':
+                return stdout, stderr.replace('.....', '...').replace('Ran 5 tests', 'Ran 3 tests')
+            if phase.name == 'pr-sweep-tests':
                 return stdout, stderr.replace(' tests in ', ' tests skipped in ')
             return stdout, stderr
 

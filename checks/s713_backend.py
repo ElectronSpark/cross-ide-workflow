@@ -379,7 +379,7 @@ def recovery_phases(checks, programs, version):
                   'S7.16l 通过 · 查效期间检查点漂移拒写，保留原件并停止查效，无重发',
               ), timeout=600),
         Phase('pr-audit-tests', (*python, checks / RECOVERY_SCRIPTS[6]), (),
-              test_count=3, strict_test_output=True),
+              test_count=5, strict_test_output=True),
         Phase('s716-audit', (*python, checks / RECOVERY_SCRIPTS[7], host, '--expected-version', version),
               ('host', 'batch'), terminal_marker='S7.16f 通过 · 历史回执逐条只读核对，无重发',
               pilot_start=True, timeout=600),

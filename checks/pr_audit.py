@@ -3,7 +3,7 @@ from hashlib import sha256
 import json
 
 from pr_receipt import (
-    ReceiptConflict, _checkpoint_reader, envelope, existing_checkpoint, invoke, queried, require, wire,
+    ReceiptConflict, _checkpoint_reader, envelope, invoke, queried, require, wire,
 )
 
 PAGE_SIZE = 32
@@ -13,8 +13,10 @@ def audit(directory, instance, originals, *, query):
     """Return one bounded, redacted audit result per original, in input order."""
     require(type(originals) in (list, tuple) and 1 <= len(originals) <= 32 and callable(query),
             'audit requires 1 to 32 original envelopes and one query callback')
-    with existing_checkpoint(directory, instance) as (_, data):
-        return _query(_verify(data, originals), query)
+    with _checkpoint_reader(directory, instance) as (_, read):
+        data = read()
+        expected = wire(data)
+        return _query(_verify(data, originals), query, after_query=lambda: _unchanged(read, expected))
 
 
 def _verify(data, originals):
@@ -78,7 +80,7 @@ def _page(data, cursor):
 
 def _unchanged(read, expected):
     if wire(read()) != expected:
-        raise ReceiptConflict('PR checkpoint changed during page audit')
+        raise ReceiptConflict('PR checkpoint changed during receipt audit')
 
 
 def page(directory, instance, *, cursor=None):
