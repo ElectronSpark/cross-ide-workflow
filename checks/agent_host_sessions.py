@@ -12,11 +12,14 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cost_pending
+import s712_escalation as escalation
 from s7_native import MARKER, approval, calls, check_runs, quiet, scoped_budget, trial, wait_for
 
 
 def host_rows(p):
     projection = p.call('agents')
+    assert projection['ok'] is True
     payload = json.dumps(projection, ensure_ascii=False, separators=(',', ':'))
     private = [p.access, p.token, 'candidate-S7-A1', 'verified-S7-A1']
     private.extend(thread for _, _, thread in calls(p))
@@ -33,20 +36,108 @@ def check_completed(rows, call_log):
         assert type(row['progress']) is int and row['progress'] > 0
 
 
-def audit_browser(p, run):
-    assert p.port != 17836 and p.status()['mode'] == 'pilot'
+def audit_browser(p, run, mode='audit', case_id=None, previous=None):
+    before = p.status()
+    assert p.port != 17836 and before['mode'] == 'pilot' and not before['busy']
     script = Path(__file__).with_name('agent_sessions_ui.cjs')
-    with subprocess.Popen(['node', script, str(p.port), 'audit', str(run)],
+    args = ['node', script, str(p.port), mode, str(run)]
+    if case_id is not None:
+        args.append(str(case_id))
+    if previous is not None:
+        args.append(str(previous))
+    with subprocess.Popen(args,
                           stdout=subprocess.PIPE, text=True, encoding='utf8') as browser:
         try:
             pair = browser.stdout.readline().strip()
-            assert re.fullmatch(r'[a-f0-9]{20}', pair)
+            if not re.fullmatch(r'[a-f0-9]{20}', pair):
+                raise RuntimeError('Pilot browser pairing failed')
             p.call('approve-browser', dict(code=pair))
             output, _ = browser.communicate(timeout=75)
-            assert browser.returncode == 0 and output.strip() == 'PASS'
+            if browser.returncode or output.strip() != 'PASS':
+                raise RuntimeError('Host session browser did not confirm completion')
         finally:
             if browser.poll() is None:
                 browser.kill()
+    after = p.status()
+    for field in ('revision', 'items', 'executor_seat'):
+        assert before[field] == after[field]
+    for field in ('escalations', 'gateway'):
+        assert before['team'][field] == after['team'][field]
+    for field in ('answers', 'permits', 'audit'):
+        assert before['team']['command_center'][field] == after['team']['command_center'][field]
+
+
+def pending_charge(p, browser):
+    # Includes cold reopen, a rejected late handoff, continuation, acceptance and another job.
+    cost_pending.scenario(p)
+    state = p.status()
+    operations = state['team']['command_center']['audit']['operations']
+    charge, = [entry for entry in operations if entry['event'] == 'cost_pending']
+    run = charge['run']
+    rows = host_rows(p)
+    row = rows[f'R{run}']
+    assert row['activity'] == row['liveness'] == 'ended' and not row['runner']
+    assert row['cost_pending'] and row['alerts'] == ['cost_pending']
+    assert row['receipt_state'] is row['usage'] is row['progress'] is None
+    assert all(not other['cost_pending'] and not other['alerts']
+               for other in rows.values() if other['run'] != run)
+    if browser:
+        audit_browser(p, run, 'cost_pending')
+    assert host_rows(p) == rows and len(calls(p)) == 6
+    print('PASS cost_pending Pilot and session after continuation')
+
+
+def same_case(p, browser):
+    escalation.setup(p)
+    report = dict(escalation.REPORT, kind='blocked')
+    signal = 'BLOCKED\n' + json.dumps(report, ensure_ascii=False)
+    (p.work / 's712-report').write_text(json.dumps(signal), encoding='ascii')
+    escalation.approve(p, 1)
+    first = escalation.wait_job(p, 1, 'blocked')['run']
+    _, initial = escalation.basis(p)
+    case = initial['id']
+    assert initial['report'] == report and initial['run'] == first
+    assert host_rows(p)[f'R{first}']['alerts'] == ['decision_pending']
+    if browser:
+        quiet(p, 1)
+        audit_browser(p, first, 'suggested', case)
+    original_evidence = '首次上报时核对了输入字段'
+    escalation.decide(p, 'supplement', original_evidence)
+    assert escalation.decide(p, 'reject', '保留原目标，复查输入约束')['state'] == 'closed'
+    quiet(p, 1)
+    assert host_rows(p)[f'R{first}']['alerts'] == []
+    escalation.approve(p, 1)
+    second = escalation.wait_job(p, 1, 'blocked')['run']
+    assert first != second
+    quiet(p, 2)
+    rows = host_rows(p)
+    for item in rows.values():
+        assert item['activity'] == item['liveness'] == 'ended'
+        assert item['receipt_state'] == 'blocked' and item['progress']
+        assert item['escalation']['id'] == case
+        assert escalation.REPORT['proposal'] not in json.dumps(item, ensure_ascii=False)
+    assert rows[f'R{first}']['escalation']['state'] == 'history'
+    assert rows[f'R{first}']['alerts'] == []
+    assert rows[f'R{second}']['escalation']['state'] == 'open'
+    assert rows[f'R{second}']['alerts'] == ['decision_pending']
+    assert escalation.decide(p, 'supplement', original_evidence)['unchanged']
+    escalation.decide(p, 'resume', '原补证不构成新依据', want=409)
+    if browser:
+        audit_browser(p, second, 'needs_evidence', case, first)
+    escalation.decide(p, 'supplement', '新实测已核对空列表样例')
+    assert host_rows(p) == rows  # A supplement alone does not close the decision.
+    if browser:
+        audit_browser(p, second, 'decision_pending', case)
+    assert escalation.decide(p, 'resume', '按原约束续办')['state'] == 'closed'
+    current = quiet(p, 2)
+    assert current['items'][0]['state'] == 'queued'
+    rows[f'R{second}']['escalation']['state'] = 'closed'
+    rows[f'R{second}']['alerts'] = []
+    assert host_rows(p) == rows
+    if browser:
+        audit_browser(p, second, 'closed', case)
+    assert host_rows(p) == rows and len(calls(p)) == 2
+    print('PASS original run binding, repeated escalation, supplement and resumption')
 
 
 def delivered(p, browser=False):
@@ -135,6 +226,8 @@ def main():
     digest = sha256(exe.read_bytes()).hexdigest()
     trial(exe, fixture, digest, lambda p: delivered(p, args.browser))
     trial(exe, fixture, digest, sealed)
+    trial(exe, fixture, digest, lambda p: same_case(p, args.browser))
+    trial(exe, fixture, digest, lambda p: pending_charge(p, args.browser))
     print('agent host sessions: live runner, three settled stages, sealed run, cold reopen and redaction passed')
 
 

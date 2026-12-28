@@ -124,10 +124,94 @@ async function auditWalkthrough(page, run) {
   assert.equal(await selected.getAttribute('aria-pressed'), 'true');
 }
 
+async function resolutionWalkthrough(page, mode, run, caseId, previous) {
+  await page.locator('#primaryNav [data-page=agents]').click();
+  const detail = page.locator('#agentDetail');
+  const selected = page.locator('#agentTree [data-agent-id="R' + run + '"]');
+  const onlyAlerts = page.locator('#agentOnlyAlerts');
+  const issue = page.locator('#agentIssue');
+  const fact = label => detail.locator('.agent-facts div').filter({
+    has:page.locator('dt').filter({hasText:new RegExp('^' + label + '$')}),
+  }).locator('dd').innerText();
+  await selected.waitFor();
+  await onlyAlerts.check();
+  const cost = mode === 'cost_pending';
+  const closed = mode === 'closed';
+  const suggested = mode === 'suggested';
+  const needsEvidence = mode === 'needs_evidence';
+  const count = async n => assert.equal(await page.locator('#agentTree [data-agent-id]').count(), n);
+  await count(closed ? 0 : 1);
+  await issue.selectOption(cost ? 'decision_pending' : 'cost_pending');
+  await count(0);
+  await issue.selectOption(cost ? 'cost_pending' : 'decision_pending');
+  await count(closed ? 0 : 1);
+  if (closed) {
+    await onlyAlerts.uncheck();
+    await count(0);
+    await issue.selectOption('');
+    await count(2);
+  }
+  await selected.click();
+  assert.equal(await fact('执行'), '已结束');
+  assert.equal(await fact('存活'), '原操作已终结');
+  assert.equal(await fact('告警'), cost ? '费用待核' : closed ? '无' :
+    needsEvidence ? '原单待补证' : '原单待裁决');
+  assert.equal(await detail.locator('[data-op], [data-team]').count(), 0);
+  if (cost) {
+    assert.equal(await fact('执行席'), '已释放');
+    assert.match(await fact('费用'), /费用待核.*供应商凭证/);
+    assert.equal(await fact('最近进展'), '未采集');
+    assert.equal(await fact('累计用量'), '未采集');
+    await detail.locator('[data-audit-target="run-' + run + '"]').click();
+    await page.locator('#auditPanel').getByText(/执行席已释放 · 费用待核/).first().waitFor();
+    assert.equal(await page.locator('#auditQuery').inputValue(), run);
+  } else {
+    assert.equal(await fact('回件时原单'), '受阻');
+    const disposition = closed ? '已处理' : needsEvidence ? '待补证' : '待裁决';
+    assert.equal(await fact('升级处置'), '升级案 #' + caseId + ' · ' + disposition);
+    await detail.getByRole('button', {name:'查看升级案 #' + caseId, exact:true}).click();
+    const card = page.locator('#escalationList [data-escalation-case="' + caseId + '"][open]');
+    await card.waitFor();
+    assert((await card.innerText()).includes('#' + run + ' · 尝试'));
+    const status = suggested ? '待裁决 · 建议补证' : disposition;
+    assert((await card.locator('summary').innerText()).endsWith(' · ' + status));
+    const group = closed ? '已处理' : needsEvidence || suggested ? '待补证、设计或复验' : '待我决定';
+    assert.equal(await card.locator('..').locator('h3').innerText(), group + ' · 1');
+    assert.equal(await card.locator('[data-report-run="' + run + '"] p').innerText(),
+      '操作 #' + run + ' · 尝试 ' + (suggested ? 1 : 2) + ' · 制作');
+  }
+  await page.goBack();
+  await selected.waitFor();
+  assert.equal(await selected.getAttribute('aria-pressed'), 'true');
+  if (needsEvidence) {
+    await onlyAlerts.uncheck();
+    await issue.selectOption('');
+    await count(2);
+    const earlier = page.locator('#agentTree [data-agent-id="R' + previous + '"]');
+    await earlier.click();
+    assert.equal(await fact('升级处置'), '升级案 #' + caseId + ' · 历史上报');
+    assert.equal(await fact('告警'), '无');
+    await detail.getByRole('button', {name:'查看升级案 #' + caseId, exact:true}).click();
+    const history = page.locator('#escalationList [data-escalation-case="' + caseId +
+      '"][open] [data-report-run="' + previous + '"]');
+    await history.waitFor();
+    assert.equal(await history.locator('p').innerText(), '操作 #' + previous + ' · 尝试 1 · 制作');
+    assert(await history.evaluate(node=>document.activeElement===node));
+    await page.goBack();
+    await earlier.waitFor();
+    assert.equal(await earlier.getAttribute('aria-pressed'), 'true');
+  }
+}
+
 async function main() {
   const [port, parent, child, job, title] = process.argv.slice(2);
   assert(/^\d+$/.test(port) && Number(port) > 1024 && Number(port) <= 65535 && Number(port) !== 17836);
-  if (parent === 'audit') assert(/^[1-9]\d*$/.test(child));
+  const resolution = ['cost_pending','suggested','needs_evidence','decision_pending','closed'].includes(parent);
+  if (parent === 'audit' || resolution) {
+    assert(/^[1-9]\d*$/.test(child));
+    if (resolution && parent !== 'cost_pending') assert(/^[1-9]\d*$/.test(job));
+    if (parent === 'needs_evidence') assert(/^[1-9]\d*$/.test(title) && title !== child);
+  }
   else {
     assert([parent, child].every(value => /^A[1-9]\d*$/.test(value)));
     assert(/^[1-9]\d*$/.test(job));
@@ -176,6 +260,7 @@ async function main() {
     // Captured only by the Python test process for this disposable browser.
     console.log(pair);
     if (parent === 'audit') await auditWalkthrough(page, child);
+    else if (resolution) await resolutionWalkthrough(page, parent, child, job, title);
     else await walkthrough(page, origin, parent, child, job, title, unblocks);
     assert.equal(faults, 0);
     assert.deepEqual(denied, []);

@@ -885,6 +885,13 @@ main :is(.panel,summary,[tabindex="-1"]){scroll-margin-block:14px}
       <label for="agentSearch">筛选会话</label>
       <input id="agentSearch" type="search" placeholder="名称、会话编号、工单号或模型">
       <label class="row"><input id="agentOnlyAlerts" type="checkbox">仅异常</label>
+      <label for="agentIssue">核查事项</label>
+      <select id="agentIssue">
+        <option value="">全部事项</option>
+        <option value="cost_pending">费用待核</option>
+        <option value="decision_pending">原单待裁决（含待补证）</option>
+        <option value="escalation_followup">设计或集成复验中</option>
+      </select>
     </div>
     <div class="agent-columns">
       <section class="overview-block" aria-labelledby="agentTreeTitle">
@@ -2799,7 +2806,10 @@ const agentLabels = {
   provider:{codex:"Codex","deepseek-harness":"DeepSeek Harness",antigravity:"Antigravity","claude-code":"Claude Code",other:"其他"},
   activity:{running:"执行中",waiting:"等待",blocked:"阻塞",idle:"空闲",ended:"已结束",uncertain:"待核",failed:"失败"},
   liveness:{fresh:"近期有心跳",stale:"心跳过期",unknown:"未采集",ended:"已结束"},
-  alerts:{offline:"失联",stalled:"进展停滞",duplicate:"疑似重复",uncertain:"待核",blocked:"阻塞",failed:"失败"}
+  receipt:{blocked:"受阻",returned:"退回",queued:"排队",acceptance:"待签收"},
+  escalation:{open:"待裁决",planning:"设计单办理中",planned:"子项待集成复验",closed:"已处理",history:"历史上报"},
+  alerts:{offline:"失联",stalled:"进展停滞",duplicate:"疑似重复",uncertain:"执行待核",blocked:"阻塞",failed:"失败",
+    cost_pending:"费用待核",decision_pending:"原单待裁决",escalation_followup:"设计或集成复验中"}
 };
 let agentSelection = null;
 const foldedAgents = new Set();
@@ -2809,6 +2819,9 @@ const agentId = value => Number.isSafeInteger(value) && value > 0;
 const agentString = value => typeof value === "string" && value.trim() ? value.trim() : agentUnknown;
 const agentTimestamp = value => agentId(value) && value <= 8640000000000 ? new Date(value * 1000).toLocaleString("zh-CN",{hour12:false}) : agentUnknown;
 const agentAlerts = row => Array.isArray(row.alerts) ? row.alerts : [];
+const agentAlertText = row => agentAlerts(row).map(flag=>
+  flag==="decision_pending" && agentNeedsEvidence(row) ?
+    "原单待补证" : agentLabel("alerts",flag)).join("、");
 const agentAbnormal = row => agentAlerts(row).length > 0 || row.liveness==="stale" ||
   ["blocked","uncertain","failed"].includes(row.activity);
 
@@ -2817,6 +2830,7 @@ function resetAgentView() {
   foldedAgents.clear();
   $("agentSearch").value = "";
   $("agentOnlyAlerts").checked = false;
+  $("agentIssue").value = "";
   renderAgents();
 }
 function agentLiveness(row) {
@@ -2840,8 +2854,12 @@ function agentDetails(row) {
     ["数据来源",agentLabel("source",row.source)],["更新时间",agentTimestamp(row.updated)],
     ["存活",agentLiveness(row)],["最近心跳",agentTimestamp(row.heartbeat)],
     ["执行",recordedActivity],["最近进展",agentTimestamp(row.progress)],
-    ["告警",agentAlerts(row).map(alert=>agentLabel("alerts",alert)).join("、") || (Array.isArray(row.alerts) ? "无" : agentUnknown)],
+    ["告警",agentAlertText(row) || (Array.isArray(row.alerts) ? "无" : agentUnknown)],
     ["开始时间",agentTimestamp(row.started)],
+    ...(row.cost_pending===true ? [["执行席","已释放"],["费用","费用待核，是否扣费及金额须核对供应商凭证"]] : []),
+    ...(row.receipt_state ? [["回件时原单",agentLabel("receipt",row.receipt_state)]] : []),
+    ...(agentId(row.escalation?.id) ? [["升级处置","升级案 #"+row.escalation.id+" · "+
+      (agentNeedsEvidence(row) ? "待补证" : agentLabel("escalation",row.escalation.state))]] : []),
     ["供应商",agentLabel("provider",row.provider)],["模型",agentString(row.model)],
     ["推理档",agentString(row.effort)],["速度",agentString(row.tier)],
     ["累计用量",Number.isSafeInteger(row.usage) && row.usage>=0 ? row.usage.toLocaleString("zh-CN")+" tokens" : agentUnknown],
@@ -2863,7 +2881,10 @@ function agentDetails(row) {
   if (availablePage("commandCenter")) {
     if (item) links.append(viewButton("指挥与审批",()=>commandFor(item)));
     if (agentId(row.run) && state.team.command_center?.audit) links.append(auditLink("run",row.run));
-    if (Array.isArray(state.team.escalations?.cases)) links.append(viewButton("升级上报与接续",()=>openEscalations()));
+    if (agentId(row.escalation?.id))
+      links.append(viewButton("查看升级案 #"+row.escalation.id,()=>openEscalations(row.escalation.id,
+        row.escalation.state==="history" ? row.run : null)));
+    else if (Array.isArray(state.team.escalations?.cases)) links.append(viewButton("升级上报与接续",()=>openEscalations()));
   }
   if (links.childElementCount) detail.append(links);
 }
@@ -2881,7 +2902,8 @@ function agentTreeNode(row,children,visible,visited,filtering,matchedAlerts) {
   button.disabled = matchedAlerts !== null && !matchedAlerts.has(row.id);
   button.setAttribute("aria-pressed",String(row.id===agentSelection));
   button.append(el("span",row.id+" · "+agentLabel("role",row.role)),
-    el("span",[row.liveness==="stale" ? "心跳过期" : agentLabel("activity",row.activity),agentId(row.job) ? "#"+row.job : "",agentAbnormal(row) ? "异常" : ""].filter(Boolean).join(" · ")));
+    el("span",[row.liveness==="stale" ? "心跳过期" : agentLabel("activity",row.activity),agentId(row.job) ? "#"+row.job : "",
+      agentAlertText(row) || (agentAbnormal(row) ? "异常" : "")].filter(Boolean).join(" · ")));
   item.append(button);
   const descendants = children.get(row.id)?.filter(child=>visible.has(child.id) && !visited.has(child.id)) || [];
   if (descendants.length) {
@@ -2939,7 +2961,8 @@ function renderAgents() {
   text("agentSnapshot",projectionHealth+" · "+agentTimestamp(projection.at)+coverage);
   const query = $("agentSearch").value.trim().toLowerCase();
   const problems = $("agentOnlyAlerts").checked;
-  const matches = allRows.filter(row=>(!problems || agentAbnormal(row)) &&
+  const issue = $("agentIssue").value;
+  const matches = allRows.filter(row=>(!problems || agentAbnormal(row)) && (!issue || agentAlerts(row).includes(issue)) &&
     [row.id,agentLabel("role",row.role),row.model,agentId(row.job) ? "#"+row.job : ""]
       .some(value=>typeof value==="string" && value.toLowerCase().includes(query)));
   text("agentMatches",matches.length+" / "+rows.size);
@@ -2964,7 +2987,7 @@ function renderAgents() {
   const visited = new Set();
   // Use roots first, then show any remaining records with inconsistent ancestry.
   for (const row of [...allRows.filter(row=>!rows.has(row.parent)),...allRows]) {
-    if (visible.has(row.id) && !visited.has(row.id)) list.append(agentTreeNode(row,children,visible,visited,Boolean(query || problems),problems ? matchIds : null));
+    if (visible.has(row.id) && !visited.has(row.id)) list.append(agentTreeNode(row,children,visible,visited,Boolean(query || problems || issue),problems || issue ? matchIds : null));
   }
   tree.append(matches.length ? list : el("p",rows.size ? "没有符合筛选条件的会话。" : projection.ok===false ? "来源核查异常，当前没有可确认的会话记录。" : "暂无会话。","empty"));
   agentDetails(rows.get(agentSelection));
@@ -2980,6 +3003,7 @@ function renderAgents() {
 }
 $("agentSearch").oninput = renderAgents;
 $("agentOnlyAlerts").onchange = renderAgents;
+$("agentIssue").onchange = renderAgents;
 $("agentDispatch").onclick = () => navigate("ops",()=>{
   $("opsToggle").focus({preventScroll:true});
   $("opsToggle").scrollIntoView({block:"center"});
@@ -8831,11 +8855,29 @@ function escalationContext(id) {
   return {suggested:rank.suggested,base:rank.base,effective:rank.effective,reason,resourceBlocked,sprint,status,channel};
 }
 
+function escalationEvidence(row) {
+  if (row.state!=="open") return null;
+  // Mirror the original case's decision history. Raising or renewing never supplies evidence.
+  const latest = Array.isArray(row.history) && row.history.findLast(entry=>
+    ["reject","resume","supplement"].includes(entry?.decision));
+  if (latest) return latest.decision==="supplement" ? null : "required";
+  // First-time blockers keep their triage group without imposing any decision gate.
+  return row.report?.kind==="blocked" ? "suggested" : null;
+}
+
+function agentNeedsEvidence(row) {
+  return row.escalation?.state==="open" && escalationRows().some(item=>item.id===row.escalation.id &&
+    item.job===row.job && item.run===row.run && escalationEvidence(item)==="required");
+}
+
 function escalationCard(row,open,context) {
   const card = el("details",null,"revision");
   card.dataset.escalationCase = String(row.id);
   card.open = open;
-  const status = row.overdue && row.state!=="closed" ? "期限已到 · 待核查" : escalationStates[row.state] || "待核查";
+  const evidence = escalationEvidence(row);
+  const status = row.overdue && row.state!=="closed" ? "期限已到 · 待核查" :
+    evidence==="required" ? "待补证" : evidence==="suggested" ? "待裁决 · 建议补证" :
+    escalationStates[row.state] || "待核查";
   card.append(el("summary","#"+row.id+" · 原单 #"+row.job+" · "+status));
   const source = row.report || {};
   const severity = Number.isInteger(source.severity) && source.severity>=0 && source.severity<=3 ? "S"+source.severity : "";
@@ -8879,6 +8921,16 @@ function escalationCard(row,open,context) {
     const time = Number.isSafeInteger(entry.at) ? entry.at : Number.isSafeInteger(entry.time) ? entry.time : 0;
     const event = el("li");
     event.append(el("strong",name),el("small",time ? " · "+format(time) : ""));
+    if (type==="report") {
+      const validRun = Number.isSafeInteger(entry.run) && entry.run>0;
+      const attempt = Number.isSafeInteger(entry.attempt) && entry.attempt>0 ? "尝试 "+entry.attempt : "次数待核";
+      const phase = entry.phase==="work" ? "制作" : entry.phase==="review" ? "独验" : "阶段待核";
+      if (validRun) {
+        event.dataset.reportRun = String(entry.run);
+        event.tabIndex = -1;
+      }
+      event.append(el("p",[(validRun ? "操作 #"+entry.run : "原操作待核"),attempt,phase].join(" · ")));
+    }
     const reason = escalationText(entry.reason || entry.integration);
     if (reason) event.append(el("p",reason,"prose"));
     if (type==="replan") {
@@ -8926,9 +8978,8 @@ function renderEscalations(model) {
   const expanded = new Set(Array.from(list.querySelectorAll("details[open]"),node=>Number(node.dataset.escalationCase)));
   const groups = new Map([["待我决定",[]],["待补证、设计或复验",[]],["已处理",[]]]);
   for (const row of rows) {
-    const supplements = Array.isArray(row.history) && row.history.some(entry=>entry?.decision==="supplement");
     const bucket = row.state==="closed" ? "已处理" : row.state==="open" && !row.overdue &&
-      (row.report?.kind!=="blocked" || supplements) ? "待我决定" : "待补证、设计或复验";
+      !escalationEvidence(row) ? "待我决定" : "待补证、设计或复验";
     groups.get(bucket).push(row);
   }
   list.replaceChildren();
@@ -8940,15 +8991,18 @@ function renderEscalations(model) {
   if (!rows.length) list.append(el("p","当前项目暂无升级上报。","empty"));
 }
 
-function openEscalations(id=null) {
+function openEscalations(id=null,reportRun=null) {
   if (!Array.isArray(state?.team?.escalations?.cases)) return;
   navigate("commandCenter",()=>{
     escalationFocus = id;
     escalationRenderKey = null;
     show("escalationPanel",true);
     renderEscalations(state.team.escalations);
+    const selector = '[data-escalation-case="'+id+'"] ';
+    const report = Number.isSafeInteger(reportRun) &&
+      $("escalationList").querySelector(selector+'[data-report-run="'+reportRun+'"]');
     const target = id==null ? $("escalationPanel") :
-      $("escalationList").querySelector('[data-escalation-case="'+id+'"] summary') || $("escalationPanel");
+      report || $("escalationList").querySelector(selector+"summary") || $("escalationPanel");
     target.focus({preventScroll:true});
     target.scrollIntoView({block:"start"});
   });

@@ -45,6 +45,8 @@ fn host(port: u16, run: u64, first: &Value, last: &Value, seat: &Value) -> Value
     let event = last["event"].as_str();
     let success = event == Some("receipt") && facts["valid"] == true;
     let (activity, liveness, runner) = match event {
+        // A local release is terminal for the executor only. No receipt or meter is implied.
+        Some("cost_pending") => ("ended", "ended", false),
         Some("receipt") if success => ("ended", "ended", false),
         Some("receipt" | "sealed" | "replacement") => ("failed", "ended", false),
         Some("launched" | "reserved") if seat["run"] == run && seat["state"] == "held" => {
@@ -87,8 +89,13 @@ fn host(port: u16, run: u64, first: &Value, last: &Value, seat: &Value) -> Value
     } else {
         None
     };
+    let receipt_state = (event == Some("receipt"))
+        .then(|| facts["next_state"].as_str())
+        .flatten()
+        .filter(|s| matches!(*s, "blocked" | "returned" | "queued" | "acceptance"));
     json!({
         "id":format!("R{run}"),"job":first["job"],"run":run,"parent":null,
+        "cost_pending":event == Some("cost_pending"),"receipt_state":receipt_state,
         "source":"host","role":role,"provider":provider,
         "activity":activity,"liveness":liveness,"runner":runner,"heartbeat":null,
         "updated":last["time"],"started":first["time"],"progress":if success{last["time"].as_u64()}else{None},
@@ -131,6 +138,14 @@ fn alerts(rows: &mut [Value], at: u64) {
         if row["liveness"] == "stale" {
             flags.push("offline");
         }
+        if row["cost_pending"] == true {
+            flags.push("cost_pending");
+        }
+        match row["escalation"]["state"].as_str() {
+            Some("open") => flags.push("decision_pending"),
+            Some("planning" | "planned") => flags.push("escalation_followup"),
+            _ => {}
+        }
         row["alerts"] = json!(flags);
     }
 }
@@ -149,6 +164,16 @@ pub(super) fn project(db: &SqliteLedger, status: &Value, port: u16, epoch: &str,
     for row in &mut rows {
         row["sprint"] = json!(row["job"].as_u64().and_then(|j| sprints.get(&j)));
     }
+    let (total_host, valid) = append_hosts(&mut rows, status, port);
+    ok &= valid;
+    alerts(&mut rows, at);
+    json!({"at":at,"ok":ok,"rows":rows,"total_host":total_host})
+}
+
+fn append_hosts(rows: &mut Vec<Value>, status: &Value, port: u16) -> (usize, bool) {
+    let audit = &status["team"]["command_center"]["audit"];
+    let cases = &status["team"]["escalations"]["cases"];
+    let mut ok = cases.is_array();
     // The authenticated event stream is ordered. A later recovery receipt supersedes
     // uncertainty, never the converse by time sorting or guessed job state.
     let mut history: BTreeMap<u64, (&Value, &Value)> = BTreeMap::new();
@@ -175,16 +200,76 @@ pub(super) fn project(db: &SqliteLedger, status: &Value, port: u16, epoch: &str,
             }
         }
     }
-    let total_host = history.len();
-    let seat = &status["executor_seat"];
-    for (position, (&run, &(first, last))) in history.iter().rev().enumerate() {
-        if position < RECENT || seat["run"] == run {
-            rows.push(host(port, run, first, last, seat));
+    // Reopening the same cause moves case.run to the new report. Earlier reports
+    // retain a link to the case but must never inherit its current action.
+    let mut links = BTreeMap::new();
+    for case in cases.as_array().into_iter().flatten() {
+        let current = match case["state"].as_str() {
+            Some(state @ ("open" | "planning" | "planned" | "closed")) => state,
+            _ => {
+                ok = false;
+                continue;
+            }
+        };
+        let reports = case["history"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry["event"] == "report" && entry["run"] != case["run"]);
+        for report in std::iter::once(case).chain(reports) {
+            let (Some(run), Some(id)) = (report["run"].as_u64(), case["id"].as_u64()) else {
+                ok = false;
+                continue;
+            };
+            let Some(&(first, last)) = history.get(&run) else {
+                ok = false;
+                continue;
+            };
+            if id == 0
+                || first["job"] != case["job"]
+                || first["attempt"] != report["attempt"]
+                || first["phase"] != report["phase"]
+                || last["event"] != "receipt"
+                || last["facts"]["valid"] != true
+                || !matches!(
+                    (
+                        first["phase"].as_str(),
+                        last["facts"]["next_state"].as_str()
+                    ),
+                    (Some("work"), Some("blocked")) | (Some("review"), Some("returned"))
+                )
+            {
+                ok = false;
+                continue;
+            }
+            let state = if case["run"] == run {
+                current
+            } else {
+                "history"
+            };
+            links.insert(run, json!({"id":id,"state":state}));
         }
     }
-    alerts(&mut rows, at);
-    json!({"at":at,"ok":ok,"rows":rows,"total_host":total_host})
+    let seat = &status["executor_seat"];
+    for (position, (&run, &(first, last))) in history.iter().rev().enumerate() {
+        let link = links.remove(&run);
+        let unresolved = last["event"] == "cost_pending"
+            || link
+                .as_ref()
+                .is_some_and(|v| v["state"] != "closed" && v["state"] != "history");
+        if position < RECENT || seat["run"] == run || unresolved {
+            let mut row = host(port, run, first, last, seat);
+            if let Some(link) = link {
+                row["escalation"] = link;
+            }
+            rows.push(row);
+        }
+    }
+    (history.len(), ok)
 }
+
+#[cfg(test)]
+mod disposition_tests;
 
 #[cfg(test)]
 mod tests {
