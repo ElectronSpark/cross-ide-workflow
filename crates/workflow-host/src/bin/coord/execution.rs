@@ -587,7 +587,21 @@ impl Job<'_> {
         if self.gate["remaining"].as_u64().is_some_and(|n| n > 0) {
             return Ok(wait("已有额度或旧额度尚未核销，等待原许可"));
         }
-        if self.gate["failures"].as_u64().is_some_and(|n| n > 0)
+        let terminal = &self.team["resource_center"]["models"]["account_exhaustion"];
+        let isolated = self.gate["failures"] == 1
+            && terminal["run"].is_u64()
+            && terminal["job"] != *id
+            && self.card["attempt"] == 0
+            && rows(&self.center["audit"]["operations"])
+                .iter()
+                .rev()
+                .find(|op| op["event"] == "receipt")
+                .is_some_and(|op| {
+                    op["run"] == terminal["run"]
+                        && op["job"] == terminal["job"]
+                        && op["facts"]["provider"]["account_exhaustion"] == *terminal
+                });
+        if (self.gate["failures"].as_u64().is_some_and(|n| n > 0) && !isolated)
             || self.gate["cooldown"].as_u64().is_some_and(|n| n > self.now)
             || self.card["error"] != ""
         {
@@ -841,12 +855,16 @@ impl Job<'_> {
 }
 
 pub fn step(s: &Value, policy: &Value, id: u64, now: u64) -> Result<Value, String> {
-    let evidence = text(&policy["id"])
+    let mut evidence = text(&policy["id"])
         .filter(|name| !name.contains('\0') && name.chars().count() <= 140)
         .map(|name| format!("本机工程授权 {name} · 原工单 #{id}"))
         .ok_or("缺少有效本机授权编号")?;
     let rules = policy["jobs"].as_array().ok_or("缺少工单授权清单")?;
     let rule = one(rules.iter().filter(|r| r["id"] == id)).ok_or("原工单没有唯一授权")?;
+    if policy.get("routine").is_some() {
+        let fp = text(&rule["fingerprint"]).ok_or("missing fingerprint")?;
+        evidence.push_str(&format!(" · R1 {}", fp.get(..12).ok_or("original")?));
+    }
     let complexity = match rule["complexity"].as_str() {
         Some("complex") => Complexity::Complex,
         Some("simple") => Complexity::Simple,

@@ -6,6 +6,10 @@ mod coverage;
 mod execution;
 #[path = "coord/plan.rs"]
 mod plan;
+#[path = "coord/resident.rs"]
+mod resident;
+#[path = "coord/routine.rs"]
+mod routine;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -52,6 +56,10 @@ fn scope(s: &Value, p: &mut Value, dir: &Path) -> Result<(), String> {
     {
         return Err("project, epoch, health or stop gate changed".into());
     }
+    routine::derive(s, p, dir)?;
+    validate_jobs(s, p, dir)
+}
+fn validate_jobs(s: &Value, p: &mut Value, dir: &Path) -> Result<(), String> {
     for r in p["jobs"].as_array_mut().ok_or("missing jobs")? {
         let id = r["id"].as_u64().ok_or("invalid id")?;
         let j = item(s, id)?;
@@ -246,9 +254,15 @@ fn bind(c: &client::Client, dir: &Path, s: &Value, p: &Value, id: u64) -> Result
 fn run() -> Result<(), String> {
     let args: Vec<_> = env::args().skip(1).collect();
     let [mode, home, root, port, state, manifest, pin, verb] = &args[..] else {
-        return Err("MODE HOME ROOT PORT STATE POLICY SHA256 inventory|preview|once|run".into());
+        return Err(
+            "MODE HOME ROOT PORT STATE POLICY SHA256 inventory|preview|once|run|watch|supervise"
+                .into(),
+        );
     };
-    if !matches!(verb.as_str(), "inventory" | "preview" | "once" | "run") {
+    if !matches!(
+        verb.as_str(),
+        "inventory" | "preview" | "once" | "run" | "watch" | "supervise"
+    ) {
         return Err("invalid mode".into());
     }
     let dir = Path::new(state);
@@ -265,7 +279,11 @@ fn run() -> Result<(), String> {
         let mut p = read(Path::new(manifest), pin)?;
         let s = c.status()?;
         scope(&s, &mut p, dir)?;
-        println!("{}", coverage::inspect(&s, &p)?);
+        let mut report = coverage::inspect(&s, &p)?;
+        if let Some(checks) = p.get("proof_checks") {
+            report["proof_checks"] = checks.clone()
+        }
+        println!("{report}");
         return Ok(());
     }
     let lock = File::options()
@@ -286,15 +304,50 @@ fn run() -> Result<(), String> {
     {
         return Err("selfhost requires its original journal directory".into());
     }
+    let resident = verb == "watch";
+    if verb == "supervise" {
+        drop(lock);
+        return resident::supervise(dir, &args);
+    }
+    let mut monitor = resident::Monitor::default();
     let mut waiting = Instant::now();
     let mut last = None;
     let mut prev = String::new();
     let mut changes = 0;
     loop {
-        clear(dir)?;
+        if resident && fs::symlink_metadata(dir.join("STOP")).is_ok() {
+            return Ok(());
+        }
+        if !resident {
+            clear(dir)?;
+        }
         let mut p = read(Path::new(manifest), pin)?;
-        let s = c.status()?;
+        if resident && p["routine"]["enabled"] != true {
+            return Err("project authority disabled".into());
+        }
+        let s = match c.status() {
+            Ok(s) => s,
+            Err(_) if resident => {
+                monitor.sleep(dir, mode == "pilot", "host-offline", &Value::Null);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        if resident
+            && (s["paused"] != false
+                || s["team"]["command_center"]["audit"]["ok"] != true
+                || s["issue"] != "")
+        {
+            monitor.sleep(dir, mode == "pilot", "paused-or-audit", &s);
+            continue;
+        }
         scope(&s, &mut p, dir)?;
+        if resident && fs::symlink_metadata(dir.join("pending")).is_ok() {
+            if c.reconcile(dir) != Ok(true) {
+                monitor.sleep(dir, mode == "pilot", "receipt-required", &s);
+            }
+            continue;
+        }
         let coverage = coverage::inspect(&s, &p)?;
         let unresolved = coverage["unresolved"].as_array().ok_or("coverage")?;
         let busy = s["busy"] == true
@@ -312,6 +365,10 @@ fn run() -> Result<(), String> {
                 Value::Null
             };
             if action["observe"] != true && action["body"]["op"] != "detach_charge" {
+                if resident {
+                    monitor.sleep(dir, mode == "pilot", "reconcile-original", &s);
+                    continue;
+                }
                 println!("{coverage}");
                 return Err("unresolved operation: check original receipt, do not resend".into());
             }
@@ -331,6 +388,17 @@ fn run() -> Result<(), String> {
             return Ok(());
         }
         if !a["wait"].is_null() {
+            if resident {
+                let state = if busy {
+                    "busy"
+                } else if a["observe"] == true {
+                    "observe"
+                } else {
+                    "waiting"
+                };
+                monitor.sleep(dir, mode == "pilot", state, &s);
+                continue;
+            }
             if !busy && s["team"]["gateway"]["codex"]["enabled"] == false {
                 println!("{coverage}");
             }
@@ -371,12 +439,27 @@ fn run() -> Result<(), String> {
         }
         let version = s["team"]["version"].as_u64().ok_or("no revision")?;
         if last.is_some_and(|v| version <= v)
-            || changes >= 16 * p["jobs"].as_array().ok_or("jobs")?.len() + 8
+            || changes >= 16 * s["items"].as_array().ok_or("items")?.len() + 8
         {
             return Err("no progress or action bound reached".into());
         }
         clear(dir)?;
-        c.submit(dir, &s, &a)?;
+        if read(Path::new(manifest), pin).is_err() {
+            return Err("authorization changed".into());
+        }
+        if let Err(error) = c.submit(dir, &s, &a) {
+            if resident && fs::symlink_metadata(dir.join("pending")).is_ok() {
+                continue;
+            }
+            if resident
+                && clear(dir).is_ok()
+                && c.status().is_ok_and(|now| now["revision"] != s["revision"])
+            {
+                monitor.sleep(dir, mode == "pilot", "changed", &s);
+                continue;
+            }
+            return Err(error);
+        }
         if a["area"] == "board" {
             bind(&c, dir, &s, &p, a["body"]["id"].as_u64().ok_or("job")?)?
         }
@@ -391,6 +474,10 @@ fn run() -> Result<(), String> {
 fn main() {
     if let Err(e) = run() {
         eprintln!("{e}");
-        std::process::exit(1)
+        std::process::exit(if env::args().next_back().as_deref() == Some("watch") {
+            78
+        } else {
+            1
+        })
     }
 }

@@ -339,7 +339,9 @@ impl<'a> Office<'a> {
         if !self.ordered(&groups) {
             return None;
         }
-        if self.items.values().any(|j| j["state"] == "returned") {
+        if self.items.values().any(|j| {
+            j["state"] == "returned" || j["state"] == "acceptance" || j["state"] == "blocked"
+        }) {
             return (groups != self.groups).then_some(groups);
         }
         let mut insert_at = 1;
@@ -492,6 +494,7 @@ fn sprint_plan<'a>(office: &Office<'_>, policy: &'a Policy) -> Result<SprintPlan
 /// Plan exactly one action against the complete controller status. The caller
 /// supplies the bound policy and applies the host's revision and request guards.
 pub fn plan(s: &Value, policy: &Value) -> Result<Value, String> {
+    let local_wait = policy.get("local_wait").and_then(Value::as_array);
     let policy: Policy = serde_json::from_value(policy.clone()).map_err(|e| e.to_string())?;
     let office = Office::read(s, &policy)?;
     let scheduler = &s["scheduler"];
@@ -521,6 +524,7 @@ pub fn plan(s: &Value, policy: &Value) -> Result<Value, String> {
     let head = office.head();
     if let Some(id) = head
         && office.items[&id]["state"] == "acceptance"
+        && !local_wait.is_some_and(|list| list.contains(&json!(id)))
     {
         return Ok(
             if office.selected(id)

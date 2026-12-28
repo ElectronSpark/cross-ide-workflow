@@ -62,6 +62,16 @@ impl Center {
                 continue;
             }
             if j.state == "acceptance" {
+                // An explicit audited promotion before a settled review has its
+                // own single-group permit. Never let a wider grant skip review.
+                if i != first
+                    && !candidates.is_empty()
+                    && s.native.recorded_scope().is_some_and(|scope| {
+                        scope.len() == 1 && scope.contains(&s.items[first].group)
+                    })
+                {
+                    return self.preferred(s, &candidates, at).or(Some(first));
+                }
                 if i == first
                     && !j.plan.cancelled
                     && !j.plan.held

@@ -35,8 +35,18 @@ mod validation;
 mod web;
 mod workflow;
 
+/// Canonical digest of an original controller command. Private coordinator
+/// recovery records never need a copy of a ticket body or a reason.
+pub fn controller_digest(team_command: bool, bytes: &[u8]) -> Result<String, String> {
+    if team_command {
+        team::controller_digest(bytes)
+    } else {
+        engine::controller_digest(bytes)
+    }
+}
+
 const PROJECT: &str = "workflow-35";
-const BUILD: &str = "5.52.1";
+const BUILD: &str = "5.53.0";
 const REPLAY_DISPUTE_REASON: &str = "重测摘要不一致，暂停新领取";
 const REPLAY_DISPUTE_ACTION: &str = "保留原回报和两份报告，先核对差异，禁止重复派发";
 const ORDER_FLOOR: &[u8] = b"1+order";

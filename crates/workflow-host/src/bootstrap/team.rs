@@ -471,6 +471,10 @@ struct Call {
     expected: u64,
     body: Value,
 }
+pub(super) fn controller_digest(bytes: &[u8]) -> R<String> {
+    serde_json::from_slice::<Call>(bytes).map_err(err)?.digest()
+}
+
 impl Call {
     fn validate_command(&self) -> R<()> {
         if self.request.len() != 36

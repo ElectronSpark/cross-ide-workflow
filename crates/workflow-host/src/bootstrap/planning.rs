@@ -80,6 +80,56 @@ impl Office {
             reason: "fixture".to_string(),
         });
     }
+    fn local_wait(&self, tx: &dyn Tx, j: &Job) -> Result<bool, Error> {
+        if j.state == "blocked"
+            && j.phase == "work"
+            && j.id == j.group
+            && j.run > 0
+            && !j.plan.held
+            && !j.plan.cancelled
+            && self.native.recorded_scope().is_none()
+            && self.items.iter().filter(|i| i.group == j.group).count() == 1
+            && validation::idle(tx)?
+            && !escalation::pending(tx, j.id)?
+        {
+            return Ok(command_center::recovery_operations(tx)?.iter().any(|op| {
+                let provider = &op["facts"]["provider"];
+                op["job"] == j.id
+                    && op["run"] == j.run
+                    && op["attempt"] == j.attempt
+                    && op["phase"] == "work"
+                    && ((op["event"] == "receipt"
+                        && provider["account_exhaustion"]["run"] == j.run
+                        && provider["account_exhaustion"]["job"] == j.id)
+                        || (op["event"] == "cost_pending" && provider["charge"] == "pending"))
+            }));
+        }
+        if j.state != "acceptance"
+            || j.phase != "review"
+            || j.run == 0
+            || j.group != j.id
+            || j.author == j.reviewer
+            || j.candidate.is_empty()
+            || !j.review.starts_with("PASS\n")
+            || j.plan.held
+            || j.plan.cancelled
+            || self.native.recorded_scope().is_some()
+            || self.items.iter().filter(|i| i.group == j.group).count() != 1
+            || !validation::idle(tx)?
+            || escalation::pending(tx, j.id)?
+        {
+            return Ok(false);
+        }
+        Ok(command_center::recovery_operations(tx)?.iter().any(|op| {
+            op["event"] == "receipt"
+                && op["phase"] == "review"
+                && op["job"] == j.id
+                && op["run"] == j.run
+                && op["attempt"] == j.attempt
+                && op["facts"]["valid"] == true
+                && op["facts"]["next_state"] == "acceptance"
+        }))
+    }
     fn order_barrier(&self, tx: &dyn Tx, epoch: &str) -> &'static str {
         if self.paused || !self.issue.is_empty() {
             return "停令或运行故障尚未解除";
@@ -90,6 +140,7 @@ impl Office {
         if self.items.iter().any(|j| {
             j.state != "done"
                 && (j.state != "queued" || j.plan.cancelled || j.attempt != 0 || j.run != 0)
+                && !self.local_wait(tx, j).unwrap_or(false)
                 && !(j.state == "returned"
                     && !j.plan.cancelled
                     && !j.plan.held
@@ -158,7 +209,10 @@ pub(super) fn apply(
             "请逐一列出全部未完成目标，含挂起项。不能重复、遗漏、原序重交或使用子单号。".into(),
         ));
     }
-    if s.items.iter().any(|j| j.state == "returned") {
+    if s.items
+        .iter()
+        .any(|j| matches!(j.state.as_str(), "returned" | "acceptance" | "blocked"))
+    {
         // No editing of a retired group, its peers, or their relative order.
         // Only promote a pristine group, subject to the normal dependency checks.
         let target = change.groups[0];

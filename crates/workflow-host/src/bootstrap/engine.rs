@@ -751,6 +751,9 @@ struct Input {
     title: String,
     detail: String,
     reason: String,
+    // Preserve the exact encoding used by old command receipts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    routine: Option<String>,
 }
 pub(super) fn design_order(s: &mut Office, title: String, text: &str) -> R<u64> {
     if text.lines().any(|l| l.trim().starts_with("- ")) || s.items.iter().any(|j| j.detail == text)
@@ -795,6 +798,11 @@ fn enqueue(s: &mut Office, d: &Input) -> E<()> {
     if parts.len() > 5 {
         return Err(Error::InvalidData);
     }
+    if let Some(scope) = &d.routine
+        && (!matches!(scope.as_str(), "simple" | "complex") || !parts.is_empty() || d.op != "new")
+    {
+        return Err(Error::InvalidData);
+    }
     let group = s.items.len() as u64 + 1;
     let multiple = !parts.is_empty();
     if !multiple {
@@ -806,7 +814,11 @@ fn enqueue(s: &mut Office, d: &Input) -> E<()> {
         s.items.push(Job {
             id,
             group,
-            origin: format!("Web · 目标 {group}"),
+            plan: { let mut plan = team::Plan::default(); if d.routine.is_some(){plan.brief = "本机日常开发候选。仅按原单输出可复核的文本或补丁，包含完整标题、修改和验证方法。".into();} plan },
+            origin: match &d.routine {
+                Some(level) => format!("KM-R1/{level}/{group}"),
+                None => format!("Web · 目标 {group}"),
+            },
             title: if multiple {
                 format!("{title} · {}", k + 1)
             } else {
@@ -975,6 +987,9 @@ fn command_input(bytes: &[u8]) -> R<Input> {
     {
         return Err("请求编号无效".into());
     }
+    if d.routine.is_some() && d.op != "new" {
+        return Err("日常工作分类仅适用于新目标".into());
+    }
     if matches!(
         d.op.as_str(),
         "retry" | "return" | "recover" | "split" | "detach_charge"
@@ -985,6 +1000,14 @@ fn command_input(bytes: &[u8]) -> R<Input> {
     Ok(d)
 }
 
+pub(super) fn controller_digest(bytes: &[u8]) -> R<String> {
+    let original = command_input(bytes)?;
+    use sha2::{Digest, Sha256};
+    Ok(format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&original).map_err(err)?)
+    ))
+}
 pub(super) fn command_receipt(db: &SqliteLedger, bytes: &[u8]) -> R<Value> {
     super::team::filter::strict(bytes)?;
     if !serde_json::from_slice::<Value>(bytes).is_ok_and(|value| value.is_object()) {

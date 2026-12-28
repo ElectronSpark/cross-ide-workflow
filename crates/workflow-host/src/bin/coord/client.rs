@@ -88,6 +88,8 @@ impl Client {
             return Err("本机动作内容过长".into());
         }
         let audit = json!({"request": request, "area": area, "op": op, "expected": version,
+            "digest":workflow_host::bootstrap::controller_digest(area.is_some(),&payload)?,
+            "epoch":fresh["team"]["gateway"]["epoch"],"build":fresh["build"],
             "payload_sha256": format!("{:x}", Sha256::digest(&payload))});
         let mut file = File::create_new(&pending).map_err(|_| UNCONFIRMED)?;
         let audit = serde_json::to_vec(&audit).map_err(|_| UNCONFIRMED)?;
@@ -97,6 +99,9 @@ impl Client {
         drop(file);
         sync_dir(dir).map_err(|_| UNCONFIRMED)?;
 
+        if fs::symlink_metadata(dir.join("STOP")).is_ok() {
+            return Err(UNCONFIRMED.into());
+        }
         let reply = self
             .call(path, Some((&token, &payload)))
             .map_err(|_| UNCONFIRMED)?;
@@ -116,6 +121,59 @@ impl Client {
         sync_dir(dir).map_err(|_| UNCONFIRMED)?;
         fs::remove_file(pending).map_err(|_| UNCONFIRMED)?;
         Ok(())
+    }
+
+    // Do not replay a request whose transport outcome is unknown. The
+    // lookup route compares the entire original request against the ledger.
+    pub fn reconcile(&self, dir: &Path) -> Result<bool, String> {
+        let file = dir.join("pending");
+        let meta = fs::symlink_metadata(&file).map_err(|_| UNCONFIRMED)?;
+        if !meta.is_file() || meta.len() > MAX_BODY as u64 + 2048 {
+            return Err(UNCONFIRMED.into());
+        }
+        let bytes = fs::read(&file).map_err(|_| UNCONFIRMED)?;
+        let rec: Value = serde_json::from_slice(&bytes).map_err(|_| UNCONFIRMED)?;
+        let request = rec["request"].as_str().ok_or(UNCONFIRMED)?;
+        if request.len() != 36 || !request.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+            return Err(UNCONFIRMED.into());
+        }
+        let digest = rec["digest"]
+            .as_str()
+            .filter(|value| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or(UNCONFIRMED)?;
+        let (s, token) = self.read_status()?;
+        if s["paused"] != false
+            || s["team"]["command_center"]["audit"]["ok"] != true
+            || s["build"] != rec["build"]
+            || s["team"]["gateway"]["epoch"] != rec["epoch"]
+        {
+            return Ok(false);
+        }
+        let ledger = if rec["area"].is_string() {
+            "team"
+        } else {
+            "command"
+        };
+        let q = json!({"area":"receipt_query","body":{"request":request,"ledger":ledger,"digest":digest}});
+        let reply = self.call(
+            "POST /api/team",
+            Some((&token, &serde_json::to_vec(&q).map_err(|_| UNCONFIRMED)?)),
+        )?;
+        let result = &reply["result"];
+        if reply["ok"] != true || result["request"] != request || result["matched"] != true {
+            return Ok(false);
+        }
+        let dst = dir.join(format!("action-{request}.json"));
+        if !dst.exists() {
+            fs::hard_link(&file, &dst).map_err(|_| UNCONFIRMED)?;
+            sync_dir(dir).map_err(|_| UNCONFIRMED)?
+        }
+        if fs::read(&dst).ok() != Some(bytes.clone()) || fs::read(&file).ok() != Some(bytes) {
+            return Err(UNCONFIRMED.into());
+        }
+        fs::remove_file(file).map_err(|_| UNCONFIRMED)?;
+        sync_dir(dir).map_err(|_| UNCONFIRMED)?;
+        Ok(true)
     }
 
     fn read_status(&self) -> Result<(Value, String), String> {

@@ -73,9 +73,58 @@ pub(in crate::bootstrap) fn wrapped_receipt_fits(bytes: &[u8], max_original: usi
     })
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Lookup {
+    request: String,
+    ledger: String,
+    digest: String,
+}
+
+fn lookup(db: &SqliteLedger, body: Value) -> R<Value> {
+    let Lookup {
+        request,
+        ledger,
+        digest,
+    } = serde_json::from_value(body).map_err(err)?;
+    if request.len() != 36
+        || !request.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+        || digest.len() != 64
+        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("回执标识无效".into());
+    }
+    db.transact(|tx| {
+        let matched = match ledger.as_str() {
+            "command" => tx
+                .get("web_requests", &request)?
+                .is_some_and(|record| format!("{:x}", Sha256::digest(&record)) == digest),
+            "team" => match tx.get("team_receipts", &format!("1-{request}"))? {
+                Some(bytes) => {
+                    let (prior, reply): (String, R<Value>) =
+                        serde_json::from_slice(&bytes).map_err(|_| Error::InvalidData)?;
+                    prior == digest && reply.is_ok()
+                }
+                None => false,
+            },
+            _ => return Ok(Err("未知回执类型".into())),
+        };
+        Ok(Ok(json!({"request":request,"matched":matched})))
+    })
+    .map_err(err)?
+}
+
 pub(super) fn query(db: &SqliteLedger, actor: u64, bytes: &[u8]) -> R<Value> {
     if actor != 1 {
         return Err("非主控岗位".into());
+    }
+    filter::strict(bytes)?;
+    let mut shape: Value = serde_json::from_slice(bytes).map_err(err)?;
+    if shape["area"] == "receipt_query"
+        && shape["body"]["ledger"].is_string()
+        && shape.as_object().is_some_and(|obj| obj.len() == 2)
+    {
+        return lookup(db, shape["body"].take());
     }
     let original = parse(bytes)?;
     let digest = original.digest()?;
