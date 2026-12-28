@@ -442,19 +442,53 @@ class ContinuitySuite(unittest.TestCase):
     def test_recovery_preflight_requires_audit_script_and_transitive_dependency(self):
         entry = self.checks / 's713_backend.py'
         entry.touch()
-        files = (*runner.CONTINUITY_SCRIPTS, *runner.RECOVERY_SCRIPTS, *runner.AUDIT_DEPENDENCIES)
+        files = (*runner.CONTINUITY_SCRIPTS, *runner.CONTINUITY_DEPENDENCIES,
+                 *runner.RECOVERY_SCRIPTS, *runner.RECOVERY_DEPENDENCIES)
         for name in files:
             (self.checks / name).touch()
-        for name in ('s716_audit.py', 's4b_web.py'):
+        for name, suite in (
+            ('s716_audit.py', 'recovery'), ('s79_trust.py', 'recovery'),
+            ('s4b_web.py', 'continuity'), ('s714_snapshot.py', 'continuity'),
+            ('verify_snapshot.py', 'continuity'),
+        ):
             with self.subTest(missing=name), patch.object(runner, '__file__', str(entry)):
                 path = self.checks / name
                 self.assertEqual(runner.checks_directory(continuity=True, recovery=True), self.checks)
                 path.unlink()
                 try:
-                    with self.assertRaisesRegex(ValueError, 'Required sibling recovery check scripts'):
+                    pattern = f'Required sibling {suite} check scripts'
+                    with self.assertRaisesRegex(ValueError, pattern):
                         runner.checks_directory(continuity=True, recovery=True)
+                    if suite == 'continuity':
+                        with self.assertRaisesRegex(ValueError, pattern):
+                            runner.checks_directory(continuity=True)
+                    else:
+                        self.assertEqual(runner.checks_directory(continuity=True), self.checks)
+                    self.assertEqual(runner.checks_directory(), self.checks)
                 finally:
                     path.touch()
+
+    def test_portable_preflight_excludes_unexecuted_optional_imports(self):
+        entry = self.checks / 's713_backend.py'
+        entry.touch()
+        files = (*runner.CONTINUITY_SCRIPTS, *runner.CONTINUITY_DEPENDENCIES,
+                 *runner.RECOVERY_SCRIPTS, *runner.RECOVERY_DEPENDENCIES,
+                 *runner.REPAIR_SCRIPTS, *runner.REPAIR_DEPENDENCIES,
+                 *runner.REPAIR_SUITE_DEPENDENCIES, *runner.REPLAY_SCRIPTS,
+                 *runner.REPLAY_DEPENDENCIES)
+        omitted = {'s4_mcp.py', 'batch_revision_scan.py'}
+        for name in set(files) - omitted:
+            (self.checks / name).touch()
+        with patch.object(runner, '__file__', str(entry)):
+            self.assertEqual(runner.checks_directory(continuity=True), self.checks)
+            self.assertEqual(runner.checks_directory(continuity=True, recovery=True), self.checks)
+            for suite in ('repair', 'replay'):
+                with self.subTest(suite=suite):
+                    with self.assertRaisesRegex(ValueError, 'Required sibling backend check scripts'):
+                        runner.checks_directory(**{suite: True})
+            (self.checks / 'batch_revision_scan.py').touch()
+            self.assertEqual(runner.checks_directory(repair=True), self.checks)
+            self.assertEqual(runner.checks_directory(replay=True), self.checks)
 
     def test_recovery_requires_audit_marker_and_exact_unit_counts(self):
         def corrupt(phase, stdout, stderr):
@@ -1079,7 +1113,8 @@ class ContinuitySuite(unittest.TestCase):
     def test_missing_pages_scripts_fail_recovery_preflight_only(self):
         entry = self.checks / 's713_backend.py'
         entry.touch()
-        for name in (*runner.CONTINUITY_SCRIPTS, *runner.RECOVERY_SCRIPTS, *runner.AUDIT_DEPENDENCIES):
+        for name in (*runner.CONTINUITY_SCRIPTS, *runner.CONTINUITY_DEPENDENCIES,
+                     *runner.RECOVERY_SCRIPTS, *runner.RECOVERY_DEPENDENCIES):
             (self.checks / name).touch()
         for name in ('test_pr_pages.py', 's716_pages.py', 'pr_audit.py'):
             with self.subTest(name=name), patch.object(runner, '__file__', str(entry)):

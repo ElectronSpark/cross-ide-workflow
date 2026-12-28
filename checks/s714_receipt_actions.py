@@ -14,7 +14,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from s713_backend import InvalidInput, binary, child_environment, digest_matches, isolated
 from s714_settle import command_receipt, operations
-from s79_disaster import active
+from s714_snapshot import active
 from s79_trust import poll
 from s7_native import calls, native, quiet, scoped_budget, trial, wait_for
 

@@ -18,15 +18,22 @@ MARKER = b'WORKFLOW_S7_SYNTHETIC_EXECUTOR_ONLY_V1'
 SCRIPTS = ('s712_escalation.py', 'batch_resume_pilot.py', 'test_batch_git_resume.py', 'smoke.py', 'remote_events.py')
 CONTINUITY_SCRIPTS = ('s714_handoff.py', 's714_settle.py', 's715_roles.py', 's715_delegate.py',
                       's715_boundary.py', 's715_discover.py', 's77.py')
+CONTINUITY_DEPENDENCIES = (
+    'batch_git.py', 'rollout_drill.py', 's4_web.py', 's4b_web.py',
+    's714_snapshot.py', 's76.py', 's77_admit.py', 's77_fair.py', 's77_recovery.py',
+    's77_repair.py', 's77_wake.py', 's79_browser.py', 's79_roles.py', 's7_native.py',
+    'verify_snapshot.py',
+)
 RECOVERY_SCRIPTS = ('s714_receipt_actions.py', 's715_scope.py', 's716_inbox.py',
                     'test_pr_receipt.py', 'test_pr_process.py', 's716_receipt.py',
                     'test_pr_audit.py', 's716_audit.py', 'test_pr_sweep.py',
                     'test_pr_pages.py', 's716_pages.py')
 AUDIT_DEPENDENCIES = ('pr_audit.py', 'pr_receipt.py', 'test_revision_inspection.py',
-                      'test_repair_binding.py', 'batch_git.py', 'batch_revision_scan.py', 's4_web.py',
-                      'rollout_drill.py', 's4_mcp.py', 's4b_web.py', 's77_admit.py', 's77_fair.py',
+                      'test_repair_binding.py', 'batch_git.py', 's4_web.py',
+                      'rollout_drill.py', 's4b_web.py', 's77_admit.py', 's77_fair.py',
                       's77_recovery.py', 's77_repair.py', 's77_wake.py', 's79_roles.py',
                       's7_native.py', 'verify_snapshot.py')
+RECOVERY_DEPENDENCIES = (*AUDIT_DEPENDENCIES, 's79_trust.py')
 REPAIR_SCRIPTS = ('test_repair_receipt.py', 's718_receipt.py', 's718_parallel.py',
                   's719_plan.py', 'test_repair_binding.py', 'test_revision_inspection.py',
                   'test_repair_handoff.py', 's719_handoff.py')
@@ -114,11 +121,12 @@ def checks_directory(continuity=False, recovery=False, repair=False, replay=Fals
     if replay_reports:
         scripts += (*REPORT_SCRIPTS, *REPORT_DEPENDENCIES)
     require(all((checks / script).is_file() for script in scripts), 'Required sibling backend check scripts are unavailable')
-    if continuity:
-        require(all((checks / script).is_file() for script in CONTINUITY_SCRIPTS),
+    if continuity or recovery:
+        require(all((checks / script).is_file()
+                    for script in (*CONTINUITY_SCRIPTS, *CONTINUITY_DEPENDENCIES)),
                 'Required sibling continuity check scripts are unavailable')
     if recovery:
-        require(all((checks / script).is_file() for script in (*RECOVERY_SCRIPTS, *AUDIT_DEPENDENCIES)),
+        require(all((checks / script).is_file() for script in (*RECOVERY_SCRIPTS, *RECOVERY_DEPENDENCIES)),
                 'Required sibling recovery check scripts are unavailable')
     return checks
 

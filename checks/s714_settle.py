@@ -18,7 +18,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE))
 from s4b_web import budget
 from s7_native import MARKER, approval, calls, check_runs, native, quiet, scoped_budget, trial, wait_for
-from s79_disaster import active, snapshot
+from s714_snapshot import active, snapshot
 
 
 def until(check, label):
