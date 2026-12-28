@@ -1,0 +1,293 @@
+//! 升级上报沿原工单留存。上报和到期均不授予执行权。
+use super::{Error, Job, Tx, now, team};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use workflow_application::escalation::Report;
+
+pub(super) const KEY: &str = "escalations_v1";
+const WAIT_SECONDS: u64 = 3600;
+
+#[derive(Default, Deserialize, Serialize)]
+pub(super) struct Book {
+    pub(super) version: u64,
+    pub(super) cases: Vec<Case>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct Case {
+    pub(super) id: u64,
+    pub(super) job: u64,
+    pub(super) run: u64,
+    pub(super) attempt: u64,
+    pub(super) phase: String,
+    pub(super) key: String,
+    pub(super) report: Report,
+    pub(super) level: u8,
+    pub(super) deadline: u64,
+    pub(super) state: String,
+    pub(super) history: Vec<Value>,
+}
+
+impl Case {
+    fn pending(&self) -> bool {
+        matches!(self.state.as_str(), "open" | "planned")
+    }
+
+    fn reported_by(&self, run: u64) -> bool {
+        self.run == run
+            || self
+                .history
+                .iter()
+                .any(|row| row["event"] == "report" && row["run"].as_u64() == Some(run))
+    }
+}
+
+pub(super) fn load(tx: &dyn Tx) -> Result<Book, Error> {
+    tx.get("office", KEY)?
+        .map(|bytes| serde_json::from_slice(&bytes).map_err(|_| Error::InvalidData))
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
+// The enclosing host operation saves the Office and its reader marker in this transaction.
+pub(super) fn save(tx: &mut dyn Tx, book: &mut Book) -> Result<(), Error> {
+    book.version = book
+        .version
+        .checked_add(1)
+        .ok_or(Error::SequenceExhausted)?;
+    tx.put(
+        "office",
+        KEY,
+        serde_json::to_vec(book).map_err(|_| Error::InvalidData)?,
+    )
+}
+
+fn sensitive(text: &str) -> bool {
+    text.chars().any(char::is_control) || team::filter::sensitive(text)
+}
+
+fn redact_report(report: &mut Report) {
+    for text in [&mut report.evidence, &mut report.proposal] {
+        if sensitive(text) {
+            *text = "已脱敏，请由原操作持有人核对".into();
+        }
+    }
+    if report.modules.iter().any(|name| sensitive(name)) {
+        for (index, module) in report.modules.iter_mut().enumerate() {
+            *module = format!("redacted-module-{}", index + 1);
+        }
+    }
+}
+
+pub(super) fn record(tx: &mut dyn Tx, job: &Job, mut report: Report) -> Result<(), Error> {
+    if job.id == 0 || job.run == 0 || !matches!(job.phase.as_str(), "work" | "review") {
+        return Err(Error::InvalidData);
+    }
+    report.validate().map_err(|_| Error::InvalidData)?;
+    let key = report.key();
+    let mut book = load(tx)?;
+    let existing = book
+        .cases
+        .iter()
+        .position(|case| case.job == job.id && case.key == key);
+    if existing.is_some_and(|index| book.cases[index].reported_by(job.run)) {
+        return Ok(());
+    }
+    redact_report(&mut report);
+    let time = now();
+    let deadline = time.saturating_add(WAIT_SECONDS);
+    let entry = json!({
+        "event": "report", "time": time, "run": job.run, "attempt": job.attempt,
+        "phase": job.phase, "report": report,
+    });
+    if let Some(index) = existing {
+        let case = &mut book.cases[index];
+        if case.state == "closed" {
+            case.deadline = deadline;
+        }
+        case.run = job.run;
+        case.attempt = job.attempt;
+        case.phase.clone_from(&job.phase);
+        case.state = "open".into();
+        case.history.push(entry);
+    } else {
+        let id = book
+            .cases
+            .iter()
+            .map(|case| case.id)
+            .max()
+            .unwrap_or_default()
+            .checked_add(1)
+            .ok_or(Error::SequenceExhausted)?;
+        book.cases.push(Case {
+            id,
+            job: job.id,
+            run: job.run,
+            attempt: job.attempt,
+            phase: job.phase.clone(),
+            key,
+            level: report.level(),
+            report,
+            deadline,
+            state: "open".into(),
+            history: vec![entry],
+        });
+    }
+    save(tx, &mut book)
+}
+
+pub(super) fn pending(tx: &dyn Tx, id: u64) -> Result<bool, Error> {
+    Ok(load(tx)?
+        .cases
+        .iter()
+        .any(|case| case.job == id && case.pending()))
+}
+
+fn redact_projection(value: &mut Value) {
+    match value {
+        Value::String(text) if sensitive(text) => *value = Value::Null,
+        Value::Array(values) => values.iter_mut().for_each(redact_projection),
+        Value::Object(values) => values.values_mut().for_each(redact_projection),
+        _ => {}
+    }
+}
+
+pub(super) fn view(tx: &dyn Tx) -> Result<Value, Error> {
+    let book = load(tx)?;
+    let time = now();
+    let mut rows = Vec::with_capacity(book.cases.len());
+    for case in book.cases {
+        let mut row = serde_json::to_value(&case).map_err(|_| Error::InvalidData)?;
+        redact_projection(&mut row["report"]);
+        redact_projection(&mut row["history"]);
+        row["overdue"] = json!(case.pending() && time >= case.deadline);
+        row["suggested_priority"] = json!(case.report.suggested_priority());
+        rows.push(row);
+    }
+    Ok(json!({"version": book.version, "cases": rows}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bootstrap::Office;
+    use workflow_application::{Ledger, escalation::Kind};
+    use workflow_store::MemoryLedger;
+
+    fn report() -> Report {
+        Report {
+            kind: Kind::Scope,
+            severity: 1,
+            complexity: "complex".into(),
+            modules: vec!["scheduler".into(), "resources".into()],
+            evidence: "两处写集交叠".into(),
+            proposal: "核对持有者".into(),
+        }
+    }
+
+    fn job() -> Job {
+        Job {
+            id: 42,
+            run: 9,
+            attempt: 1,
+            phase: "work".into(),
+            ..Job::default()
+        }
+    }
+
+    #[test]
+    fn original_report_is_retained_and_new_run_reopens_once() {
+        let db = MemoryLedger::default();
+        db.transact(|tx| {
+            let mut job = job();
+            let original = report();
+            record(tx, &job, original.clone())?;
+            let mut book = load(tx)?;
+            assert_eq!(book.version, 1);
+            assert_eq!(
+                book.cases[0].deadline,
+                book.cases[0].history[0]["time"].as_u64().unwrap() + WAIT_SECONDS
+            );
+            assert!(pending(tx, job.id)?);
+            assert!(!pending(tx, job.id + 1)?);
+            book.cases[0].state = "closed".into();
+            book.cases[0].deadline = 0;
+            book.cases[0].history.push(json!({"event": "decision"}));
+            save(tx, &mut book)?;
+            assert!(!pending(tx, job.id)?);
+            record(tx, &job, original.clone())?;
+            assert_eq!(load(tx)?.version, 2);
+
+            let first_job = job.clone();
+            job.run += 1;
+            job.attempt += 1;
+            job.phase = "review".into();
+            let mut repeat = original.clone();
+            repeat.proposal = "补充意见".into();
+            record(tx, &job, repeat.clone())?;
+            record(tx, &job, repeat)?;
+            record(tx, &first_job, original.clone())?;
+            let book = load(tx)?;
+            assert_eq!(book.version, 3);
+            assert_eq!(book.cases.len(), 1);
+            let case = &book.cases[0];
+            assert_eq!(case.report, original);
+            assert_eq!(
+                (case.run, case.attempt, case.phase.as_str()),
+                (10, 2, "review")
+            );
+            assert_eq!(case.state, "open");
+            assert!(case.deadline > 0);
+            assert_eq!(case.history.len(), 3);
+            assert_eq!(case.history[1]["event"], "decision");
+            assert_eq!(case.history[2]["report"]["proposal"], "补充意见");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn old_office_projects_empty_and_feature_follows_first_record() {
+        MemoryLedger::default()
+            .transact(|tx| {
+                let mut office = Office::default();
+                office.put(tx)?;
+                assert_eq!(view(tx)?, json!({"version": 0, "cases": []}));
+                assert!(tx.get("office", KEY)?.is_none());
+                assert!(tx.get("office", "resource_schema")?.is_none());
+                let mut invalid = job();
+                invalid.phase = "check".into();
+                assert_eq!(record(tx, &invalid, report()), Err(Error::InvalidData));
+                invalid.phase = "work".into();
+                invalid.run = 0;
+                assert_eq!(record(tx, &invalid, report()), Err(Error::InvalidData));
+                invalid.run = 9;
+                invalid.id = 0;
+                assert_eq!(record(tx, &invalid, report()), Err(Error::InvalidData));
+
+                let mut confidential = report();
+                confidential.evidence = "token=synthetic-fixture".into();
+                record(tx, &job(), confidential)?;
+                let mut book = load(tx)?;
+                assert!(!book.cases[0].report.evidence.contains("synthetic-fixture"));
+                book.cases[0].deadline = 0;
+                book.cases[0].state = "planned".into();
+                book.cases[0]
+                    .history
+                    .push(json!({"reason": "token=synthetic-fixture"}));
+                save(tx, &mut book)?;
+                let projected = view(tx)?;
+                let row = &projected["cases"][0];
+                assert_eq!(row["overdue"], true);
+                assert_eq!(row["suggested_priority"], 1);
+                assert!(row["history"][1]["reason"].is_null());
+                assert!(pending(tx, job().id)?);
+                assert!(Office::get(tx).is_err());
+                office.put(tx)?;
+                assert_eq!(Office::get(tx)?, office);
+                assert_eq!(tx.get("office", "resource_schema")?, Some(b"1".to_vec()));
+                Ok(())
+            })
+            .unwrap();
+    }
+}

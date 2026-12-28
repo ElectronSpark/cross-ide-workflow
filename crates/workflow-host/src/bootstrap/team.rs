@@ -343,6 +343,7 @@ pub(super) fn view(db: &SqliteLedger, s: &Office, epoch: &str, cfg: &Config) -> 
         let mut v=team.view(s,1);
         v["repair_verifiers"]=json!(registry::available(tx, &team.inbox, epoch)?);
         v["planning"]=planning::view(s,epoch);
+        v["escalations"]=escalation::view(tx)?;
         v["design"]=design::view(tx,s)?;
         v["board"]=project(tx,s,&v["design"])?;
         v["validation_gates"]=validation::gates(tx,s)?;

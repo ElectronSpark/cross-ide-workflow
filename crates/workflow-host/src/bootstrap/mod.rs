@@ -18,6 +18,7 @@ mod deepseek;
 mod defects;
 mod design;
 mod engine;
+mod escalation;
 mod filter_client;
 mod gateway;
 mod planning;
@@ -228,6 +229,9 @@ fn reader_features(tx: &dyn Tx, trust: bool, delivery: bool, stages: bool) -> Re
     }
     if tx.get("office", "dual_v1")?.is_some() {
         features.push("dual-v1");
+    }
+    if tx.get("office", escalation::KEY)?.is_some() {
+        features.push("escalation-v1");
     }
     Ok(if features.is_empty() {
         Value::Null

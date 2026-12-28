@@ -26,6 +26,51 @@ fn pending(db: &SqliteLedger, run: u64) {
 }
 
 #[test]
+fn escalation_recovery_uses_the_original_late_or_manual_receipt() {
+    for manual in [false, true] {
+        let (temp, cfg, db) = setup();
+        let home = temp.path().join("pilot");
+        send(&db, &cfg, 1, "new", 0, 0).unwrap();
+        let req = launch(&db, 0);
+        let dir = simulated_worker(&home, &db, &req);
+        expire_operation(&db);
+        pump(&home, &cfg, &db).unwrap();
+        pending(&db, req.run);
+        let wire = serde_json::to_vec(&ResultFile {
+            run: req.run,
+            thread: session(1),
+            text: ESCALATION_REPLY.into(),
+            fault: String::new(),
+            meter: None,
+        })
+        .unwrap();
+        save(&dir.join("result.json"), &wire).unwrap();
+        if manual {
+            command(&home, &cfg, &db, &recover(req.run)).unwrap();
+        } else {
+            pump(&home, &cfg, &db).unwrap();
+        }
+        let s = Office::snapshot(&db).unwrap();
+        assert_eq!(s.items[0].state, "blocked");
+        assert_eq!(s.items[0].owner, REPORT_OWNER);
+        assert!(s.items[0].candidate.is_empty());
+        assert_eq!(s.native.pending(), None);
+        assert_eq!(s.native.view("test", false, Some(1))["remaining"], 0);
+        assert!(
+            db.transact(|tx| crate::bootstrap::escalation::pending(tx, 1))
+                .unwrap()
+        );
+        let events = audit_run(&db, req.run);
+        let receipt = events.last().unwrap();
+        assert_eq!(receipt["event"], "receipt");
+        let facts = &receipt["facts"];
+        assert_eq!(facts["source"], if manual { "manual" } else { "late" });
+        assert_eq!(facts["result_sha256"], recovery::digest(&wire));
+        assert_eq!(facts["valid"], true);
+    }
+}
+
+#[test]
 fn late_paid_outbox_reuses_original_and_failed_preflight_clears_final_slot() {
     let (temp, cfg, db) = setup();
     let home = temp.path().join("pilot");
@@ -321,9 +366,10 @@ fn old_reservation_with_original_ticket_and_launch_can_still_be_confirmed() {
     let r = db
         .transact(|tx| {
             let before = Office::get(tx)?;
-            let req = dispatch(tx, 0)?;
+            dispatch(tx, 0)?;
             let mut s = Office::get(tx)?;
             let job = &s.items[0];
+            let req = make_request_version(job, false)?;
             let fence = seat::reserve(tx, &before, job)?;
             s.native.reserve_for(req.run, "test", job.group)?;
             operation(

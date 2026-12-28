@@ -17,9 +17,132 @@ fn assignment_only_goes_to_a_work_packet_before_self_check() {
     j.plan.brief = "new scoped brief".into();
     let req = make_request(&j).unwrap();
     assert!(req.prompt.contains(&j.detail) && req.prompt.contains(&j.plan.brief));
+    assert!(req.prompt.contains("ESCALATE") && req.prompt.contains("BLOCKED"));
     j.phase = "check".into();
     let check = make_request(&j).unwrap();
     assert!(!check.prompt.contains(&j.detail) && !check.prompt.contains(&j.plan.brief));
+    assert!(!check.prompt.contains("ESCALATE") && !check.prompt.contains("BLOCKED"));
+}
+
+const ESCALATION_REPLY: &str = concat!(
+    "ESCALATE\n",
+    r#"{"kind":"scope","severity":2,"complexity":"complex","modules":["workflow-host"],"evidence":"此项依赖另一个验收条件","proposal":"请复核当前范围"}"#,
+);
+const BLOCKED_REPLY: &str = concat!(
+    "BLOCKED\n",
+    r#"{"kind":"blocked","severity":2,"complexity":"simple","modules":["workflow-host"],"evidence":"原要求缺少验收环境","proposal":"请补充受测环境"}"#,
+);
+
+#[test]
+fn escalation_work_holds_the_original_task_without_freezing_an_author() {
+    let (_temp, cfg, db) = setup();
+    send(&db, &cfg, 1, "new", 0, 0).unwrap();
+    let work = launch(&db, 0);
+    finish(&db, 0, &work, ESCALATION_REPLY, &session(1));
+
+    let s = Office::snapshot(&db).unwrap();
+    let j = &s.items[0];
+    assert_eq!(j.state, "blocked");
+    assert_eq!(j.phase, "work");
+    assert_eq!(j.owner, REPORT_OWNER);
+    assert_eq!(j.run, work.run);
+    assert!(j.candidate.is_empty() && j.author.is_empty());
+    assert_eq!(s.native.pending(), None);
+    assert_eq!(s.native.view("test", false, Some(1))["remaining"], 0);
+    assert_eq!(executor_seat(&db).unwrap()["state"], "free");
+    db.transact(|tx| {
+        assert!(super::super::escalation::pending(tx, 1)?);
+        let project = contexts::for_job(tx, &s, j.id)?.inspect()?;
+        let task = project.get(TaskId(j.task)).unwrap();
+        assert!(task.history().is_empty());
+        assert_eq!(task.ticket().unwrap().owner, WORKER.actor);
+        Ok(())
+    })
+    .unwrap();
+
+    let head = db.head().unwrap();
+    for (n, op) in ["retry", "accept", "return", "split"]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(send(&db, &cfg, (n + 2) as u64, op, j.id, j.attempt).is_err());
+    }
+    assert_eq!(head, db.head().unwrap());
+}
+
+#[test]
+fn escalation_review_returns_existing_branch_and_stops_automatic_revision() {
+    for thread_matches in [true, false] {
+        let (_temp, cfg, db) = setup();
+        send(&db, &cfg, 1, "new", 0, 0).unwrap();
+        let work = launch(&db, 0);
+        finish(&db, 0, &work, "候选", &session(1));
+        let check = launch(&db, 0);
+        finish(&db, 0, &check, "CLEAN", &session(2));
+        let review = launch(&db, 0);
+        assert!(review.prompt.contains("PASS") && review.prompt.contains("ESCALATE"));
+        let before = Office::snapshot(&db).unwrap();
+        let reviewer = if thread_matches {
+            session(2)
+        } else {
+            session(3)
+        };
+        finish(&db, 0, &review, BLOCKED_REPLY, &reviewer);
+        let s = Office::snapshot(&db).unwrap();
+        let j = &s.items[0];
+        let operations = audit_run(&db, review.run);
+        let receipt = &operations.last().unwrap()["facts"];
+        assert_eq!(j.candidate, "候选");
+        assert_eq!(receipt["valid"], thread_matches);
+        db.transact(|tx| {
+            assert_eq!(super::super::escalation::pending(tx, j.id)?, thread_matches);
+            let project = contexts::for_job(tx, &s, j.id)?.inspect()?;
+            let task = project.get(TaskId(j.task)).unwrap();
+            let branch = task.history().last().unwrap().reviews.first().unwrap();
+            if thread_matches {
+                assert!(matches!(
+                    branch.decision.as_ref().unwrap().verdict,
+                    Verdict::Return(_)
+                ));
+            } else {
+                assert!(branch.open());
+            }
+            Ok(())
+        })
+        .unwrap();
+        if thread_matches {
+            assert_eq!(j.owner, REPORT_OWNER);
+            assert_eq!(j.state, "returned");
+            assert_eq!(j.phase, "work");
+            assert_eq!(j.review, BLOCKED_REPLY);
+            assert!(j.binding.is_none());
+            assert_eq!(receipt["binding"], json!(before.items[0].binding));
+            assert_eq!(s.native.view("test", false, Some(1))["remaining"], 0);
+            assert!(send(&db, &cfg, 2, "retry", j.id, j.attempt).is_err());
+        } else {
+            assert_eq!(j.state, "blocked");
+            assert_eq!(j.phase, "review");
+            assert!(j.review.is_empty());
+        }
+    }
+}
+
+#[test]
+fn escalation_malformed_signal_is_never_a_work_candidate() {
+    let (_temp, cfg, db) = setup();
+    send(&db, &cfg, 1, "new", 0, 0).unwrap();
+    let work = launch(&db, 0);
+    finish(&db, 0, &work, "ESCALATE\n{}", &session(1));
+    let s = Office::snapshot(&db).unwrap();
+    let j = &s.items[0];
+    assert_eq!(j.state, "blocked");
+    assert!(j.error.contains("升级上报格式无效"));
+    assert!(j.candidate.is_empty() && j.author.is_empty());
+    assert_eq!(s.native.view("test", false, Some(1))["remaining"], 0);
+    assert!(
+        !db.transact(|tx| super::super::escalation::pending(tx, 1))
+            .unwrap()
+    );
 }
 
 #[test]

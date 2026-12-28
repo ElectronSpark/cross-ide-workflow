@@ -59,8 +59,6 @@ fn absent(path: &Path) -> bool {
 // The receipt includes the thread and transport status, not just the candidate text.
 fn inspect(home: &Path, tx: &dyn Tx, s: &Office, j: &Job) -> E<Observation> {
     let fence = seat::owned_fence(tx, s, j.run)?;
-    let req = make_request(j)?;
-    let expected = serde_json::to_vec(&req).map_err(|_| Error::InvalidData)?;
     let operations = command_center::recovery_operations(tx)?;
     let rows: Vec<_> = operations.iter().filter(|o| o["run"] == j.run).collect();
     let event = |name: &str| {
@@ -69,10 +67,16 @@ fn inspect(home: &Path, tx: &dyn Tx, s: &Office, j: &Job) -> E<Observation> {
             .map(|o| &o["facts"])
     };
     let reserved = event("reserved").unwrap_or(&Value::Null);
+    // Match the prompt generation used at reservation, while retaining the original byte checks.
+    let protocol = reserved.get("escalation_protocol");
+    let versioned = protocol.is_some_and(|v| v.as_u64() == Some(1));
+    let req = make_request_version(j, versioned)?;
+    let expected = serde_json::to_vec(&req).map_err(|_| Error::InvalidData)?;
     let epoch = reserved["epoch"].as_str().unwrap_or_default();
     let legacy = reserved.get("input_sha256").is_none();
     // Older reservations can only use a real ticket plus the exact reconstructed request.
-    let owns = fence.is_some()
+    let owns = (protocol.is_none() || (versioned && !legacy))
+        && fence.is_some()
         && reserved["fence"].as_u64() == fence
         && !epoch.is_empty()
         && s.native.same_epoch(epoch)
@@ -250,15 +254,15 @@ fn valid(j: &Job, f: &ResultFile) -> bool {
         return false;
     }
     match j.phase.as_str() {
-        "work" => true,
+        "work" => parse_reply(&f.text).is_ok(),
         "check" => f.text == "CLEAN",
-        "review" => {
-            f.thread == j.reviewer
-                && j.binding.is_some()
-                && f.text.split_once('\n').is_some_and(|(v, n)| {
-                    matches!(v.trim(), "PASS" | "RETURN") && !n.trim().is_empty()
-                })
-        }
+        "review" if f.thread == j.reviewer && j.binding.is_some() => match parse_reply(&f.text) {
+            Ok(Some(_)) => true,
+            Ok(None) => f.text.split_once('\n').is_some_and(|(v, n)| {
+                matches!(v.trim(), "PASS" | "RETURN") && !n.trim().is_empty()
+            }),
+            Err(_) => false,
+        },
         _ => false,
     }
 }
