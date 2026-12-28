@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 mod inspection;
-pub(super) use inspection::journal::require_unjournaled;
+pub(super) use inspection::journal::{ResumedCheckout, require_unjournaled};
 
 #[derive(Clone, Copy)]
 struct Holder {
@@ -148,12 +148,26 @@ impl<'a> Lab<'a> {
     }
 
     fn claim_checked(&mut self, claim: Claim<'_>, tree: Option<usize>) -> Check<Holder> {
+        self.claim_with_checkout(claim, |repo, base| {
+            let tree = match tree {
+                Some(tree) => tree,
+                None => repo.next_checkout_number()?,
+            };
+            repo.checkout_at(base, tree)
+        })
+    }
+
+    fn claim_resumed(&mut self, claim: Claim<'_>, reservation: ResumedCheckout) -> Check<Holder> {
+        self.claim_with_checkout(claim, |repo, base| repo.checkout_resumed(base, reservation))
+    }
+
+    fn claim_with_checkout(
+        &mut self,
+        claim: Claim<'_>,
+        checkout: impl FnOnce(&mut Repository, &str) -> Check<PathBuf>,
+    ) -> Check<Holder> {
         let fence = self.preflight_claim(&claim)?;
-        let tree = match tree {
-            Some(tree) => tree,
-            None => self.repo.next_checkout_number()?,
-        };
-        let dir = self.repo.checkout_at(claim.base, tree)?;
+        let dir = checkout(self.repo, claim.base)?;
         let identity = self.repo.lease_identity(&dir)?;
         self.repo.unchanged(&dir, claim.base)?;
         self.leases.rows.insert(

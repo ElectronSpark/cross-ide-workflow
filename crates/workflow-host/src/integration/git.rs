@@ -1,5 +1,5 @@
 //! Only a new private fixture can issue Git commands. No existing repository is accepted.
-use super::{Check, Operation, require};
+use super::{Check, Operation, leases::ResumedCheckout, require};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -340,16 +340,32 @@ impl Repository {
     pub(super) fn checkout(&mut self, base: &str) -> Check<PathBuf> {
         super::leases::require_unjournaled(self)?;
         let number = self.next_checkout_number()?;
-        self.checkout_number(base, number, false)
+        self.checkout_number(base, number, false, None)
     }
 
     pub(super) fn checkout_at(&mut self, base: &str, number: usize) -> Check<PathBuf> {
-        self.checkout_number(base, number, true)
+        self.checkout_number(base, number, true, None)
     }
 
-    fn checkout_number(&mut self, base: &str, number: usize, check_site: bool) -> Check<PathBuf> {
+    pub(super) fn checkout_resumed(
+        &mut self,
+        base: &str,
+        reservation: ResumedCheckout,
+    ) -> Check<PathBuf> {
+        let (number, first) = reservation.into_slot();
+        self.checkout_number(base, number, true, Some(first))
+    }
+
+    fn checkout_number(
+        &mut self,
+        base: &str,
+        number: usize,
+        check_site: bool,
+        resumed_first: Option<usize>,
+    ) -> Check<PathBuf> {
+        let first = self.next_checkout_number()?;
         require(
-            number >= self.next_checkout_number()?,
+            resumed_first.map_or(number >= first, |expected| expected == first),
             "fixture checkout number is stale",
         )?;
         #[cfg(test)]
@@ -360,7 +376,7 @@ impl Repository {
             )?;
             Self::check_child_checkout(&self.fixture_root().canonicalize().map_err(io)?)?;
         }
-        self.next = number;
+        self.next = self.next.max(number);
         let name = format!("tree-{number}");
         if check_site {
             self.require_empty_checkout_site(&name)?;

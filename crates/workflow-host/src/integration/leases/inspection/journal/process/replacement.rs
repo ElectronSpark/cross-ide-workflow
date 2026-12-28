@@ -94,6 +94,7 @@ enum Scenario {
     Direct,
     ResumeInParent,
     ResumeInChild,
+    ResumeAfterIndependentWrite,
 }
 
 fn crash_at(point: &str, scenario: Scenario) -> Check<()> {
@@ -571,6 +572,12 @@ fn crash_at(point: &str, scenario: Scenario) -> Check<()> {
     } else {
         assert!(!child_tree.exists());
     }
+    if matches!(scenario, Scenario::ResumeAfterIndependentWrite) {
+        current.leases.stopped = true;
+        current.revoke(other)?;
+        let _ = stopped(&current, other)?;
+        assert_eq!(head(&journal)?, custody);
+    }
     drop(current);
     drop(journal);
     let journal = Journal::open(&repo, &anchor)?;
@@ -578,6 +585,100 @@ fn crash_at(point: &str, scenario: Scenario) -> Check<()> {
     assert_eq!(journal.replacement_prepared(&ticket, REQUEST)?, prepared);
     assert_eq!(journal.replacement_site(&repo, &ticket, REQUEST)?, expected);
     assert_eq!(head(&journal)?, custody);
+    if matches!(scenario, Scenario::ResumeAfterIndependentWrite) {
+        assert_eq!(prepared, Some(true));
+        let mut cold = Lab::new(&mut repo)?;
+        let trees = worktrees(cold.repo)?;
+        let independent_index = original_index(&root, "tree-3")?;
+        assert_eq!(cold.repo.next_checkout_number()?, 4);
+        assert!(cold.repo.checkout_at(&base, 2).is_err());
+        assert!(
+            journal
+                .resume_prepared_replacement(
+                    &mut cold,
+                    &ticket,
+                    REQUEST,
+                    &stop,
+                    claim(1, 43, ORIGINAL, &base, Part::Left),
+                )
+                .is_err()
+        );
+        assert!(!child_tree.exists());
+        fs::write(&child_tree, b"retain reserved-slot obstruction").map_err(io_error)?;
+        assert!(
+            journal
+                .resume_prepared_replacement(&mut cold, &ticket, REQUEST, &stop, successor())
+                .is_err()
+        );
+        assert_eq!(
+            fs::read(&child_tree).map_err(io_error)?,
+            b"retain reserved-slot obstruction"
+        );
+        fs::remove_file(&child_tree).map_err(io_error)?;
+        assert_eq!(head(&journal)?, custody);
+        assert_eq!(worktrees(cold.repo)?, trees);
+        assert_eq!(cold.repo.next_checkout_number()?, 4);
+        assert!(cold.leases.rows.is_empty());
+        assert_eq!(journal.replacement_prepared(&ticket, REQUEST)?, Some(true));
+
+        let resumed =
+            journal.resume_prepared_replacement(&mut cold, &ticket, REQUEST, &stop, successor())?;
+        let completed = head(&journal)?;
+        assert_eq!(completed.revision, custody.revision + 2);
+        let ReplacementStatus::Recorded(receipt) = journal.replacement_status(&ticket, REQUEST)?
+        else {
+            panic!("late use of the reserved slot has no durable receipt");
+        };
+        assert_eq!(receipt.tree, 2);
+        assert_eq!(cold.leases.held(resumed)?.dir, child_tree);
+        assert_eq!(cold.repo.next_checkout_number()?, 4);
+        assert!(!root.join("tree-4").exists());
+        added_worktree(&trees, worktrees(cold.repo)?, &child_tree, &base)?;
+        cold.repo.unchanged(&child_tree, &base)?;
+        cold.repo.unchanged(&original, &base)?;
+        cold.repo.unchanged(&independent, &commit)?;
+        assert_eq!(
+            fs::read(original.join("left")).map_err(io_error)?,
+            original_bytes
+        );
+        assert_eq!(
+            fs::read(independent.join("right")).map_err(io_error)?,
+            b"9\n"
+        );
+        assert_eq!(original_index(&root, "tree-1")?, original_index_bytes);
+        assert_eq!(original_index(&root, "tree-3")?, independent_index);
+        assert_eq!(refs(cold.repo)?, original_refs);
+        assert_eq!(journal.register(&snapshot)?, ticket);
+        assert_eq!(
+            journal.registered_ticket(other.generation, &other_claim())?,
+            Some(other_ticket)
+        );
+        let completed_trees = worktrees(cold.repo)?;
+        drop(cold);
+        drop(journal);
+
+        let journal = Journal::open(&repo, &anchor)?;
+        let mut cold = Lab::new(&mut repo)?;
+        assert_eq!(
+            journal.replacement_status(&ticket, REQUEST)?,
+            ReplacementStatus::Recorded(receipt)
+        );
+        assert_eq!(journal.replacement_prepared(&ticket, REQUEST)?, None);
+        assert_eq!(
+            journal.replacement_site(cold.repo, &ticket, REQUEST)?,
+            ReplacementSite::RegisteredAtBase
+        );
+        assert!(
+            journal
+                .resume_prepared_replacement(&mut cold, &ticket, REQUEST, &stop, successor())
+                .is_err()
+        );
+        assert!(journal.claim_new(&mut cold, successor()).is_err());
+        assert_eq!(head(&journal)?, completed);
+        assert_eq!(worktrees(cold.repo)?, completed_trees);
+        assert_eq!(cold.repo.next_checkout_number()?, 4);
+        assert!(cold.leases.rows.is_empty());
+    }
     Ok(())
 }
 
@@ -589,6 +690,11 @@ fn replacement_intent_survives_process_exit_without_a_tree() -> Check<()> {
 #[test]
 fn cold_prepared_replacement_resumes_once_on_the_original_reserved_slot() -> Check<()> {
     crash_at("intent", Scenario::ResumeInParent)
+}
+
+#[test]
+fn cold_prepared_replacement_retains_its_slot_after_an_independent_commit() -> Check<()> {
+    crash_at("intent", Scenario::ResumeAfterIndependentWrite)
 }
 
 #[test]

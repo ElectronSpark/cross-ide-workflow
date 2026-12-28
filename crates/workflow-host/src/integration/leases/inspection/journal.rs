@@ -18,6 +18,7 @@ mod pending;
 mod process;
 mod replacement;
 use pending::Pending;
+pub(in crate::integration) use replacement::ResumedCheckout;
 pub(in crate::integration::leases) use replacement::{ReplacementSite, ReplacementStatus};
 
 const PROJECT: &str = "private-s717";

@@ -10,6 +10,18 @@ pub(in crate::integration::leases) use site::ReplacementSite;
 
 const REPLACEMENTS: &str = "lease-replacements";
 
+/// Consumed by the fixture checkout after the original reservation is launched.
+pub(in crate::integration) struct ResumedCheckout {
+    number: usize,
+    first: usize,
+}
+
+impl ResumedCheckout {
+    pub(in crate::integration) fn into_slot(self) -> (usize, usize) {
+        (self.number, self.first)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::integration::leases) enum ReplacementStatus {
     Unclaimed,
@@ -375,9 +387,7 @@ impl Journal {
                     && prior.job == claim.job
                     && prior.owner == claim.owner
                     && lab.leases.rows.is_empty()
-                    && lab.leases.next_fence == 0
-                    && tree >= first
-                    && site::observe(lab.repo, tree, &old.base) == ReplacementSite::Absent,
+                    && lab.leases.next_fence == 0,
                 "cold replacement intent or checkout site does not match",
             )?;
             (prior.clone(), tree)
@@ -436,6 +446,13 @@ impl Journal {
             super::process::replacement_checkpoint("intent");
             pending
         };
+        if resume {
+            require(
+                inspect(lab, &snapshot, stopped) == Finding::CleanStopped
+                    && site::observe(lab.repo, planned_tree, &old.base) == ReplacementSite::Absent,
+                "cold replacement original or reserved site changed",
+            )?;
+        }
         require(
             lab.repo.next_checkout_number()? == first,
             "replacement checkout number changed",
@@ -480,7 +497,17 @@ impl Journal {
         })?;
         #[cfg(all(test, any(unix, windows)))]
         super::process::replacement_checkpoint("launch");
-        let holder = lab.claim_checked(claim, Some(planned_tree))?;
+        let holder = if resume {
+            lab.claim_resumed(
+                claim,
+                ResumedCheckout {
+                    number: planned_tree,
+                    first,
+                },
+            )?
+        } else {
+            lab.claim_checked(claim, Some(planned_tree))?
+        };
         #[cfg(all(test, any(unix, windows)))]
         super::process::replacement_checkpoint("tree");
         let handed_back = (|| {
