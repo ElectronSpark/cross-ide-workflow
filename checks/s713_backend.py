@@ -31,6 +31,11 @@ REPAIR_SCRIPTS = ('test_repair_receipt.py', 's718_receipt.py', 's718_parallel.py
                   's719_plan.py', 'test_repair_binding.py', 'test_revision_inspection.py',
                   'test_repair_handoff.py', 's719_handoff.py')
 REPAIR_DEPENDENCIES = ('batch_revision_scan.py', 'repair_handoff.py', 'batch_git.py')
+REPAIR_SUITE_DEPENDENCIES = ('repair_receipt.py', 's4_web.py', 'rollout_drill.py', 's714_handoff.py',
+                             's715_delegate.py', 's715_discover.py', 's715_roles.py', 's715_boundary.py',
+                             's77.py', 'smoke.py', 's4b_web.py', 'verify_snapshot.py', 's7_native.py',
+                             's79_roles.py', 's77_admit.py', 's77_fair.py', 's77_recovery.py',
+                             's77_repair.py', 's77_wake.py', 's79_browser.py')
 REPLAY_SCRIPTS = ('s720_packet.py', 's720_replay.py', 's720_resume.py')
 REPLAY_DEPENDENCIES = (*REPAIR_DEPENDENCIES, 'repair_replay.py', 'repair_replay_receipt.py', 's719_handoff.py')
 REPORT_SCRIPTS = ('s722_replay.py', 's722_dispute.py', 'test_replay_relay.py', 's722_relay.py')
@@ -103,7 +108,7 @@ def checks_directory(continuity=False, recovery=False, repair=False, replay=Fals
     checks = Path(__file__).resolve(strict=True).parent
     scripts = SCRIPTS
     if repair:
-        scripts = (*SCRIPTS[1:3], *REPAIR_SCRIPTS, *REPAIR_DEPENDENCIES)
+        scripts = (*SCRIPTS[1:3], *REPAIR_SCRIPTS, *REPAIR_DEPENDENCIES, *REPAIR_SUITE_DEPENDENCIES)
     if replay:
         scripts = (*REPLAY_SCRIPTS, *REPLAY_DEPENDENCIES)
     if replay_reports:
@@ -421,11 +426,13 @@ def repair_phases(checks, programs, version):
               timeout=600),
         Phase('repair-handoff-tests',
               (*python, '-m', 'unittest', 'discover', '-s', checks, '-p', REPAIR_SCRIPTS[6]), (),
-              test_count=7, strict_test_output=True),
+              test_count=9, strict_test_output=True),
         Phase('s719-handoff', (*python, checks / REPAIR_SCRIPTS[7], host, fixture, *version_args),
               ('host', 'batch', 'fixture'),
-              terminal_marker=('PASS Pilot repair handoff: exact report, dependency wait, '
-                               'link race and restart without dispatch'), timeout=600),
+              markers=(
+                  'PASS Pilot repair handoff: exact report, dependency wait, link race and restart without dispatch',
+                  'PASS Pilot repair handoff: missing revision preserves only its PR without writes',
+              ), exact_markers=True, timeout=600),
     )
 
 

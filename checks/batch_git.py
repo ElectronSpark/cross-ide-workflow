@@ -507,19 +507,75 @@ def revise(repo, report, pr, destination, *, receipt_id=None):
     return git(destination,'status','--porcelain')
 
 
+class MissingRevision(ValueError):
+    """A verified original revision has an unavailable checkout site."""
+
+    def __init__(self, inspection):
+        super().__init__('original revision checkout is missing; preserve its evidence')
+        self.inspection = inspection
+
+
+def _verified_missing_site(repo, destination, branch, tip):
+    def present(path):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return False
+        return True
+
+    require('..' not in destination.parts and not destination.is_relative_to(repo),
+            'revision checkout must be an independent physical directory')
+    for parent in reversed(destination.parents):
+        physical(parent, stat.S_ISDIR)
+        require(not present(parent / '.git')
+                and not all(present(parent / entry) for entry in ('HEAD', 'objects', 'refs')),
+                'revision destination overlaps an existing Git repository or its metadata')
+    registration = git(repo, 'worktree', 'list', '--porcelain', '-z', binary=True, isolated=True)
+    target = ('branch refs/heads/' + branch).encode('ascii')
+    expected = ('HEAD ' + tip).encode('ascii')
+    matches = 0
+    for record in registration.split(b'\0\0'):
+        if not record:
+            continue
+        fields = record.split(b'\0')
+        require(fields[0].startswith(b'worktree '), 'invalid worktree registration')
+        tree = Path(os.fsdecode(fields[0][9:]))
+        require(tree.is_absolute(), 'invalid worktree registration path')
+        if tree == destination or target in fields[1:]:
+            matches += 1
+            require(matches == 1 and tree == destination
+                    and target in fields[1:] and expected in fields[1:],
+                    'revision checkout registration differs')
+        else:
+            require(not destination.is_relative_to(tree), 'revision destination overlaps a worktree')
+
+
 def inspect_revision(repo, report, pr, destination, *, receipt_id=None):
     """Classify an existing isolated repair checkout without writing to it."""
     require(isinstance(repo, Path) and isinstance(destination, Path), 'repository and destination paths required')
     repo, destination = repo.absolute(), destination.absolute()
     original = revision_original(repo, report, pr, receipt_id, isolated=True)
     identity, digest, base, head, tip = original
+    branch = revision_branch(pr, tip, head)
+    try:
+        destination.lstat()
+    except FileNotFoundError:
+        _verified_missing_site(repo, destination, branch, tip)
+        require(revision_original(repo, report, pr, receipt_id, isolated=True) == original,
+                'original revision evidence changed during inspection')
+        try:
+            destination.lstat()
+        except FileNotFoundError:
+            raise MissingRevision(dict(id=identity, report_sha256=digest, pr=pr,
+                                       tip=tip, state='preserve')) from None
+        raise ValueError('revision checkout appeared during inspection')
     # The CLI also runs with Python -I, so make the trusted sibling module available.
     scripts = str(Path(__file__).resolve().parent)
     if not sys.path or sys.path[0] != scripts:
         sys.path.insert(0, scripts)
     from batch_revision_scan import classify
 
-    state = classify(git, repo, destination, revision_branch(pr, tip, head), base, head, tip)
+    state = classify(git, repo, destination, branch, base, head, tip)
     try:
         if revision_original(repo, report, pr, receipt_id, isolated=True) != original:
             state = 'preserve'

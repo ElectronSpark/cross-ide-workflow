@@ -3,7 +3,7 @@
 from copy import deepcopy
 import unittest
 
-from batch_git import batch_id, normalized_batch, report_sha256
+from batch_git import MissingRevision, batch_id, normalized_batch, report_sha256
 from repair_handoff import handoff, reconcile
 
 
@@ -148,6 +148,64 @@ class HandoffTests(unittest.TestCase):
         replies = iter([self.plan])
         result = reconcile(self.proof, issue=10, query=lambda _: next(replies), inspect=unexpected)
         self.assertEqual([row['action'] for row in result['changes']], ['history'] * 3)
+
+
+    def test_missing_revision_preserves_only_its_own_pr(self):
+        reads, checked = [], []
+
+        def query(message):
+            reads.append(deepcopy(message))
+            return self.plan
+
+        def inspect(pr):
+            checked.append(pr)
+            if pr == 1:
+                raise MissingRevision(dict(self.row, state='preserve'))
+            return dict(self.row, pr=2, state='staged')
+
+        result = reconcile(self.proof, issue=10, query=query, inspect=inspect)
+        self.assertEqual(checked, [1, 2])
+        self.assertEqual(len(reads), 2)
+        self.assertEqual(reads[0], reads[1])
+        self.assertEqual([row['action'] for row in result['changes']],
+                         ['preserve', 'review_staged', 'wait_dependency'])
+
+    def test_only_inspection_missing_is_local_to_one_pr(self):
+        def missing(pr):
+            raise MissingRevision(dict(self.row, pr=pr, state='preserve'))
+
+        errors = (ValueError('wrong identity'), ValueError('wrong PR'), ValueError('wrong digest'),
+                  FileNotFoundError('wrong path'), PermissionError('denied path'))
+        for error in errors:
+            def inspect(pr):
+                if pr == 1:
+                    return missing(pr)
+                raise error
+
+            with self.subTest(error=str(error)), self.assertRaises(type(error)) as caught:
+                reconcile(self.proof, issue=10, query=lambda _: self.plan, inspect=inspect)
+            self.assertIs(caught.exception, error)
+
+        for wrong in (dict(self.row, pr=2), dict(self.row, pr=True), dict(self.row, id='e' * 64),
+                      dict(self.row, report_sha256='f' * 64)):
+            def unbound(_):
+                raise MissingRevision(dict(wrong, state='preserve'))
+
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                reconcile(self.proof, issue=10, query=lambda _: self.plan, inspect=unbound)
+
+        for outage in (0, 1):
+            calls = []
+
+            def query(message):
+                calls.append(message)
+                if len(calls) == outage + 1:
+                    return missing(1)
+                return self.plan
+
+            with self.subTest(outage=outage), self.assertRaises(MissingRevision):
+                reconcile(self.proof, issue=10, query=query, inspect=missing)
+            self.assertEqual(len(calls), outage + 1)
 
 
 if __name__ == '__main__':

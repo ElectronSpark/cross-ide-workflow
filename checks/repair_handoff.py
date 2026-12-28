@@ -3,7 +3,7 @@
 from copy import deepcopy
 
 from batch_git import (
-    batch_id, check_report, digest64, normalized_batch, report_sha256, require,
+    MissingRevision, batch_id, check_report, digest64, normalized_batch, report_sha256, require,
     valid_issue,
 )
 
@@ -119,7 +119,13 @@ def reconcile(proof, *, issue, query, inspect):
     inspections = []
     for row in initial['changes']:
         if row['action'] == 'inspect':
-            observed = inspect(row['pr'])
+            try:
+                observed = inspect(row['pr'])
+            except MissingRevision as missing:
+                observed = missing.inspection
+                expected = dict(id=initial['id'], report_sha256=initial['report_sha256'],
+                                pr=row['pr'], tip=initial['tip'], state='preserve')
+                require(_same(observed, expected), 'missing revision must match its original evidence')
             if observed is not None:
                 require(type(observed) is dict and _same(observed.get('pr'), row['pr']),
                         'inspection returned for a different PR')

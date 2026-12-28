@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from batch_git import git, inspect_revision, integrate, provision, sha
+from batch_git import MissingRevision, git, inspect_revision, integrate, provision, sha
 from repair_handoff import reconcile
 from s713_backend import binary, isolated as local_path
 from s715_boundary import isolated
@@ -65,7 +65,6 @@ def reports(root, engine):
 def handoff_case(p, git_root, engine, version, host_digest):
     source, repo, good, failed, full = reports(git_root, engine)
     destinations = {1: git_root / 'baseline-revision', 2: git_root / 'staged-revision'}
-    interrupt_at_apply(repo, failed, 1, destinations[1], after_apply=False)
     interrupt_at_apply(repo, failed, 2, destinations[2], after_apply=True)
     before_git = snapshot(repo, source)
 
@@ -114,11 +113,56 @@ def handoff_case(p, git_root, engine, version, host_digest):
         return dict(query(message), report_sha256=wrong_digest)
 
     rejected(lambda: reconcile(failed, issue=6, query=foreign_plan, inspect=must_not_inspect), ValueError)
+    missing = git_root / 'never-created'
+    assert not missing.exists() and not missing.is_symlink()
+    rejected(lambda: inspect_revision(repo, failed['report'], 1, missing,
+                                      receipt_id=failed['id']), MissingRevision)
+
+    absent_parent = git_root / 'never-created-parent'
+    try:
+        inspect_revision(repo, failed['report'], 1, absent_parent / 'child', receipt_id=failed['id'])
+    except MissingRevision:
+        raise AssertionError('missing parent is not a verified missing revision') from None
+    except (ValueError, FileNotFoundError):
+        pass
+    else:
+        raise AssertionError('path with an absent parent was accepted')
+    assert not absent_parent.exists() and frozen(p) == state and snapshot(repo, source) == before_git
+
+    def inspect_with_missing(pr):
+        if pr != 1:
+            return inspect(pr)
+        inspections.append(pr)
+        return inspect_revision(repo, failed['report'], pr, missing, receipt_id=failed['id'])
+
     reads.clear()
+    inspections.clear()
+    assert reconcile(failed, issue=6, query=query, inspect=inspect_with_missing) == expected(
+        'preserve', 'review_staged', 'wait_dependency',
+    )
+    assert inspections == [1, 2] and len(reads) == 2 and reads[0] == reads[1]
+    assert not missing.exists() and frozen(p) == state and snapshot(repo, source) == before_git
+
+    interrupt_at_apply(repo, failed, 1, destinations[1], after_apply=False)
+    before_git = snapshot(repo, source)
+    try:
+        inspect_revision(repo, failed['report'], 1, missing, receipt_id=failed['id'])
+    except MissingRevision:
+        raise AssertionError('a different path cannot hide the registered original revision') from None
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('a different revision path was accepted')
+    assert frozen(p) == state and snapshot(repo, source) == before_git
+
+    reads.clear()
+    inspections.clear()
     assert reconcile(failed, issue=6, query=query, inspect=inspect) == expected(
         'check_delta', 'review_staged', 'wait_dependency',
     )
     assert inspections == [1, 2] and len(reads) == 2 and reads[0] == reads[1]
+    assert frozen(p) == state and snapshot(repo, source) == before_git
+
     reads.clear()
     assert reconcile(failed, issue=6, query=query, inspect=lambda _: None) == expected(
         'inspect', 'inspect', 'wait_dependency',
@@ -202,6 +246,7 @@ def main():
         print(f'Pilot repair handoff failed at line {line}', file=sys.stderr)
         return 1
     print('PASS Pilot repair handoff: exact report, dependency wait, link race and restart without dispatch')
+    print('PASS Pilot repair handoff: missing revision preserves only its PR without writes')
     return 0
 
 

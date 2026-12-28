@@ -132,6 +132,7 @@ class ContinuitySuite(unittest.TestCase):
             ],
             's719-handoff': [
                 'PASS Pilot repair handoff: exact report, dependency wait, link race and restart without dispatch',
+                'PASS Pilot repair handoff: missing revision preserves only its PR without writes',
             ],
         })
         if phase.name == 's716-audit':
@@ -140,7 +141,7 @@ class ContinuitySuite(unittest.TestCase):
         if phase.name == 's716-pages':
             return ('初始化完成 pilot · http://127.0.0.1:55716\n'
                     'S7.16i 通过 · 33 条历史按双号分页，冷启后查到末条冲突，无重发\n', '')
-        strict_counts = {'repair-handoff-tests': 7, 'pr-audit-tests': 3, 'pr-sweep-tests': 7,
+        strict_counts = {'repair-handoff-tests': 9, 'pr-audit-tests': 3, 'pr-sweep-tests': 7,
                          'pr-pages-tests': 5, 'replay-relay-tests': 10}
         if phase.name in strict_counts:
             count = strict_counts[phase.name]
@@ -662,7 +663,7 @@ class ContinuitySuite(unittest.TestCase):
             if phase.name == 'revision-inspection':
                 return stdout + PRIVATE + '\n', stderr
             if phase.name == 'repair-handoff-tests':
-                return stdout, stderr.replace('Ran 7 tests', 'Ran 6 tests')
+                return stdout, stderr.replace('Ran 9 tests', 'Ran 8 tests')
             if phase.name == 's719-handoff':
                 self.fixture.write_bytes(self.signature + b'changed')
                 return stdout, PRIVATE
@@ -676,6 +677,42 @@ class ContinuitySuite(unittest.TestCase):
         self.assertTrue(all(not row['evidence_ok'] for row in failed))
         self.assertFalse(failed[-1]['programs_unchanged'])
         self.assert_progress(errors, failed=REPAIR[-3:], phases=REPAIR)
+
+    def test_repair_rejects_previous_handoff_count_and_single_success_line(self):
+        def previous(phase, stdout, stderr):
+            if phase.name == 'repair-handoff-tests':
+                return '', f".......\n{'-' * 70}\nRan 7 tests in 0.230s\n\nOK\n"
+            if phase.name == 's719-handoff':
+                return stdout.splitlines(keepends=True)[0], stderr
+            return stdout, stderr
+
+        self.alter = previous
+        result, output, errors = self.cli('--suite', 'repair')
+        self.assertEqual(result, 1)
+        rows = json.loads(output)['phases']
+        self.assertEqual(tuple(row['phase'] for row in rows), REPAIR)
+        failed = [row for row in rows if not row['passed']]
+        self.assertEqual(tuple(row['phase'] for row in failed), REPAIR[-2:])
+        self.assertTrue(all(row['exit_ok'] and not row['evidence_ok'] for row in failed))
+        self.assert_progress(errors, failed=REPAIR[-2:], phases=REPAIR)
+
+    def test_repair_preflight_requires_indirect_handoff_dependencies(self):
+        entry = self.checks / 's713_backend.py'
+        entry.touch()
+        for name in (*runner.REPAIR_SCRIPTS, *runner.REPAIR_DEPENDENCIES, *runner.REPAIR_SUITE_DEPENDENCIES):
+            (self.checks / name).touch()
+        with patch.object(runner, '__file__', str(entry)):
+            self.assertEqual(runner.checks_directory(repair=True), self.checks)
+            for name in ('s719_handoff.py', 's715_boundary.py', 'test_repair_binding.py', 'verify_snapshot.py'):
+                with self.subTest(name=name):
+                    missing = self.checks / name
+                    missing.unlink()
+                    try:
+                        with self.assertRaisesRegex(ValueError, 'Required sibling backend check scripts'):
+                            runner.checks_directory(repair=True)
+                        self.assertEqual(runner.checks_directory(), self.checks)
+                    finally:
+                        missing.touch()
 
     def test_new_real_repair_groups_reject_extra_output_around_exact_marker(self):
         for name in ('revision-inspection', 's719-handoff'):
