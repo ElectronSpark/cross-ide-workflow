@@ -1,6 +1,9 @@
 """Isolated local workbench. Never point these tests at a running service."""
+import argparse
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
+import re
 import sys
 import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -20,8 +23,11 @@ def pool(name, capacity=1, online=True, **extra):
     return dict(name=name,capacity=capacity,unit='slot',mode='logical',online=online,evidence='fixture',**extra)
 
 
-def catalog(p):
-    assert p.status()['version']=='5.30.0'
+DEFAULT_VERSION = '5.30.0'
+
+
+def catalog(p, *, expected_version=DEFAULT_VERSION):
+    assert p.status()['version'] == expected_version
     assert not model(p)['pools']
     plan=p.status()['team']['portfolio']['rows']
     assert len([r for r in plan if r['id'].startswith('S77')])==10
@@ -146,9 +152,45 @@ from s77_repair import maintenance
 # scenarios
 
 
-if __name__=='__main__':
-    exe,fixture=(Path(s).resolve(strict=True) for s in sys.argv[1:])
-    if not __debug__ or exe==fixture or MARKER.encode('ascii') not in fixture.read_bytes():
+def checked_scenario(p, example, *, exe, digest, expected_version):
+    original_start = p.start
+
+    def check_host():
+        status = p.status()
+        assert status['mode'] == 'pilot' and status['pid'] == p.p.pid
+        assert status['version'] == expected_version, (status['version'], expected_version)
+        assert status['build'] == digest[:12]
+        assert p.exe.resolve(strict=True) == exe and sha256(exe.read_bytes()).hexdigest() == digest
+
+    def checked_start():
+        original_start()
+        check_host()
+
+    check_host()
+    p.start = checked_start
+    try:
+        example(p)
+    finally:
+        p.start = original_start
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('exe', type=Path)
+    parser.add_argument('fixture', type=Path)
+    parser.add_argument('--expected-version', default=DEFAULT_VERSION, metavar='X.Y.Z')
+    args = parser.parse_args()
+    if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', args.expected_version):
+        parser.error('--expected-version must be X.Y.Z')
+    exe, fixture = args.exe.resolve(strict=True), args.fixture.resolve(strict=True)
+    if not __debug__ or exe == fixture or MARKER.encode('ascii') not in fixture.read_bytes():
         raise SystemExit('Requires checks/s7_fixture.rs and assertions')
-    for example in [catalog,delegation,dependency,admission,wake,wake_check,timed,expired,sealed,priority,dependencies,maintenance]:
-        trial(exe,fixture,sha256(exe.read_bytes()).hexdigest(),example)
+    digest = sha256(exe.read_bytes()).hexdigest()
+    for example in [
+        partial(catalog, expected_version=args.expected_version), delegation, dependency,
+        admission, wake, wake_check, timed, expired, sealed, priority, dependencies, maintenance,
+    ]:
+        trial(exe, fixture, digest, partial(
+            checked_scenario, example=example, exe=exe, digest=digest,
+            expected_version=args.expected_version,
+        ))
