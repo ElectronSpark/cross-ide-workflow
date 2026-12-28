@@ -252,6 +252,12 @@ fn reader_features(tx: &dyn Tx, trust: bool, delivery: bool, stages: bool) -> Re
         }
         features.push("parent-checks-v1");
     }
+    if let Some(version) = tx.get("office", resource_center::REPAIR_DELEGATION_VERSION_KEY)? {
+        if version != b"1" {
+            return Err(Error::InvalidData);
+        }
+        features.push("repair-delegation-v1");
+    }
     Ok(if features.is_empty() {
         Value::Null
     } else {

@@ -509,6 +509,12 @@ fn receive(mut req: Request, access: &Access, queue: &mpsc::Sender<Call>) {
 }
 
 fn wakes_scheduler(route: &Route) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+    enum PassiveSeatChange {
+        ObserveHealth { actor: u64, guard: u64 },
+    }
+
     match route {
         Route::Team(_, bytes) => !serde_json::from_slice::<Value>(bytes).is_ok_and(|v| {
             matches!(
@@ -533,7 +539,12 @@ fn wakes_scheduler(route: &Route) -> bool {
                 )
             ) || (v["area"] == "command_center" && v["body"]["op"] == "read")
         }),
-        Route::Command(_) | Route::Seat(_) => true,
+        Route::Seat(bytes) => !matches!(
+            serde_json::from_slice(bytes),
+            Ok(PassiveSeatChange::ObserveHealth { actor, guard })
+                if (2..=1_000_000).contains(&actor) && actor != super::antigravity::ACTOR && guard != 0
+        ),
+        Route::Command(_) => true,
         _ => false,
     }
 }
@@ -700,6 +711,32 @@ mod tests {
         assert!(wakes_scheduler(&call("ballot")));
         assert!(wakes_scheduler(&call("activate")));
         assert!(wakes_scheduler(&Route::Command(vec![])));
+    }
+
+    #[test]
+    fn only_a_well_formed_health_observer_seat_change_is_passive() {
+        let seat = |raw: &[u8]| Route::Seat(raw.to_vec());
+        assert!(!wakes_scheduler(&seat(
+            br#"{"op":"observe_health","actor":4,"guard":7}"#
+        )));
+        assert!(!wakes_scheduler(&Route::Team(
+            None,
+            br#"{"area":"health_query","body":{"id":7}}"#.to_vec()
+        )));
+        for op in ["issue", "observe", "revoke", "ag_enable", "ag_disable"] {
+            let raw = serde_json::to_vec(&json!({"op":op,"actor":4})).unwrap();
+            assert!(wakes_scheduler(&seat(&raw)));
+        }
+        for raw in [
+            br#"{"op":"observe_health","actor":4}"#.as_slice(),
+            br#"{"op":"observe_health","actor":4,"guard":0}"#,
+            br#"{"op":"observe_health","actor":1,"guard":7}"#,
+            br#"{"op":"observe_health","actor":4,"guard":7,"guard":8}"#,
+            br#"{"op":"issue","op":"observe_health","actor":4,"guard":7}"#,
+            br#"{"op":"observe_health","actor":4,"guard":7,"extra":true}"#,
+        ] {
+            assert!(wakes_scheduler(&seat(raw)));
+        }
     }
 
     fn access() -> Access {

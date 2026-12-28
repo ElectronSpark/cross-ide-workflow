@@ -53,6 +53,7 @@ fn valid_pool(name: &str) -> bool {
 }
 
 const KEY: &str = "resource_center";
+pub(super) const REPAIR_DELEGATION_VERSION_KEY: &str = "repair_delegation_version";
 const SEAT: &str = "office-codex";
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -125,6 +126,22 @@ enum Change {
     Repair {
         id: u64,
         verifier: u64,
+        evidence: String,
+    },
+    DelegateRepair {
+        id: u64,
+        worker: u64,
+        verifier: u64,
+        evidence: String,
+    },
+    WithdrawRepair {
+        id: u64,
+        grant: u64,
+        evidence: String,
+    },
+    SubmitRepair {
+        id: u64,
+        grant: u64,
         evidence: String,
     },
     VerifyRepair {
@@ -298,9 +315,12 @@ impl Center {
                 cause,
                 evidence,
             } => self.fault(s, epoch, pool, generation, cause, evidence),
-            Change::ModelLayer(_) | Change::Repair { .. } | Change::VerifyRepair { .. } => {
-                Err("限本轮指派的独立复验岗位".into())
-            }
+            Change::ModelLayer(_)
+            | Change::Repair { .. }
+            | Change::DelegateRepair { .. }
+            | Change::WithdrawRepair { .. }
+            | Change::SubmitRepair { .. }
+            | Change::VerifyRepair { .. } => Err("限本轮指派的独立复验岗位".into()),
             Change::Rank {
                 job,
                 priority,
@@ -428,6 +448,11 @@ pub(super) fn apply(
     let change = serde_json::from_value(b.clone()).map_err(|_| Error::InvalidData)?;
     let result = match change {
         Change::ModelLayer(e) if actor == 1 => c.models.update(tx, s, epoch, e),
+        change @ (Change::DelegateRepair { .. }
+        | Change::WithdrawRepair { .. }
+        | Change::SubmitRepair { .. }) => {
+            c.apply_repair_delegation(tx, s, change, pilot, actor, epoch)?
+        }
         Change::Repair {
             id,
             verifier,
@@ -442,14 +467,20 @@ pub(super) fn apply(
             ticket,
             passed,
             evidence,
-        } if actor != 1 => c.verify(
-            id,
-            ticket,
-            passed,
-            evidence,
-            &team::reviewer(tx, actor, epoch)?,
-            epoch,
-        ),
+        } if actor != 1 => {
+            if passed && (!pilot || !s.items.is_empty()) && c.has_repair_delegation(id) {
+                Err("委派修复仅可在无工单的隔离演练中复验通过".into())
+            } else {
+                c.verify(
+                    id,
+                    ticket,
+                    passed,
+                    evidence,
+                    &team::reviewer(tx, actor, epoch)?,
+                    epoch,
+                )
+            }
+        }
         Change::GrantNeed { .. } if !command_center::order_audit_ok(tx)? => {
             Err("审批审计不一致，请先核对原件".into())
         }
@@ -464,6 +495,11 @@ pub(super) fn apply(
         }
         if b["op"] == "rank" {
             tx.put("office", "priority_version", b"1".to_vec())?;
+        }
+        if b["op"] == "delegate_repair"
+            && tx.get("office", REPAIR_DELEGATION_VERSION_KEY)?.is_none()
+        {
+            tx.put("office", REPAIR_DELEGATION_VERSION_KEY, b"1".to_vec())?;
         }
         c.event(b["op"].as_str().ok_or(Error::InvalidData)?, detail);
         c.save(tx)?;

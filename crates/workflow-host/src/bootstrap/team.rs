@@ -700,8 +700,27 @@ fn handle(
             .map_err(err)?;
     }
     cmd.validate_command()?;
+    let repair_op = (cmd.area == "resource_center")
+        .then(|| cmd.body["op"].as_str())
+        .flatten();
+    let submit_repair = repair_op == Some("submit_repair");
+    if submit_repair || matches!(repair_op, Some("delegate_repair" | "withdraw_repair")) {
+        filter::strict(bytes)?;
+        if !serde_json::from_slice::<Value>(bytes).is_ok_and(|value| value.is_object()) {
+            return Err("修订协作请求必须为对象".into());
+        }
+        if !pilot {
+            return Err("修订委派仅可在 Pilot 使用".into());
+        }
+        if (submit_repair && !registry::is_independent_actor(actor))
+            || (!submit_repair && actor != 1)
+        {
+            return Err("当前岗位无权使用修订委派操作".into());
+        }
+    }
     if actor != 1
-        && !(cmd.area == "resource_center" && cmd.body["op"] == "verify_repair")
+        && !submit_repair
+        && repair_op != Some("verify_repair")
         && matches!(
             cmd.area.as_str(),
             "board"
@@ -790,6 +809,9 @@ fn handle(
         let mut t = Team::load(tx)?;
         if actor == antigravity::ACTOR && !t.inbox.active(actor) {
             return Ok(Err("请核对本岗启用状态".into()));
+        }
+        if submit_repair && registry::reviewer(tx, actor, epoch)?.binding().is_none() {
+            return Ok(Err("请核对当前执行岗登记与凭据".into()));
         }
         if let Some(data) = tx.get("team_receipts", &key)? {
             let (prior, reply): (String, R<Value>) =

@@ -1,5 +1,7 @@
 //! Discovery and verification never mint usage rights.
 use super::*;
+mod delegate;
+
 fn repair_key(pool: &str, generation: u64, incident: u64) -> String {
     format!("{pool}/{generation}/{incident}")
 }
@@ -23,11 +25,28 @@ pub(super) struct Incident {
     issued: Option<(u64, u64, u64)>,
 }
 impl Incident {
+    fn has_delegation(&self) -> bool {
+        self.log.iter().any(|entry| {
+            matches!(
+                entry["op"].as_str(),
+                Some("delegate_repair" | "withdraw_repair")
+            ) || (entry["op"] == "repair"
+                && (entry.get("worker").is_some() || entry.get("grant").is_some()))
+        })
+    }
+
+    fn worked_by(&self, actor: u64) -> bool {
+        self.log
+            .iter()
+            .any(|entry| entry["op"] == "repair" && entry["worker"].as_u64() == Some(actor))
+    }
+
     fn eligible(&self, reviewer: &team::Reviewer, epoch: &str, at: u64) -> bool {
         self.state == "verifying"
             && self.epoch == epoch
             && self.until > at
             && self.ticket.is_some_and(|id| id != 0)
+            && !self.worked_by(self.verifier)
             && self
                 .issued
                 .is_some_and(|binding| binding.0 == self.verifier)
@@ -44,6 +63,12 @@ impl Incident {
     }
 }
 impl Center {
+    pub(super) fn has_repair_delegation(&self, id: u64) -> bool {
+        self.incidents
+            .iter()
+            .any(|incident| incident.id == id && incident.has_delegation())
+    }
+
     fn watch_incident(&self, id: u64) -> Option<(&Incident, &Pool, [u64; 3])> {
         let mut by_id = self.incidents.iter().filter(|incident| incident.id == id);
         let incident = by_id.next()?;
@@ -146,6 +171,18 @@ impl Center {
         reviewer: &team::Reviewer,
         epoch: &str,
     ) -> R<Value> {
+        self.open_repair(id, ticket, note, reviewer, epoch, None)
+    }
+
+    fn open_repair(
+        &mut self,
+        id: u64,
+        ticket: u64,
+        note: String,
+        reviewer: &team::Reviewer,
+        epoch: &str,
+        delegated: Option<(u64, u64)>,
+    ) -> R<Value> {
         evidence(&note)?;
         let binding = reviewer
             .binding()
@@ -157,8 +194,13 @@ impl Center {
             .iter_mut()
             .find(|i| i.id == id)
             .ok_or("没有故障记录")?;
+        if delegated.is_none() && i.has_delegation() {
+            return Err("该故障已有处置交接记录，请沿原故障重新委派".into());
+        }
         if !(2..=1_000_000).contains(&verifier)
             || verifier == antigravity::ACTOR
+            || i.worked_by(verifier)
+            || delegated.is_some_and(|(worker, _)| worker == verifier)
             || !(i.state == "open"
                 || i.state == "verifying"
                     && (i.epoch != epoch
@@ -177,8 +219,12 @@ impl Center {
         i.issued = Some(binding);
         i.epoch = epoch.to_string();
         i.until = at + 3600;
-        i.log
-            .push(json!({"time":at,"op":"repair","verifier":verifier,"ticket":ticket,"issued":binding,"evidence":note}));
+        let mut entry = json!({"time":at,"op":"repair","verifier":verifier,"ticket":ticket,"issued":binding,"evidence":note});
+        if let Some((worker, grant)) = delegated {
+            entry["worker"] = json!(worker);
+            entry["grant"] = json!(grant);
+        }
+        i.log.push(entry);
         Ok(json!({"id":id,"pool":i.pool,"verifier":verifier,"ticket":ticket}))
     }
     pub(super) fn verify(
@@ -301,7 +347,7 @@ mod tests {
             .unwrap();
     }
 
-    fn fixture() -> Center {
+    pub(super) fn fixture() -> Center {
         let mut center = Center::default();
         center
             .register(

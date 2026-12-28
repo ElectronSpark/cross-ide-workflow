@@ -106,6 +106,7 @@ pub(super) fn update(
     }
     let mut s = Office::get(tx)?;
     let health_scope = if opening_health {
+        workflow_application::control::check_global(tx)?;
         if s.paused || epoch.is_empty() || !is_independent_actor(actor) || !team.inbox.active(actor)
         {
             return Err(Error::Pending);
