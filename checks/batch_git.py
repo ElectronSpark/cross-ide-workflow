@@ -213,6 +213,34 @@ def digest64(value):
     return isinstance(value, str) and re.fullmatch('[0-9a-f]{64}', value) and value != '0' * 64
 
 
+def report_sha256(report):
+    """Hash the complete Report in its Rust struct field order, including every probe."""
+    def numbers(values):
+        return type(values) is list and all(type(n) is int and 0 <= n < 2**64 for n in values)
+
+    fields = ('batch', 'suite', 'attempts', 'diagnosis', 'passed', 'excluded', 'tip')
+    require(type(report) is dict and set(report) == set(fields)
+            and digest64(report['suite']) and type(report['attempts']) is list
+            and type(report['diagnosis']) is list and all(map(numbers, report['diagnosis']))
+            and numbers(report['passed']) and numbers(report['excluded']), 'invalid report fields for digest')
+    normalized = {name: report[name] for name in fields}
+    normalized['batch'] = normalized_batch(report['batch'])
+    normalized['tip'] = oid(report['tip'])
+    probe_fields = ('prs', 'outcome', 'commit', 'proof')
+    probes = []
+    for row in report['attempts']:
+        require(type(row) is dict and set(row) == set(probe_fields)
+                and numbers(row['prs']) and row['outcome'] in ('passed', 'regression', 'conflict')
+                and digest64(row['proof']), 'invalid report probe fields for digest')
+        if row['outcome'] == 'conflict':
+            require(row['commit'] is None, 'invalid report probe commit')
+        else:
+            oid(row['commit'])
+        probes.append({name: row[name] for name in probe_fields})
+    normalized['attempts'] = probes
+    return sha(wire(normalized))
+
+
 def prepare(repo, batch, checker, suite, deadline=None):
     require(repo.is_dir() and repo.resolve()==repo and (repo/'.git').is_dir(), 'local repository required')
     require(not git(repo,'remote',deadline=deadline), 'use an offline copy')
@@ -361,8 +389,10 @@ def prior_publication(state, proof, expected_issue):
         return None
     report = proof['report']
     row = matches[0]
+    require(digest64(row.get('report_sha256')), 'office receipt missing full report digest; reconcile original receipt')
     fields = ('batch', 'suite', 'passed', 'excluded', 'diagnosis', 'tip')
-    require(all(field in row and row[field] == report[field] for field in fields)
+    require(row['report_sha256'] == report_sha256(report)
+            and all(field in row and row[field] == report[field] for field in fields)
             and row.get('probes') == len(report['attempts'])
             and row.get('failures') == [attempt for attempt in report['attempts'] if attempt['outcome'] != 'passed']
             and 'issue' in row and valid_issue(row['issue'], report), 'office receipt conflicts with original report')
@@ -393,7 +423,9 @@ def publish(home, root, proof, *, expected_issue=UNPUBLISHED, before_send=None, 
     require(Path(state['root']).resolve()==root.resolve() and state['mode']==cfg['mode']
             and 'integration' in state['team'],'office binding changed')
     existing = prior_publication(state, proof, expected_issue)
-    if expected_issue is not UNPUBLISHED:
+    if existing is not None:
+        if expected_issue is UNPUBLISHED:
+            return {'issue': existing['issue'], 'unchanged': True}
         return {'issue': existing['issue']}
     headers['X-Workflow-Token']=state['token']
     body=dict(op='record', reason='已复核来源的本地专用批次，按固定套件自动回传',id=proof['id'],report=proof['report'])

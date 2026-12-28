@@ -248,6 +248,28 @@ impl Endpoint {
             deployed: self.deployed.clone(),
         };
         blocked(caller.reconcile(&wrong_receipt, &rollback), "wrong receipt")?;
+        let other_publish = Release {
+            op: Operation {
+                tree: merged.before.clone(),
+                ..publish.op.clone()
+            },
+            ..publish.clone()
+        };
+        for history in [
+            vec![rollback.clone()],
+            vec![other_publish, rollback.clone()],
+            vec![publish.clone(), rollback.clone(), rollback.clone()],
+        ] {
+            let invalid = Endpoint {
+                history,
+                deployed: rollback.destination().into(),
+            };
+            blocked(caller.reconcile(&invalid, &rollback), "wrong receipt")?;
+            require(
+                caller.pending.as_ref() == Some(&rollback),
+                "lost pending rollback",
+            )?;
+        }
         self.deployed = merged.after.clone();
         blocked(caller.reconcile(self, &rollback), "wrong receipt")?;
         require(
@@ -283,14 +305,29 @@ impl Caller {
     }
 
     fn reconcile(&mut self, endpoint: &Endpoint, request: &Release) -> Check<()> {
+        let exact_history = match (request.op.action, endpoint.history.as_slice()) {
+            (Action::Publish, [published]) => {
+                request.publish_id == request.op.id && published == request
+            }
+            (Action::Rollback, [published, rolled_back]) => {
+                let expected_publish = Release {
+                    op: Operation {
+                        id: request.publish_id,
+                        action: Action::Publish,
+                        ..request.op.clone()
+                    },
+                    ..request.clone()
+                };
+                request.publish_id != request.op.id
+                    && published == &expected_publish
+                    && rolled_back == request
+            }
+            _ => false,
+        };
         require(
             self.pending.as_ref() == Some(request)
-                && endpoint
-                    .history
-                    .iter()
-                    .find(|receipt| receipt.op.id == request.op.id)
-                    == Some(request)
-                && endpoint.history.last() == Some(request)
+                && request.environment == ENVIRONMENT
+                && exact_history
                 && endpoint.deployed == request.destination(),
             "wrong receipt",
         )?;

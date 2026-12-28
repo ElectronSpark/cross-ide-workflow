@@ -48,12 +48,14 @@ fn load(tx: &dyn Tx) -> Result<Vec<Entry>, Error> {
     }
 }
 
-fn card(entry: &Entry) -> Value {
+fn card(entry: &Entry) -> Result<Value, Error> {
     let r = &entry.report;
-    json!({"id":r.id(),"batch":r.batch,"suite":r.suite,"passed":r.passed,
+    let mut row = json!({"id":r.id(),"batch":r.batch,"suite":r.suite,"passed":r.passed,
  "excluded":r.excluded,"diagnosis":r.diagnosis,"affected":r.affected(),"tip":r.tip,
  "issue":entry.issue,"reason":entry.reason,"at":entry.at,"probes":r.attempts.len(),
- "failures":r.attempts.iter().filter(|a|a.outcome!="passed").collect::<Vec<_>>()})
+ "failures":r.attempts.iter().filter(|a|a.outcome!="passed").collect::<Vec<_>>()});
+    row["report_sha256"] = json!(repair::fingerprint(r)?);
+    Ok(row)
 }
 pub(super) fn view(tx: &dyn Tx, s: &Office) -> Result<Value, Error> {
     let entries = load(tx)?;
@@ -78,7 +80,7 @@ pub(super) fn view(tx: &dyn Tx, s: &Office) -> Result<Value, Error> {
         {
             return Err(Error::InvalidData);
         }
-        let mut projected = card(entry);
+        let mut projected = card(entry)?;
         if let Some(link) = repairs.get(&r.id()) {
             projected["repair"] = link.clone();
         }

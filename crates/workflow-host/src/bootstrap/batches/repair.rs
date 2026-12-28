@@ -118,7 +118,7 @@ fn resolve<'a>(
     Ok((old, next))
 }
 
-fn fingerprint(report: &Report) -> Result<String, Error> {
+pub(super) fn fingerprint(report: &Report) -> Result<String, Error> {
     let bytes = serde_json::to_vec(report).map_err(|_| Error::InvalidData)?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }

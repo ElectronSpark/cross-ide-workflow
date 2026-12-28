@@ -175,6 +175,9 @@ class ResumeTest(unittest.TestCase):
         self.assertEqual(self.engines, 1)
 
     def test_lost_office_reply_recovers_and_cold_restore_cannot_reuse_marker(self):
+        packet = self.run_batch()
+        cursor = next((self.out / '.workflow-batch').glob('*.json'))
+        unpublished = cursor.read_bytes()
         self.args.project = self.repo
         self.args.office = self.local / 'synthetic-office'
         self.args.office.mkdir()
@@ -183,6 +186,29 @@ class ResumeTest(unittest.TestCase):
         }))
         records = []
         calls = []
+
+        def office_row(packet):
+            report = packet['report']
+            row = {key: report[key] for key in ('batch', 'suite', 'passed', 'excluded', 'diagnosis', 'tip')}
+            row.update(id=packet['id'], probes=len(report['attempts']), failures=[], issue=None,
+                       report_sha256=runner.report_sha256(report))
+            return row
+
+        def reverse_fields(value):
+            if type(value) is dict:
+                return {key: reverse_fields(value[key]) for key in reversed(value)}
+            if type(value) is list:
+                return [reverse_fields(item) for item in value]
+            return value
+
+        original_row = office_row(packet)
+        self.assertEqual(office_row(reverse_fields(packet)), original_row)
+        forged = json.loads(runner.wire(packet))
+        self.assertEqual(forged['report']['attempts'][-1]['outcome'], 'passed')
+        forged['report']['attempts'][-1]['proof'] = runner.sha(b'other successful probe')
+        alternate = office_row(forged)
+        self.assertNotEqual(alternate['report_sha256'], original_row['report_sha256'])
+        self.assertEqual(dict(alternate, report_sha256=original_row['report_sha256']), original_row)
 
         class Connection:
             def __init__(self, address, port, timeout):
@@ -199,11 +225,8 @@ class ResumeTest(unittest.TestCase):
                              'team': {'version': len(records), 'integration': records}}
                 else:
                     command = json.loads(body)['body']
-                    proof = command['report']
                     if not records:
-                        row = {key: proof[key] for key in ('batch','suite','passed','excluded','diagnosis','tip')}
-                        row.update(id=command['id'], probes=len(proof['attempts']), failures=[], issue=None)
-                        records.append(row)
+                        records.append(office_row(command))
                         raise http.client.IncompleteRead(b'')
                     value = {'result': {'issue': None, 'unchanged': True}}
                 stream = io.BytesIO(runner.wire(value))
@@ -215,14 +238,31 @@ class ResumeTest(unittest.TestCase):
 
         Connection.repo = self.repo
         with patch.object(runner.http.client, 'HTTPConnection', Connection):
+            records.append(alternate)
+            with self.assertRaisesRegex(ValueError, 'conflicts with original report'):
+                self.run_batch()
+            self.assertEqual(cursor.read_bytes(), unpublished)
+            records.clear()
             with self.assertRaises(http.client.IncompleteRead):
                 self.run_batch()
+            pending = cursor.read_bytes()
             observed = records.pop()
+            self.assertEqual(observed, original_row)
+            records.append(alternate)
+            with self.assertRaisesRegex(ValueError, 'conflicts with original report'):
+                self.run_batch()
+            self.assertEqual(cursor.read_bytes(), pending)
+            records[0] = {key: value for key, value in original_row.items() if key != 'report_sha256'}
+            with self.assertRaisesRegex(ValueError, 'missing full report digest'):
+                self.run_batch()
+            self.assertEqual(cursor.read_bytes(), pending)
+            records.clear()
             with self.assertRaisesRegex(ValueError, 'original office receipt missing'):
                 self.run_batch()
             records.append(observed)
             self.assertEqual(self.run_batch(), self.run_batch())
-            cursor = next((self.out / '.workflow-batch').glob('*.json'))
+            self.assertEqual(runner.publish(self.args.office, self.args.project, packet),
+                             {'issue': None, 'unchanged': True})
             original = cursor.read_bytes()
             manufactured = json.loads(original)
             key = next(iter(manufactured['publications']))
@@ -237,7 +277,7 @@ class ResumeTest(unittest.TestCase):
             records.clear()
             with self.assertRaisesRegex(ValueError, 'original office receipt missing'):
                 self.run_batch()
-        self.assertEqual([method for method, _ in calls], ['GET','POST','GET','GET','GET','GET','GET'])
+        self.assertEqual([method for method, _ in calls], ['GET', 'GET', 'POST'] + ['GET'] * 8)
         self.assertEqual(self.count(), 2)
         self.assertEqual(self.engines, 1)
 

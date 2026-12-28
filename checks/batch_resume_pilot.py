@@ -7,6 +7,7 @@ import shutil
 import sys
 from types import SimpleNamespace
 from unittest.mock import patch
+from uuid import uuid4
 
 
 HERE = Path(__file__).resolve().parent
@@ -23,7 +24,7 @@ def commit(tree, value):
     return runner.git(tree, 'rev-parse', 'HEAD')
 
 
-def verify(exe):
+def verify(exe, *, checker_fails=True):
     engine = exe.with_name('workflow-batch'+exe.suffix).resolve(strict=True)
     connection = http.client.HTTPConnection
     calls = []
@@ -39,8 +40,10 @@ def verify(exe):
             response = super().getresponse()
             if self.operation == ('POST', '/api/team') and not dropped:
                 result = json.load(response)
-                assert response.status == 200 and type(result['result']['issue']) is int
-                dropped.append(result['result']['issue'])
+                issue = result['result']['issue']
+                assert response.status == 200
+                assert (type(issue) is int) if checker_fails else (issue is None)
+                dropped.append(issue)
                 raise http.client.IncompleteRead(b'')
             return response
 
@@ -58,7 +61,8 @@ def verify(exe):
         checker.write_text(
             'from pathlib import Path\n'
             f'with Path({str(count)!r}).open("a") as tally: tally.write("checked\\n")\n'
-            'raise SystemExit(10 if Path("value.txt").read_text().strip()=="2" else 0)\n', encoding='utf8')
+            f'raise SystemExit(10 if {checker_fails!r} and Path("value.txt").read_text().strip()=="2" else 0)\n',
+            encoding='utf8')
         out = pilot.work / 'reports'
         out.mkdir()
         args = SimpleNamespace(repo=repo, engine=engine, checker=checker, out=out, timeout=30,
@@ -71,6 +75,12 @@ def verify(exe):
         shutil.copytree(pilot.path, before)
         pilot.start()
 
+        if not checker_fails:
+            args.office = None
+            runner.process(args, manifest)
+            args.office = pilot.path
+            cursor, = (out / '.workflow-batch').glob('*.json')
+            unpublished = cursor.read_bytes()
         with patch.object(runner.http.client, 'HTTPConnection', LoseOneAcknowledgment):
             try:
                 runner.process(args, manifest)
@@ -80,20 +90,28 @@ def verify(exe):
                 raise AssertionError('real successful POST response was not dropped')
             report_path, = out.glob('*.json')
             packet = json.loads(report_path.read_bytes())
-            assert packet['report']['excluded'] == [7]
+            assert packet['report']['excluded'] == ([7] if checker_fails else [])
             probe_count = len(count.read_text(encoding='ascii').splitlines())
-            assert probe_count == len(packet['report']['attempts']) >= 3
+            assert probe_count == len(packet['report']['attempts'])
+            assert probe_count >= 3 if checker_fails else probe_count == 2
+            if not checker_fails:
+                pending = cursor.read_bytes()
+                marker, = json.loads(pending)['publications'].values()
+                assert runner.pending_publication(marker)
             before_restart = pilot.status()
-            assert len(before_restart['items']) == 2
+            expected_items = 2 if checker_fails else 1
+            assert len(before_restart['items']) == expected_items
             row, = before_restart['team']['integration']
             assert (row['id'], row['issue']) == (packet['id'], dropped[0])
+            assert row['report_sha256'] == runner.report_sha256(packet['report'])
 
             pilot.kill()
             pilot.start()
             assert runner.process(args, manifest) == packet
             replay = pilot.status()
             row, = replay['team']['integration']
-            assert (row['id'], row['issue']) == (packet['id'], dropped[0]) and len(replay['items']) == 2
+            assert (row['id'], row['issue']) == (packet['id'], dropped[0])
+            assert len(replay['items']) == expected_items
             assert len(count.read_text(encoding='ascii').splitlines()) == probe_count
             assert calls == [('GET', '/api/status'), ('POST', '/api/team'), ('GET', '/api/status')]
 
@@ -111,8 +129,35 @@ def verify(exe):
             assert not restored['team']['integration'] and len(restored['items']) == 1
             assert len(count.read_text(encoding='ascii').splitlines()) == probe_count
             assert calls[-1] == ('GET', '/api/status') and len(calls) == 4
+            if not checker_fails:
+                other = json.loads(report_path.read_bytes())
+                changed = other['report']['attempts'][-1]
+                assert changed['outcome'] == 'passed'
+                changed['proof'] = runner.sha(b'another successful test receipt')
+                assert pilot.call('team', dict(area='integration', expected=restored['team']['version'],
+                    request=str(uuid4()), body=dict(op='record', reason='isolation fixture', **other)))['result']['issue'] is None
+                conflict, = pilot.status()['team']['integration']
+                assert conflict['id'] == packet['id'] and conflict['failures'] == []
+                assert conflict['report_sha256'] == runner.report_sha256(other['report'])
+                assert conflict['report_sha256'] != runner.report_sha256(packet['report'])
+                start = len(calls)
+                for original in (unpublished, pending):
+                    cursor.write_bytes(original)
+                    try:
+                        runner.process(args, manifest)
+                    except ValueError as exc:
+                        assert 'conflicts with original report' in str(exc)
+                    else:
+                        raise AssertionError('same ID with another successful probe was accepted')
+                    assert cursor.read_bytes() == original
+                assert calls[start:] == [('GET', '/api/status')] * 2
+                assert pilot.status()['team']['integration'] == [conflict]
+                assert len(count.read_text(encoding='ascii').splitlines()) == probe_count
         assert not list((pilot.path / 'runs').iterdir())
-        print('PASS real Pilot, lost successful POST, one fault, restart reconciliation and stale snapshot refusal')
+        if checker_fails:
+            print('PASS real Pilot, lost successful POST, one fault, restart reconciliation and stale snapshot refusal')
+        else:
+            print('PASS real Pilot, same green batch ID and different successful probe refuses fresh and pending publication')
 
 
 if __name__ == '__main__':
@@ -121,4 +166,6 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if not __debug__:
         raise SystemExit('Run with assertions enabled')
-    verify(args.exe.resolve(strict=True))
+    exe = args.exe.resolve(strict=True)
+    verify(exe)
+    verify(exe, checker_fails=False)
