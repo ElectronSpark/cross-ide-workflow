@@ -89,8 +89,14 @@ fn apply_at(
         return Ok(Err("找不到原上报案".into()));
     };
     let case = &book.cases[index];
-    if case.state != "open" || case.level != level || level > 3 {
+    if !case.pending() || case.level != level || level > 3 {
         return Ok(Err("原案已处理或当前办理层级已变化".into()));
+    }
+    let planning = matches!(case.state.as_str(), "planning" | "planned");
+    if planning && (decision != Decision::Renew || case.plan.is_none()) {
+        return Ok(Err(
+            "设计办理期间只可在到期后续期，请沿原设计单或拆分子单办理".into(),
+        ));
     }
     let review = match case.phase.as_str() {
         "work" => false,
@@ -116,6 +122,7 @@ fn apply_at(
         return Ok(Err("原单检查点已变化、挂起或取消，请核对原操作".into()));
     }
     if s.native.order_locked(epoch)
+        || (planning && s.native.recorded_scope().is_some())
         || s.items
             .iter()
             .any(|job| matches!(job.state.as_str(), "running" | "reviewing" | "uncertain"))
@@ -137,12 +144,13 @@ fn apply_at(
     }
     if decision == Decision::Renew
         && (!expired
-            || case
-                .history
-                .iter()
-                .any(|event| event["decision"] == "renew" && event["level"] == level))
+            || case.history.iter().any(|event| {
+                event["decision"] == "renew"
+                    && event["level"] == level
+                    && event["case_state"].as_str().unwrap_or("open") == case.state
+            }))
     {
-        return Ok(Err("到期后同层只能显式续期一次".into()));
+        return Ok(Err("到期后当前办理环节和层级只能显式续期一次".into()));
     }
 
     if decision == Decision::Supplement {
@@ -217,6 +225,7 @@ fn apply_at(
     };
 
     let case = &mut book.cases[index];
+    let previous_state = case.state.clone();
     if matches!(decision, Decision::Raise | Decision::Renew) {
         case.deadline = at
             .checked_add(DECISION_WINDOW)
@@ -230,7 +239,7 @@ fn apply_at(
     }
     case.history.push(json!({
         "event":"decision","decision":decision,"time":at,"level":level,
-        "next_level":case.level,"deadline":case.deadline,"reason":reason
+        "case_state":previous_state,"next_level":case.level,"deadline":case.deadline,"reason":reason
     }));
     save(tx, &mut book)?;
     if let Some(updated) = updated_job {
@@ -326,6 +335,7 @@ mod tests {
                     deadline: AT,
                     state: "open".into(),
                     history: vec![],
+                    plan: None,
                 });
                 save(tx, &mut book)
             })
@@ -512,5 +522,43 @@ mod tests {
         assert_eq!(office.items[0].prior, before.items[0].prior);
         assert_eq!(office.items[0].run, before.items[0].run);
         assert_eq!(office.native, before.native);
+    }
+
+    #[test]
+    fn design_stages_renew_once_each_without_changing_scope() {
+        let (ledger, mut office) = fixture("work");
+        let plan = super::super::plan::Plan {
+            designer: 2,
+            digest: String::new(),
+            children: Vec::new(),
+            design: None,
+        };
+        let job_before = office.items[0].clone();
+        for (state, at) in [("planning", AT), ("planned", AT + DECISION_WINDOW)] {
+            ledger
+                .transact(|tx| {
+                    let mut book = load(tx)?;
+                    book.cases[0].state = state.into();
+                    book.cases[0].plan = Some(plan.clone());
+                    save(tx, &mut book)
+                })
+                .unwrap();
+            let resume = command(&ledger, "resume", "原设计仍在办理");
+            assert!(decide(&ledger, &mut office, &resume, at).is_err());
+            let renew = command(&ledger, "renew", "等待原设计证据");
+            let renewed = decide(&ledger, &mut office, &renew, at).unwrap();
+            assert_eq!(renewed["state"], state);
+            assert_eq!(renewed["deadline"], at + DECISION_WINDOW);
+            let repeated = command(&ledger, "renew", "仍在等待原设计证据");
+            assert!(decide(&ledger, &mut office, &repeated, at + DECISION_WINDOW).is_err());
+        }
+        ledger
+            .transact(|tx| {
+                let book = load(tx)?;
+                assert_eq!(book.cases[0].plan.as_ref(), Some(&plan));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(office.items[0], job_before);
     }
 }

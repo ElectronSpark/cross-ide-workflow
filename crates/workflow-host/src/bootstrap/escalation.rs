@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use workflow_application::escalation::Report;
 pub(super) mod decision;
+pub(super) mod plan;
 
 pub(super) const KEY: &str = "escalations_v1";
 const WAIT_SECONDS: u64 = 3600;
@@ -27,11 +28,13 @@ pub(super) struct Case {
     pub(super) deadline: u64,
     pub(super) state: String,
     pub(super) history: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan: Option<plan::Plan>,
 }
 
 impl Case {
     fn pending(&self) -> bool {
-        matches!(self.state.as_str(), "open" | "planned")
+        matches!(self.state.as_str(), "open" | "planning" | "planned")
     }
 
     fn reported_by(&self, run: u64) -> bool {
@@ -132,6 +135,7 @@ pub(super) fn record(tx: &mut dyn Tx, job: &Job, mut report: Report) -> Result<(
             deadline,
             state: "open".into(),
             history: vec![entry],
+            plan: None,
         });
     }
     save(tx, &mut book)

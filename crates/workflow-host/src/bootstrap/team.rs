@@ -676,6 +676,8 @@ fn handle(
         && cmd.body["op"]
             .as_str()
             .is_some_and(|op| op.starts_with("delivery_"));
+    let decomposition = cmd.area == "escalations"
+        && matches!(cmd.body["op"].as_str(), Some("plan" | "decompose"));
     if delivery {
         delivery::check_call(bytes)?;
     } else if cmd.area == "planning" {
@@ -714,7 +716,11 @@ fn handle(
     } else if cmd.area == "retrieval" {
         retrieval::check_call(bytes)?;
     } else if cmd.area == "escalations" {
-        escalation::decision::check_call(bytes)?;
+        if decomposition {
+            escalation::plan::check_call(bytes)?;
+        } else {
+            escalation::decision::check_call(bytes)?;
+        }
     }
     let key = format!("{actor}-{}", cmd.request);
     let digest = format!(
@@ -770,6 +776,9 @@ fn handle(
                 "sprint" => sprint::apply(tx, &s, &cmd.body, actor, &cmd.request)?,
                 "defects" => defects::apply(tx, &s, &cmd.body, actor, &cmd.request)?,
                 "retrieval" => retrieval::apply(tx, &s, &cmd.body, actor, epoch, &cmd.request)?,
+                "escalations" if decomposition => {
+                    escalation::plan::apply(tx, &mut s, epoch, &cmd.body)?
+                }
                 "escalations" => escalation::decision::apply(tx, &mut s, epoch, &cmd.body)?,
                 "board" if delivery => delivery::apply(tx, &s, &cmd.body)?,
                 "board" if cmd.body["op"] == "close" => close(tx, &mut s, &cmd.body)?,

@@ -1,6 +1,7 @@
 //! A voted order is a projection of the original queue, never a budget or a release.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
+mod insertion;
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
