@@ -34,6 +34,14 @@ def reply(*, found=True, accepted=True, request=REQUEST):
     return 200, dict(ok=True, result=dict(request=request, found=found, accepted=accepted))
 
 
+def observation(accepted=True):
+    if not accepted:
+        return 409, dict(ok=False, error='synthetic binding refusal')
+    return 200, dict(ok=True, result=dict(synthetic=True, id='d' * 64, binding='c' * 64,
+                     repo_id=808, target_ref='refs/heads/main', local_pr=1, remote_pr=201,
+                     jobs=[1], opened=True, merged=None, unique=1, state='opened', deliveries=1))
+
+
 class PrReceiptTest(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
@@ -42,6 +50,11 @@ class PrReceiptTest(unittest.TestCase):
         self.checkpoint = self.directory / 'pr-receipts.json'
         self.send = Mock(side_effect=RemoteDisconnected('synthetic response lost'))
         self.query = Mock(side_effect=AssertionError('unexpected receipt query'))
+
+    def fresh_case(self, label):
+        self.directory = self.directory.parent / str(label)
+        self.directory.mkdir()
+        self.checkpoint = self.directory / 'pr-receipts.json'
 
     def confirm(self, payload=None, *, instance=INSTANCE, query=None, send=None):
         return pr_receipt.confirm(
@@ -87,6 +100,85 @@ class PrReceiptTest(unittest.TestCase):
                          [(dict(area='receipt_query', body=original()),)] * 3)
         self.send.assert_called_once_with(original())
         no_resend.assert_not_called()
+
+    def test_first_send_records_terminal_only_after_the_exact_disposition_read(self):
+        for accepted, state in ((True, 'confirmed'), (False, 'rejected')):
+            with self.subTest(state=state):
+                self.fresh_case(state)
+                send = Mock(return_value=observation(accepted))
+
+                def lookup(payload):
+                    send.assert_called_once_with(original())
+                    self.assertEqual(payload, dict(area='receipt_query', body=original()))
+                    self.entry('pending')
+                    return reply(accepted=accepted)
+
+                query = Mock(side_effect=lookup)
+                self.assertEqual(self.confirm(send=send, query=query), state)
+                self.entry(state)
+                query.assert_called_once_with(dict(area='receipt_query', body=original()))
+
+    def test_first_candidate_with_unresolved_receipt_can_only_be_queried_again(self):
+        for index, response in enumerate((reply(found=False, accepted=None), reply(request=OTHER_REQUEST),
+                                         reply(accepted=1), (409, dict(ok=False, error='receipt conflict')),
+                                         RemoteDisconnected('query disconnected'))):
+            with self.subTest(index=index):
+                self.fresh_case(index)
+                send = Mock(return_value=observation(index % 2 == 0))
+                query = Mock(side_effect=[response, reply()])
+                self.assertEqual(self.confirm(send=send, query=query), 'pending')
+                self.entry('pending')
+                self.assertEqual(query.call_count, 1)
+                self.assertEqual(self.confirm(send=send, query=query), 'confirmed')
+                self.entry('confirmed')
+                send.assert_called_once_with(original())
+                self.assertEqual([call.args for call in query.call_args_list],
+                                 [(dict(area='receipt_query', body=original()),)] * 2)
+
+    def test_first_exact_contradiction_raises_and_keeps_the_pending_checkpoint(self):
+        for accepted in (True, False):
+            with self.subTest(accepted=accepted):
+                self.fresh_case(accepted)
+                send = Mock(return_value=observation(accepted))
+                exact = reply(accepted=not accepted)
+                query = Mock(return_value=exact)
+                with self.assertRaises(pr_receipt.ReceiptConflict):
+                    self.confirm(send=send, query=query)
+                self.entry('pending')
+                query.assert_called_once_with(dict(area='receipt_query', body=original()))
+                self.assertEqual(self.confirm(send=send, query=query), 'rejected' if accepted else 'confirmed')
+                send.assert_called_once_with(original())
+
+    def test_unrecognizable_first_send_does_not_trigger_a_query(self):
+        for index, response in enumerate(((200, dict(ok=True, result={})), (503, observation()[1]),
+                                         (True, observation()[1]), IncompleteRead(b'synthetic truncated reply'))):
+            with self.subTest(index=index):
+                self.fresh_case(index)
+                send = Mock(side_effect=[response])
+                self.assertEqual(self.confirm(send=send), 'pending')
+                self.entry('pending')
+                send.assert_called_once_with(original())
+                self.query.assert_not_called()
+
+    def test_first_callbacks_cannot_modify_the_original_or_its_receipt_fingerprint(self):
+        payload = original()
+
+        def send(message):
+            self.assertEqual(message, payload)
+            message['body']['event']['delivery'] = 999
+            return observation()
+
+        def query(message):
+            self.assertEqual(message, dict(area='receipt_query', body=original()))
+            message['body']['body']['event']['head'] = 'e' * 40
+            message['body']['request'] = OTHER_REQUEST
+            return reply()
+
+        self.assertEqual(self.confirm(payload, send=send, query=query), 'confirmed')
+        self.assertEqual(payload, original())
+        self.entry('confirmed')
+        self.assertEqual(self.confirm(payload, query=Mock(return_value=reply())), 'confirmed')
+        self.send.assert_not_called()
 
     def test_query_failures_and_untrusted_results_leave_the_original_pending(self):
         self.assertEqual(self.confirm(), 'pending')

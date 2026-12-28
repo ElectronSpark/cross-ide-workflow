@@ -55,6 +55,46 @@ def wait_observed(p, batch, key, deliveries):
     raise AssertionError('original delivery did not reach the expected projection')
 
 
+def crossed_replies(p, batch, root, observed):
+    directory = root / 'crossed-receipts'
+    directory.mkdir()
+    instance = 'isolated-pr-crossed-replies'
+    attempts, queries, originals = [], [], []
+    before = status(p, batch)
+
+    def query(envelope):
+        original = envelope['body']
+        assert envelope == dict(area='receipt_query', body=original)
+        queries.append(original)
+        result = p.call('team', envelope)
+        assert result == dict(ok=True, result=dict(request=original['request'], found=False, accepted=None))
+        return 200, result
+
+    for delivery, (previous, reply) in zip((807, 808), observed, strict=True):
+        body = previous['body']
+        original = dict(previous, request=str(uuid4()), body=dict(body, event=dict(body['event'], delivery=delivery)))
+        originals.append(original)
+
+        def crossed(envelope):
+            assert envelope == original
+            attempts.append(envelope)
+            return reply
+
+        # The transport delivers a genuine response for a different request.
+        # Its card or error by itself still looks valid for this envelope.
+        assert pr_receipt.sent(*reply, original['body']) == ('confirmed' if reply[0] == 200 else 'rejected')
+        assert pr_receipt.confirm(directory, instance, original, query=query, send=crossed) == 'pending'
+
+    assert attempts == queries == originals
+    pending = dict(total=2, confirmed=0, rejected=0, pending=2,
+                   pending_ids=[dict(repo_id=original['body']['event']['repo_id'],
+                                     delivery=original['body']['event']['delivery']) for original in originals])
+    assert pr_receipt.summary(directory, instance) == pending
+    assert pr_receipt.sweep(directory, instance, originals, query=query) == pending
+    assert attempts == originals and queries == originals * 2
+    assert status(p, batch) == before
+
+
 def exercise(p, engine, root):
     repo, proof, binding, key, opened, merged = setup(p, engine, root)
     batch = proof['id']
@@ -64,6 +104,7 @@ def exercise(p, engine, root):
     instance = 'isolated-pr-confirmation-pilot'
     token_a = p.token
     wire_sends = []
+    wire_replies = {}
     confirmed_queries = []
 
     def lost_response(original):
@@ -116,12 +157,15 @@ def exercise(p, engine, root):
     def transmit(want):
         def send(envelope):
             wire_sends.append(envelope)
-            return want, raw_team(p, envelope, want=want)
+            reply = want, raw_team(p, envelope, want=want)
+            wire_replies[envelope['request']] = reply
+            return reply
         return send
 
     repeated_fact = request(p, 'observe_pr', binding=key, event=dict(opened, delivery=702))
     assert pr_receipt.confirm(directory, instance, repeated_fact, query=query,
                               send=transmit(200)) == 'confirmed'
+    assert confirmed_queries == [original, repeated_fact]
     repeated_row = wait_observed(p, batch, key, 2)
     assert repeated_row['unique'] == row['unique'] == 1
     assert dict(repeated_row, deliveries=row['deliveries']) == row
@@ -135,6 +179,7 @@ def exercise(p, engine, root):
                          event=dict(opened, delivery=703, remote_pr=opened['remote_pr'] + 1))
     assert pr_receipt.confirm(directory, instance, mismatched, query=query,
                               send=transmit(409)) == 'rejected'
+    assert confirmed_queries == [original, repeated_fact, mismatched]
     expected_receipt(p, mismatched, found=True, accepted=False)
     assert pr_receipt.confirm(directory, instance, mismatched, query=query, send=no_send) == 'rejected'
     assert wire_sends == [original, repeated_fact, mismatched]
@@ -151,7 +196,7 @@ def exercise(p, engine, root):
                               send=fail_before_transmission) == 'pending'
     assert pr_receipt.confirm(directory, instance, unseen, query=query, send=no_send) == 'pending'
     assert attempts == [unseen] and wire_sends == [original, repeated_fact, mismatched]
-    assert confirmed_queries == [original, mismatched, unseen]
+    assert confirmed_queries == [original, repeated_fact, mismatched, mismatched, unseen]
     expected_receipt(p, unseen, found=False, accepted=None)
     assert status(p, batch) == before_rejection and before_rejection[1] == baseline[1]
     local_record = (directory / 'pr-receipts.json').read_text(encoding='utf8')
@@ -233,6 +278,8 @@ def exercise(p, engine, root):
     assert confirmed_queries[queried_before:] == [accepted, denied, unseen]
     assert status(p, batch) == cold and projections(p, batch)[key] == final_row
     assert wire_sends == expected_sends
+    crossed_replies(p, batch, root, [(item, wire_replies[item['request']]) for item in (repeated_fact, mismatched)])
+    assert pr_receipt.summary(directory, instance) == decision
     p.action('stop')
     assert p.p.wait(15) == 0
 
@@ -263,6 +310,7 @@ def main():
         return 1
     print('S7.16b 通过 · 单次发送、断线后原回执查效与冷重开，无派发')
     print('S7.16d 通过 · 批量查效冷重开保留终态，不新增投递')
+    print('S7.16e 通过 · 首次原信封复核拒绝串回的 200 和 409，无重发')
 
     return 0
 

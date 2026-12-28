@@ -257,8 +257,8 @@ def confirm(directory, instance, original, *, query, send):
 
     Each callback accepts a JSON object and returns an (HTTP status, JSON object)
     tuple. The caller must keep both callbacks bound to the same Pilot and use
-    the same non-secret instance identifier after restart. Unreadable replies
-    remain pending. A conflicting terminal receipt never replaces saved evidence.
+    the same non-secret instance identifier after restart. A recognizable send
+    response requires an exact receipt lookup before it becomes terminal.
     """
     require(type(instance) is str and re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', instance)
             is not None and callable(query) and callable(send), 'invalid Pilot identifier or callbacks')
@@ -276,6 +276,7 @@ def confirm(directory, instance, original, *, query, send):
         data = load(path, lock, instance_sha256)
         rows = data['receipts']
         row = rows.get(delivery)
+        sent_result = None
         if row is None:
             if any(prior['request'].lower() == request.lower() for prior in rows.values()):
                 raise ReceiptConflict('request belongs to another PR delivery')
@@ -292,14 +293,18 @@ def confirm(directory, instance, original, *, query, send):
                 os.fsync(lock.fileno())
             atomic_json(path, data)
             status, response = invoke(send, json.loads(encoded))
-            result = sent(status, response, original['body'])
+            sent_result = sent(status, response, original['body'])
+            if sent_result == 'pending':
+                return 'pending'
         else:
             if row['request'] != request or row['envelope_sha256'] != fingerprint:
                 raise ReceiptConflict('delivery differs from the original checkpoint')
             if row['state'] == 'pending':
                 reserve_terminal_space(data, 1)
-            status, response = invoke(query, dict(area='receipt_query', body=original))
-            result = queried(status, response, request)
+        status, response = invoke(query, dict(area='receipt_query', body=json.loads(encoded)))
+        result = queried(status, response, request)
+        if sent_result is not None and result not in ('pending', sent_result):
+            raise ReceiptConflict('original receipt contradicts the observation response')
         if result != 'pending' and result != row['state']:
             if row['state'] != 'pending':
                 raise ReceiptConflict('original receipt changed terminal outcome')

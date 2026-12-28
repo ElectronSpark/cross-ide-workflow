@@ -122,7 +122,7 @@ class ContinuitySuite(unittest.TestCase):
         if phase.name in results:
             return '\n'.join(results[phase.name]) + '\n', ''
         if phase.unit_tests or phase.test_count:
-            count = {'batch-resume-tests': 11, 'pr-receipt-tests': 9, 'pr-process-tests': 2, 'repair-receipt-tests': 6}[phase.name]
+            count = {'batch-resume-tests': 11, 'pr-receipt-tests': 14, 'pr-process-tests': 2, 'repair-receipt-tests': 6}[phase.name]
             return ('', f'Ran {count} tests in 0.230s\nOK\n')
         rows = []
         if phase.name == 's714-settle':
@@ -494,10 +494,11 @@ class ContinuitySuite(unittest.TestCase):
                 self.assertTrue(failed[0]['exit_ok'])
                 self.assertFalse(failed[0]['evidence_ok'])
 
-    def test_recovery_requires_the_additional_sweep_evidence(self):
-        marker = 'S7.16d 通过 · 批量查效冷重开保留终态，不新增投递'
+    def test_recovery_requires_both_sweep_and_exact_first_receipt_evidence(self):
+        markers = ('S7.16d 通过 · 批量查效冷重开保留终态，不新增投递',
+                   'S7.16e 通过 · 首次原信封复核拒绝串回的 200 和 409，无重发')
         for change in ('omit', 'repeat'):
-            with self.subTest(change=change):
+            for marker in markers:
                 def corrupt_sweep(phase, stdout, stderr):
                     if phase.name == 's716-receipt':
                         self.assertEqual(stdout.splitlines().count(marker), 1)
@@ -505,15 +506,32 @@ class ContinuitySuite(unittest.TestCase):
                         stdout = stdout.replace(marker + '\n', replacement)
                     return stdout, stderr
 
-                self.alter = corrupt_sweep
-                result, output, _ = self.cli('--suite', 'recovery')
-                self.assertEqual(result, 1)
-                report = json.loads(output)
-                self.assertEqual(len(report['phases']), 19)
-                failed = [row for row in report['phases'] if not row['passed']]
-                self.assertEqual([row['phase'] for row in failed], ['s716-receipt'])
-                self.assertTrue(failed[0]['exit_ok'])
-                self.assertFalse(failed[0]['evidence_ok'])
+                with self.subTest(change=change, marker=marker):
+                    self.alter = corrupt_sweep
+                    result, output, _ = self.cli('--suite', 'recovery')
+                    self.assertEqual(result, 1)
+                    report = json.loads(output)
+                    self.assertEqual(len(report['phases']), 19)
+                    failed = [row for row in report['phases'] if not row['passed']]
+                    self.assertEqual([row['phase'] for row in failed], ['s716-receipt'])
+                    self.assertTrue(failed[0]['exit_ok'])
+                    self.assertFalse(failed[0]['evidence_ok'])
+
+    def test_recovery_rejects_the_previous_pr_receipt_test_count(self):
+        def stale_count(phase, stdout, stderr):
+            if phase.name == 'pr-receipt-tests':
+                stderr = stderr.replace('Ran 14 tests', 'Ran 9 tests')
+            return stdout, stderr
+
+        self.alter = stale_count
+        result, output, _ = self.cli('--suite', 'recovery')
+        self.assertEqual(result, 1)
+        report = json.loads(output)
+        self.assertEqual(len(report['phases']), 19)
+        failed = [row for row in report['phases'] if not row['passed']]
+        self.assertEqual([row['phase'] for row in failed], ['pr-receipt-tests'])
+        self.assertTrue(failed[0]['exit_ok'])
+        self.assertFalse(failed[0]['evidence_ok'])
 
     def test_previous_pr_binary_drift_invalidates_only_its_comparison(self):
         def change_previous_pr(phase, stdout, stderr):

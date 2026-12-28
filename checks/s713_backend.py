@@ -331,12 +331,13 @@ def recovery_phases(checks, programs, version):
               )),
         Phase('s716-inbox', (*python, checks / RECOVERY_SCRIPTS[2], host, *inbox_args),
               inbox_inputs, markers=inbox_markers, timeout=600),
-        Phase('pr-receipt-tests', (*python, checks / RECOVERY_SCRIPTS[3]), (), test_count=9),
+        Phase('pr-receipt-tests', (*python, checks / RECOVERY_SCRIPTS[3]), (), test_count=14),
         Phase('pr-process-tests', (*python, checks / RECOVERY_SCRIPTS[4]), (), test_count=2),
         Phase('s716-receipt', (*python, checks / RECOVERY_SCRIPTS[5], host), ('host', 'batch'),
               markers=(
                   'S7.16b 通过 · 单次发送、断线后原回执查效与冷重开，无派发',
                   'S7.16d 通过 · 批量查效冷重开保留终态，不新增投递',
+                  'S7.16e 通过 · 首次原信封复核拒绝串回的 200 和 409，无重发',
               ), timeout=600),
     )
 
