@@ -376,6 +376,11 @@ impl Journal {
                 || state.replacements.get(&ticket.tree) != Some(&intent)
                 || state.meta.generation != generation
                 || lab.leases.generation != generation
+                || lab
+                    .leases
+                    .next_fence
+                    .checked_add(1)
+                    .is_some_and(|fence| state.fence_taken(generation, fence))
                 || !no_registered_overlap(&state, ticket, old)
                 || lab.leases.stopped
                 || Instant::now() >= until
@@ -412,6 +417,7 @@ impl Journal {
                     || !same_scope(old, allocation)
                     || allocation.owner != intent.owner
                     || allocation.generation != generation
+                    || state.fence_taken(allocation.generation, allocation.fence)
                     || lab.leases.stopped
                     || Instant::now() >= until
                 {

@@ -241,12 +241,15 @@ impl State {
         let mut rows = Vec::with_capacity(stored.len());
         let mut requests = BTreeSet::new();
         let mut generations = BTreeSet::new();
+        let mut fences = BTreeSet::new();
         let mut highest = 0;
         for (key, raw) in stored {
             let row: Entry = decode(&raw)?;
+            let allocation = &row.snapshot.allocation;
             if row.ticket != make_ticket(expected, &row.snapshot)?
                 || key != row.ticket.tree.to_string()
-                || row.snapshot.allocation.generation > meta.generation
+                || allocation.generation > meta.generation
+                || !fences.insert((allocation.generation, allocation.fence))
                 || row.intent.is_none() && row.finding.is_some()
             {
                 return Err(Error::InvalidData);
@@ -416,6 +419,17 @@ impl State {
         Ok(())
     }
 
+    fn fence_taken(&self, generation: u64, fence: u64) -> bool {
+        self.rows.iter().any(|row| {
+            let allocation = &row.snapshot.allocation;
+            (allocation.generation, allocation.fence) == (generation, fence)
+        }) || self
+            .meta
+            .pending
+            .iter()
+            .any(|intent| (intent.generation, intent.fence) == (generation, fence))
+    }
+
     fn register_snapshot(
         &mut self,
         tx: &mut dyn Tx,
@@ -434,11 +448,12 @@ impl State {
             || self.slot_taken(ticket.tree)
             || self.has_review_generation(allocation.generation)
             || self.has_settled_generation(allocation.generation)
-            || self.meta.pending.iter().any(|intent| {
-                intent.overlaps(allocation.job, &allocation.branch, allocation.parts)
-                    || (intent.generation == allocation.generation
-                        && intent.fence == allocation.fence)
-            })
+            || self.fence_taken(allocation.generation, allocation.fence)
+            || self
+                .meta
+                .pending
+                .iter()
+                .any(|intent| intent.overlaps(allocation.job, &allocation.branch, allocation.parts))
         {
             return Err(Error::InvalidData);
         }

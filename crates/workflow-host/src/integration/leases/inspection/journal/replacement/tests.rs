@@ -1085,3 +1085,90 @@ fn ordinary_pending_claim_blocks_late_registration_and_replacement() {
     assert!(lab.leases.rows.is_empty());
     assert!(obstruction.is_dir() && fs::read_dir(obstruction).unwrap().next().is_none());
 }
+
+fn independent_snapshots() -> (Repository, Snapshot, Snapshot) {
+    let mut repo = Repository::new(MAIN).unwrap();
+    let base = repo.oid(MAIN).unwrap();
+    repo.run(&["update-ref", OTHER, &base, ""]).unwrap();
+    let mut lab = Lab::new(&mut repo).unwrap();
+    let first = lab.claim(claim(11, 12, MAIN, &base, Part::Left)).unwrap();
+    let second = lab.claim(claim(21, 22, OTHER, &base, Part::Right)).unwrap();
+    let first = freeze(&lab, first).unwrap();
+    let second = freeze(&lab, second).unwrap();
+    assert_ne!(first.allocation.tree, second.allocation.tree);
+    assert_ne!(first.allocation.job, second.allocation.job);
+    assert_ne!(first.allocation.owner, second.allocation.owner);
+    assert_eq!(first.allocation.generation, second.allocation.generation);
+    assert_ne!(first.allocation.fence, second.allocation.fence);
+    (repo, first, second)
+}
+
+#[test]
+fn registration_rejects_a_second_tree_with_the_same_generation_and_fence() {
+    let (repo, first, second) = independent_snapshots();
+    let (journal, anchor) = Journal::create(&repo).unwrap();
+    let first_ticket = journal.register(&first).unwrap();
+    let head = journal.db.head().unwrap();
+    let trees = registered(&repo);
+
+    // Model a rebuilt allocator reusing a fence on the second checkout.
+    // Both trees are real fixture checkouts. No concurrent writer is simulated.
+    let mut conflicting = second.clone();
+    conflicting.allocation.fence = first.allocation.fence;
+    assert!(journal.register(&conflicting).is_err());
+    assert_eq!(journal.register(&first).unwrap(), first_ticket);
+    assert_eq!(journal.db.head().unwrap(), head);
+    assert_eq!(registered(&repo), trees);
+
+    let second_ticket = journal.register(&second).unwrap();
+    assert_ne!(second_ticket, first_ticket);
+    let after = journal.db.head().unwrap();
+    assert_eq!(after.revision, head.revision + 1);
+    drop(journal);
+    let journal = Journal::open(&repo, &anchor).unwrap();
+    assert_eq!(journal.register(&first).unwrap(), first_ticket);
+    assert_eq!(journal.register(&second).unwrap(), second_ticket);
+    assert_eq!(journal.db.head().unwrap(), after);
+    assert_eq!(registered(&repo), trees);
+}
+
+#[test]
+fn cold_open_rejects_individually_valid_tickets_that_share_a_fence() {
+    use super::super::{Entry, make_ticket, save};
+
+    let (repo, first, mut second) = independent_snapshots();
+    let (journal, anchor) = Journal::create(&repo).unwrap();
+    let original = journal.register(&first).unwrap();
+    let normal = journal.register(&second).unwrap();
+    drop(journal);
+    let journal = Journal::open(&repo, &anchor).unwrap();
+    assert_eq!(journal.register(&first).unwrap(), original);
+    assert_eq!(journal.register(&second).unwrap(), normal);
+    let before = journal.db.head().unwrap();
+    let trees = registered(&repo);
+
+    // Encode the second fixture snapshot and its matching ticket together.
+    // The isolated ledger remains structurally valid apart from the shared fence.
+    second.allocation.fence = first.allocation.fence;
+    let ticket = make_ticket(&anchor, &second).unwrap();
+    assert_eq!(ticket.tree, normal.tree);
+    assert_ne!(ticket, normal);
+    journal
+        .db
+        .transact(|tx| {
+            save(
+                tx,
+                &Entry {
+                    snapshot: second,
+                    ticket,
+                    intent: None,
+                    finding: None,
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(journal.db.head().unwrap().revision, before.revision + 1);
+    drop(journal);
+    assert!(Journal::open(&repo, &anchor).is_err());
+    assert_eq!(registered(&repo), trees);
+}
