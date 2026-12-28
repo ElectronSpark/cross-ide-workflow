@@ -28,6 +28,8 @@ pub(super) struct Replacement {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) planned_tree: Option<usize>,
     completed: Option<Ticket>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    prepared: bool,
 }
 
 fn original<'a>(rows: &'a [Entry], ticket: &Ticket, request: u64) -> Result<&'a Entry, Error> {
@@ -72,6 +74,7 @@ impl Replacement {
                 || row.finding != Some(Finding::CleanStopped)
                 || intent.job != old.job
                 || intent.owner == 0
+                || (intent.prepared && (intent.planned_tree.is_none() || !intent.pending()))
                 || intent.generation <= row.intent.ok_or(Error::InvalidData)?.generation
                 || rows.iter().any(|entry| {
                     entry
@@ -154,6 +157,22 @@ impl Journal {
                     Some(ticket) => ReplacementStatus::Recorded(ticket.clone()),
                 },
             })
+        })
+    }
+
+    /// Read the launch phase of a pending replacement without issuing authority.
+    pub(in crate::integration::leases) fn replacement_prepared(
+        &self,
+        ticket: &Ticket,
+        review_request: u64,
+    ) -> Check<Option<bool>> {
+        self.transact(|_, state| {
+            original(&state.rows, ticket, review_request)?;
+            Ok(state
+                .replacements
+                .get(&ticket.tree)
+                .filter(|intent| intent.pending())
+                .map(|intent| intent.prepared))
         })
     }
 
@@ -306,6 +325,7 @@ impl Journal {
                 generation,
                 planned_tree: Some(planned_tree),
                 completed: None,
+                prepared: true,
             };
             let row = original(&state.rows, ticket, review_request)?;
             if row.snapshot != snapshot
@@ -345,16 +365,30 @@ impl Journal {
 
         #[cfg(all(test, any(unix, windows)))]
         super::process::replacement_checkpoint("intent");
-        self.transact(|_, state| {
-            if state.replacements.get(&ticket.tree) != Some(&intent) {
-                return Err(Error::InvalidData);
-            }
-            Ok(())
-        })?;
         require(
             lab.repo.next_checkout_number()? == first,
             "replacement checkout number changed",
         )?;
+        intent = self.transact(|tx, state| {
+            let row = original(&state.rows, ticket, review_request)?;
+            if row.snapshot != snapshot
+                || row.finding != Some(Finding::CleanStopped)
+                || state.replacements.get(&ticket.tree) != Some(&intent)
+                || state.meta.generation != generation
+                || lab.leases.generation != generation
+                || !no_registered_overlap(&state, ticket, old)
+                || lab.leases.stopped
+                || Instant::now() >= until
+            {
+                return Err(Error::InvalidData);
+            }
+            let mut launched = intent.clone();
+            launched.prepared = false;
+            launched.save(tx)?;
+            Ok(launched)
+        })?;
+        #[cfg(all(test, any(unix, windows)))]
+        super::process::replacement_checkpoint("launch");
         let holder = lab.claim_checked(claim, Some(planned_tree))?;
         #[cfg(all(test, any(unix, windows)))]
         super::process::replacement_checkpoint("tree");

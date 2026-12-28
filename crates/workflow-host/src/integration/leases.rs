@@ -460,7 +460,15 @@ pub(super) fn exercise(repo: &mut Repository, branch: &str) -> Check<()> {
             .is_err(),
         "registered lease was accepted as a settled lookup anchor",
     )?;
+    require(
+        journal.replacement_prepared(&ticket, 1)?.is_none(),
+        "unclaimed replacement exposed a pending phase",
+    )?;
     let next = journal.replace_once(&mut next_lab, &ticket, 1, &renewed_stopped, replacement())?;
+    require(
+        journal.replacement_prepared(&ticket, 1)?.is_none(),
+        "recorded replacement exposed a pending phase",
+    )?;
     let inspection::journal::ReplacementStatus::Recorded(next_ticket) =
         journal.replacement_status(&ticket, 1)?
     else {

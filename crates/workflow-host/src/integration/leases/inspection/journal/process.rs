@@ -51,6 +51,7 @@ thread_local! {
 fn crash_point(point: &str) -> Check<&'static str> {
     match point {
         "intent" => Ok("intent"),
+        "launch" => Ok("launch"),
         "tree" => Ok("tree"),
         "recorded" => Ok("recorded"),
         _ => Err("unknown replacement crash point".into()),

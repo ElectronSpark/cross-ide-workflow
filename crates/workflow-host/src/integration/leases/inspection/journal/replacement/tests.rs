@@ -316,6 +316,8 @@ fn invalid_replacement_never_records_an_intent_or_overwrites_local_changes() {
     assert!(current.leases.rows.is_empty());
 
     // A's changed tree stays untouched while the disjoint original B can continue.
+    let before_replacement = journal.db.head().unwrap();
+    assert_eq!(journal.replacement_prepared(&b_ticket, 102).unwrap(), None);
     let replacement = journal
         .replace_once(
             &mut current,
@@ -333,6 +335,11 @@ fn invalid_replacement_never_records_an_intent_or_overwrites_local_changes() {
         journal.replacement_status(&b_ticket, 102).unwrap(),
         ReplacementStatus::Recorded(_)
     ));
+    assert_eq!(
+        journal.db.head().unwrap().revision,
+        before_replacement.revision + 3
+    );
+    assert_eq!(journal.replacement_prepared(&b_ticket, 102).unwrap(), None);
     assert_eq!(fs::read(a_tree.join("left")).unwrap(), b"local change\n");
 
     let right = current.repo.blob(&base, "right").unwrap();
@@ -363,6 +370,21 @@ fn invalid_replacement_never_records_an_intent_or_overwrites_local_changes() {
             .unwrap(),
         Outcome::Recorded(Finding::Retain),
     );
+    assert_eq!(fs::read(new_tree.join("right")).unwrap(), b"8\n");
+    assert_eq!(fs::read(a_tree.join("left")).unwrap(), b"local change\n");
+
+    let mut impossible = journal
+        .transact(|_, state| Ok(state.replacements[&b_ticket.tree].clone()))
+        .unwrap();
+    assert!(impossible.completed.is_some() && !impossible.prepared);
+    impossible.prepared = true;
+    journal.db.transact(|tx| impossible.save(tx)).unwrap();
+    let invalid = journal.db.head().unwrap();
+    assert!(journal.replacement_prepared(&b_ticket, 102).is_err());
+    assert!(journal.replacement_status(&b_ticket, 102).is_err());
+    assert_eq!(journal.db.head().unwrap(), invalid);
+    drop(journal);
+    assert!(Journal::open(&repo, &anchor).is_err());
     assert_eq!(fs::read(new_tree.join("right")).unwrap(), b"8\n");
     assert_eq!(fs::read(a_tree.join("left")).unwrap(), b"local change\n");
 }
@@ -402,7 +424,11 @@ fn checkout_failure_leaves_one_intent_and_cannot_reissue_after_reopen() {
         ReplacementSite::Retain
     );
     assert_eq!(journal.db.head().unwrap(), pending);
-    assert!(pending.revision > before.revision);
+    assert_eq!(pending.revision, before.revision + 2);
+    assert_eq!(
+        journal.replacement_prepared(&ticket, 101).unwrap(),
+        Some(false)
+    );
     assert_eq!(registered(current.repo), trees);
     assert!(current.leases.rows.is_empty());
     current.repo.unchanged(&original, &base).unwrap();
@@ -435,22 +461,39 @@ fn checkout_failure_leaves_one_intent_and_cannot_reissue_after_reopen() {
         .transact(|_, state| Ok(state.replacements[&ticket.tree].clone()))
         .unwrap();
     assert_eq!(intent.planned_tree, Some(2));
-    let replace_fixture_record = |journal: &Journal, planned_tree| {
+    let replace_fixture_record = |journal: &Journal, planned_tree, prepared| {
         let mut record = intent.clone();
         record.planned_tree = planned_tree;
+        record.prepared = prepared;
         let bytes = super::encode(&record).unwrap();
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(json.get("planned_tree").is_some(), planned_tree.is_some());
+        assert_eq!(
+            json.get("prepared").and_then(serde_json::Value::as_bool),
+            prepared.then_some(true)
+        );
+        assert_eq!(json.get("prepared").is_some(), prepared);
         journal
             .db
             .transact(|tx| tx.put(super::REPLACEMENTS, &key, bytes))
             .unwrap();
     };
-    replace_fixture_record(&journal, None);
+    replace_fixture_record(&journal, Some(2), true);
+    let prepared = journal.db.head().unwrap();
+    assert_eq!(
+        journal.replacement_prepared(&ticket, 101).unwrap(),
+        Some(true)
+    );
+    assert_eq!(journal.db.head().unwrap(), prepared);
+    replace_fixture_record(&journal, None, false);
     drop(journal);
 
     let journal = Journal::open(&repo, &anchor).unwrap();
     let legacy_head = journal.db.head().unwrap();
+    assert_eq!(
+        journal.replacement_prepared(&ticket, 101).unwrap(),
+        Some(false)
+    );
     repo.run(&["update-ref", OTHER, &base, ""]).unwrap();
     let legacy_cursor = repo.next_checkout_number().unwrap();
     let mut legacy_lab = Lab::new(&mut repo).unwrap();
@@ -481,7 +524,12 @@ fn checkout_failure_leaves_one_intent_and_cannot_reissue_after_reopen() {
     );
 
     // A new-format pending intent may not claim an already registered slot.
-    replace_fixture_record(&journal, Some(ticket.tree));
+    replace_fixture_record(&journal, None, true);
+    let contradictory = journal.db.head().unwrap();
+    assert!(journal.replacement_prepared(&ticket, 101).is_err());
+    assert!(journal.replacement_status(&ticket, 101).is_err());
+    assert_eq!(journal.db.head().unwrap(), contradictory);
+    replace_fixture_record(&journal, Some(ticket.tree), false);
     let corrupt_head = journal.db.head().unwrap();
     assert!(journal.replacement_status(&ticket, 101).is_err());
     assert!(journal.replacement_site(&repo, &ticket, 101).is_err());
@@ -617,7 +665,7 @@ fn exhausted_fence_preserves_pending_slot(replace_other: bool) {
             .is_err()
     );
     assert_eq!(failing.repo.next_checkout_number().unwrap(), planned);
-    assert_eq!(journal.db.head().unwrap().revision, before.revision + 1);
+    assert_eq!(journal.db.head().unwrap().revision, before.revision + 2);
     assert_eq!(registered(failing.repo), trees);
     assert!(!absent.exists());
     drop(failing);

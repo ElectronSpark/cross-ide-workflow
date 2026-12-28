@@ -1,4 +1,4 @@
-//! Parent witnesses for the three process exits during one replacement.
+//! Parent witnesses for process exits during replacement.
 use super::super::{ReplacementSite, ReplacementStatus};
 use super::*;
 use std::collections::BTreeMap;
@@ -79,7 +79,14 @@ fn original_index(root: &Path, tree: &str) -> Check<Vec<u8>> {
     .map_err(io_error)
 }
 
-fn crash_at(point: &str, has_tree: bool, recorded: bool) -> Check<()> {
+fn crash_at(point: &str) -> Check<()> {
+    let (has_tree, recorded, revision_delta, prepared) = match point {
+        "intent" => (false, false, 1, Some(true)),
+        "launch" => (false, false, 2, Some(false)),
+        "tree" => (true, false, 2, Some(false)),
+        "recorded" => (true, true, 3, None),
+        _ => return Err("unknown replacement crash point".into()),
+    };
     let mut repo = Repository::new(ORIGINAL)?;
     let base = repo.oid(ORIGINAL)?;
     repo.run(&["update-ref", OTHER, &base, ""])?;
@@ -108,6 +115,7 @@ fn crash_at(point: &str, has_tree: bool, recorded: bool) -> Check<()> {
         journal.replacement_status(&ticket, REQUEST)?,
         ReplacementStatus::Unclaimed
     );
+    assert_eq!(journal.replacement_prepared(&ticket, REQUEST)?, None);
     let before = head(&journal)?;
     let original_refs = refs(old.repo)?;
     let original_registration = worktrees(old.repo)?;
@@ -123,11 +131,9 @@ fn crash_at(point: &str, has_tree: bool, recorded: bool) -> Check<()> {
 
     let journal = Journal::open(&repo, &anchor)?;
     let stable = head(&journal)?;
-    assert_eq!(
-        stable.revision,
-        before.revision + if recorded { 2 } else { 1 }
-    );
+    assert_eq!(stable.revision, before.revision + revision_delta);
     let crash_status = journal.replacement_status(&ticket, REQUEST)?;
+    assert_eq!(journal.replacement_prepared(&ticket, REQUEST)?, prepared);
     let original_claim = claim(1, 2, ORIGINAL, &base, Part::Left);
     let other_claim = || claim(8, 9, OTHER, &base, Part::Right);
     assert!(journal.claim_generation(&original_claim).is_err());
@@ -216,6 +222,7 @@ fn crash_at(point: &str, has_tree: bool, recorded: bool) -> Check<()> {
 
     let journal = Journal::open(&repo, &anchor)?;
     assert_eq!(journal.replacement_status(&ticket, REQUEST)?, crash_status);
+    assert_eq!(journal.replacement_prepared(&ticket, REQUEST)?, prepared);
     let mut current = Lab::new(&mut repo)?;
     assert!(
         journal
@@ -260,6 +267,7 @@ fn crash_at(point: &str, has_tree: bool, recorded: bool) -> Check<()> {
     );
     assert_eq!(head(&journal)?, stable);
     assert_eq!(journal.replacement_status(&ticket, REQUEST)?, crash_status);
+    assert_eq!(journal.replacement_prepared(&ticket, REQUEST)?, prepared);
     assert_eq!(worktrees(current.repo)?, crashed_registration);
     assert_eq!(
         (
@@ -347,20 +355,32 @@ fn crash_at(point: &str, has_tree: bool, recorded: bool) -> Check<()> {
     } else {
         assert!(!child_tree.exists());
     }
+    drop(current);
+    drop(journal);
+    let journal = Journal::open(&repo, &anchor)?;
+    assert_eq!(journal.replacement_status(&ticket, REQUEST)?, crash_status);
+    assert_eq!(journal.replacement_prepared(&ticket, REQUEST)?, prepared);
+    assert_eq!(journal.replacement_site(&repo, &ticket, REQUEST)?, expected);
+    assert_eq!(head(&journal)?, custody);
     Ok(())
 }
 
 #[test]
 fn replacement_intent_survives_process_exit_without_a_tree() -> Check<()> {
-    crash_at("intent", false, false)
+    crash_at("intent")
+}
+
+#[test]
+fn replacement_launch_survives_process_exit_before_creating_a_tree() -> Check<()> {
+    crash_at("launch")
 }
 
 #[test]
 fn replacement_tree_survives_process_exit_without_a_receipt() -> Check<()> {
-    crash_at("tree", true, false)
+    crash_at("tree")
 }
 
 #[test]
 fn replacement_receipt_survives_process_exit_before_return() -> Check<()> {
-    crash_at("recorded", true, true)
+    crash_at("recorded")
 }
