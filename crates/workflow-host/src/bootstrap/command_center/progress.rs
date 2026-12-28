@@ -1,6 +1,8 @@
 //! Read-only advice shared by the dashboard, ticket and local conversation.
 use super::*;
 
+const WORKFLOW_BLOCK: &str = "工作流待核";
+
 fn approval(c: &Center, r: &Value, at: u64, epoch: &str) -> &'static str {
     let last = permits::latest(c, &r["key"]).unwrap_or(&Value::Null);
     match last["choice"].as_str() {
@@ -25,14 +27,14 @@ fn approval(c: &Center, r: &Value, at: u64, epoch: &str) -> &'static str {
 }
 
 pub(super) fn project(
+    tx: &dyn Tx,
     c: &Center,
     s: &Office,
     epoch: &str,
     requests: &mut [Value],
-    resources: &Value,
     audit_ok: bool,
-    (board, integration): (&Value, &Value),
-) -> Value {
+    (resources, board, integration): (&Value, &Value, &Value),
+) -> Result<Value, Error> {
     let at = now();
     let gate = s.native.view(epoch, s.paused, None);
     for r in requests.iter_mut() {
@@ -46,20 +48,30 @@ pub(super) fn project(
             Value::Null
         };
     }
+    let row_for = |job: u64| {
+        resources["queue"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| r["job"] == job)
+            .unwrap_or(&Value::Null)
+    };
+    let guards = escalation::acceptance_guards(
+        tx,
+        s,
+        s.items
+            .iter()
+            .filter(|job| job.state == "acceptance" && row_for(job.id)["reason"] != WORKFLOW_BLOCK),
+    )?;
     let mut next = json!({});
     for j in &s.items {
         let request = requests
             .iter()
             .find(|r| r["active"] == true && r["job"] == j.id)
             .unwrap_or(&Value::Null);
-        let row = resources["queue"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|r| r["job"] == j.id)
-            .unwrap_or(&Value::Null);
+        let row = row_for(j.id);
         let mut advice = hint(
-            (s, board, integration),
+            (s, board, integration, guards.get(&j.id)),
             j,
             request,
             row,
@@ -88,7 +100,7 @@ pub(super) fn project(
         );
         next[j.id.to_string()] = advice;
     }
-    next
+    Ok(next)
 }
 
 fn replay_block(
@@ -119,7 +131,12 @@ fn replay_block(
 }
 
 fn hint(
-    (s, board, integration): (&Office, &Value, &Value),
+    (s, board, integration, escalation_guard): (
+        &Office,
+        &Value,
+        &Value,
+        Option<&escalation::AcceptanceGuard>,
+    ),
     j: &Job,
     r: &Value,
     row: &Value,
@@ -150,10 +167,10 @@ fn hint(
         json!({"kind":kind,"stage":stage,"reason":reason,"owner":owner,"action":action,
             "text":text,"request":r["id"],"key":r["key"]})
     };
-    if row["reason"] == "工作流待核" {
+    if row["reason"] == WORKFLOW_BLOCK {
         return show(
             "blocked",
-            "工作流待核",
+            WORKFLOW_BLOCK,
             "指挥者",
             row["next"].as_str().unwrap_or("核对流程版本及核准"),
         );
@@ -199,6 +216,11 @@ fn hint(
             };
         }
         "acceptance" => {
+            if let Some(guard) = escalation_guard {
+                let mut advice = show("blocked", &guard.reason, "指挥者", guard.action);
+                advice["escalation_guard"] = json!(guard.kind);
+                return advice;
+            }
             if let Some((state, reason, action)) = replay_block(integration, j.id) {
                 let mut advice = show("blocked", reason, "指挥者", action);
                 advice["replay_state"] = json!(state);
@@ -349,6 +371,52 @@ fn hint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acceptance_advice_orders_workflow_escalation_and_replay() {
+        let office = Office::default();
+        let job = Job {
+            id: 1,
+            state: "acceptance".into(),
+            ..Job::default()
+        };
+        let guard = escalation::AcceptanceGuard {
+            kind: "parent",
+            reason: "上报案 #2 缺当前父单候选的主控外部复验".into(),
+            action: "核对外部复验和原件",
+        };
+        let replay =
+            json!([{"id":"a","issue":1,"replay":{"id":"a","issue":1,"state":"unresolved"}}]);
+        let advice = |row, integration, guard| {
+            hint(
+                (&office, &Value::Null, integration, guard),
+                &job,
+                &Value::Null,
+                row,
+                &Value::Null,
+                0,
+                true,
+            )
+        };
+        let workflow = json!({"reason":WORKFLOW_BLOCK,"next":"核对流程版本"});
+        assert_eq!(
+            advice(&workflow, &replay, Some(&guard))["reason"],
+            WORKFLOW_BLOCK
+        );
+        let blocked = advice(&Value::Null, &replay, Some(&guard));
+        assert_eq!(blocked["kind"], "blocked");
+        assert_eq!(blocked["reason"], guard.reason.as_str());
+        assert_eq!(blocked["escalation_guard"], "parent");
+        assert!(blocked["replay_state"].is_null());
+        assert_eq!(
+            advice(&Value::Null, &replay, None)["replay_state"],
+            "unresolved"
+        );
+        assert_eq!(
+            advice(&Value::Null, &Value::Null, None)["kind"],
+            "acceptance"
+        );
+    }
 
     #[test]
     fn activation_requires_the_current_decision_and_evidence() {

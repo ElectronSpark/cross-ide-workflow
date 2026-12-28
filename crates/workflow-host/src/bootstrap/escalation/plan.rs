@@ -160,23 +160,25 @@ pub(in crate::bootstrap) fn before_accept(
     s: &Office,
     job: &Job,
 ) -> Result<R<()>, Error> {
-    for case in load(tx)?.cases {
+    Ok(check_acceptance(&load(tx)?.cases, s, job))
+}
+
+pub(super) fn check_acceptance(cases: &[Case], s: &Office, job: &Job) -> R<()> {
+    for case in cases {
         if case
             .plan
             .as_ref()
             .is_some_and(|plan| plan.designer == job.id)
         {
             if case.state != "planning" {
-                return Ok(Err("须核对原设计单与当前上报案".into()));
+                return Err("须核对原设计单与当前上报案".into());
             }
-            if let Err(reason) = check_design(s, &case, job) {
-                return Ok(Err(format!(
-                    "{reason}。尚未签收，请沿设计单退回修订后重新独验"
-                )));
+            if let Err(reason) = check_design(s, case, job) {
+                return Err(format!("{reason}。尚未签收，请沿设计单退回修订后重新独验"));
             }
         }
     }
-    Ok(Ok(()))
+    Ok(())
 }
 
 fn next_job(s: &Office, offset: u64) -> Result<u64, Error> {

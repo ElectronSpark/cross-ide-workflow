@@ -246,15 +246,16 @@ pub(super) fn project(
     let audit = audit::project(tx, &center, s)?;
     let (notices, unread) = notices::project(&center);
     let (mut requests, bundles) = routing::project(&center, &team::decisions(tx)?);
+    let (board, integration) = views;
     let next = progress::project(
+        tx,
         &center,
         s,
         epoch,
         &mut requests,
-        resources,
         audit["ok"] == true,
-        views,
-    );
+        (resources, board, integration),
+    )?;
     Ok(
         json!({"turns":center.turns,"requests":requests,"bundles":bundles,"answers":center.answers,"permits":center.permits,"notices":notices,"unread":unread,"audit":audit,"next":next,
             "resource_actions":resources["actions"]}),
@@ -496,14 +497,14 @@ pub(super) fn apply(
             let board = team::board_view(tx, s)?;
             let integration = batches::view(tx, s)?;
             let next = progress::project(
+                tx,
                 &c,
                 s,
                 epoch,
                 &mut requests,
-                &resources,
                 true,
-                (&board, &integration),
-            );
+                (&resources, &board, &integration),
+            )?;
             converse(&mut c, s, b, &next)
         }
         _ => converse(&mut c, s, b, &Value::Null),
@@ -627,15 +628,19 @@ mod tests {
             ..Default::default()
         });
         let mut c = Center::default();
-        let next = progress::project(
-            &c,
-            &state,
-            "a",
-            &mut [],
-            &Value::Null,
-            true,
-            (&Value::Null, &Value::Null),
-        );
+        let next = workflow_store::MemoryLedger::default()
+            .transact(|tx| {
+                progress::project(
+                    tx,
+                    &c,
+                    &state,
+                    "a",
+                    &mut [],
+                    true,
+                    (&Value::Null, &Value::Null, &Value::Null),
+                )
+            })
+            .unwrap();
         converse(
             &mut c,
             &mut state,

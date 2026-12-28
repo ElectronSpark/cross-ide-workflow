@@ -163,10 +163,61 @@ def check_parent_payload(p, card):
                 checks=checks, integration=record(integration, candidate['integration']))
 
 
+def acceptance_advice(p, card, *, guard=None, denied=None, detail=None):
+    state = p.status()
+    if tuple(map(int, state['version'].split('.'))) < (5, 51, 2):
+        return
+    item = card['id']
+    assert job(state, item) == card and card['state'] == 'acceptance'
+    center = state['team']['command_center']
+    hint = center['next'][str(item)]
+    scheduler = state['scheduler']
+    assert scheduler['item'] == item and scheduler['state'] == 'acceptance'
+    if guard is None:
+        assert hint['kind'] == 'acceptance' and 'escalation_guard' not in hint
+        return
+
+    assert hint['kind'] == 'blocked' and hint['escalation_guard'] == guard
+    assert hint['reason'] == denied and hint['action']
+    action = hint['action']
+    if guard == 'design':
+        assert all(step in action for step in ('退回修订', '独验'))
+    elif detail == '外部实测失败':
+        assert all(step in action for step in ('退回', '修订', '独验', '复验')) and '补证' not in action
+    else:
+        assert detail == '缺当前父单候选' and '复验' in action and '签收' not in action
+    assert scheduler['label'] == hint['reason'] and scheduler['action'] == hint['action']
+    assert scheduler['delay_ms'] is None
+
+    def business(current):
+        team = current['team']
+        approval = team['command_center']
+        gate = native(current)
+        assert approval['audit']['ok'] and not current['busy'] and gate['pending'] is None
+        return (current['items'], gate, current['executor_seat'], current['scheduler'],
+                team['escalations'], team['integration'], approval['audit']['operations'],
+                approval['requests'], approval['answers'], approval['permits'], calls(p))
+
+    before = business(state)
+    reply = p.call('team', request(p, 'command_center', 'ask', job=item,
+                                   text='这个工单为什么还不能签收？'))['result']
+    assert reply['linked'] is None
+    after = p.status()
+    updated = after['team']['command_center']
+    assert len(updated['turns']) == len(center['turns']) + 1
+    detail_text = card['error'] or card['reason']
+    expected = (f"本工程 · 目标 {card['group']} / #{item} {card['title']}\n"
+                f"{hint['text']}\n{detail_text[:1600]}").rstrip()
+    assert updated['turns'][-1]['job'] == item and updated['turns'][-1]['answer'] == expected
+    assert updated['next'] == center['next']
+    assert business(after) == before
+
+
 def deny_parent_accept(p, card, detail):
     denied = p.call('command', dict(op='accept', request=str(uuid4()), id=card['id'],
                                    attempt=card['attempt'], run=card['run']), want=409)
     assert detail in denied['error'], denied
+    acceptance_advice(p, card, guard='parent', denied=denied['error'], detail=detail)
 
 
 def record_parent_check(p, payload, passed):
@@ -282,6 +333,7 @@ def complete(p, *, repair=False):
     assert json.loads(candidate['candidate']) == DESIGN
     design_digest = digest(candidate['candidate'])
     escalation(p, 'decompose', digest=design_digest, reason='独验通过仍需正式签收', want=409)
+    acceptance_advice(p, candidate)
     accept(p, candidate)
     escalation(p, 'decompose', digest='b' * 64, reason='错版设计不可拆分', want=409)
     split = escalation(p, 'decompose', digest=design_digest, reason='只拆原设计列明的两项')
@@ -352,6 +404,7 @@ def complete(p, *, repair=False):
     if repair:
         card, revised_permit = revise_failed_parent(p, card, payload, event)
         rounds.append((1, revised_permit))
+    acceptance_advice(p, card)
     accepted = accept(p, card)
     assert accepted['task'] == original['task'] and accepted['attempt'] == (3 if repair else 2)
     final = quiet(p, 16 if repair else 13)
@@ -438,6 +491,7 @@ def invalid_design_return(p):
     key, case = basis(p)
     denied = p.call('command', dict(op='accept', request=str(uuid4()), **card), want=409)
     assert '退回修订' in denied['error']
+    acceptance_advice(p, candidate, guard='design', denied=denied['error'])
     stable = quiet(p, 4)
     assert job(stable, item) == candidate and basis(p) == (key, case)
     audit = stable['team']['command_center']['audit']

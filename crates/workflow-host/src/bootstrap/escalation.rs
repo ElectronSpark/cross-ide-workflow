@@ -1,7 +1,8 @@
 //! 升级上报沿原工单留存。上报和到期均不授予执行权。
-use super::{Error, Job, Tx, now, team};
+use super::{Error, Job, Office, Tx, now, team};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use workflow_application::escalation::Report;
 pub(super) mod decision;
 pub(super) mod impact;
@@ -150,6 +151,44 @@ pub(super) fn pending(tx: &dyn Tx, id: u64) -> Result<bool, Error> {
         .any(|case| case.job == id && case.pending()))
 }
 
+pub(super) struct AcceptanceGuard {
+    pub(super) kind: &'static str,
+    pub(super) reason: String,
+    pub(super) action: &'static str,
+}
+
+pub(super) fn acceptance_guards<'a>(
+    tx: &dyn Tx,
+    s: &Office,
+    jobs: impl Iterator<Item = &'a Job>,
+) -> Result<BTreeMap<u64, AcceptanceGuard>, Error> {
+    let mut jobs = jobs.peekable();
+    let mut guards = BTreeMap::new();
+    if jobs.peek().is_none() {
+        return Ok(guards);
+    }
+    let book = load(tx)?;
+    for job in jobs {
+        let guard = if let Err(reason) = plan::check_acceptance(&book.cases, s, job) {
+            AcceptanceGuard {
+                kind: "design",
+                reason,
+                action: "沿原设计单退回修订并重新独验",
+            }
+        } else if let Err(block) = parent::check_acceptance(tx, &book.cases, s, job)? {
+            AcceptanceGuard {
+                kind: "parent",
+                action: block.action(),
+                reason: block.reason(),
+            }
+        } else {
+            continue;
+        };
+        guards.insert(job.id, guard);
+    }
+    Ok(guards)
+}
+
 pub(super) fn model_context(tx: &dyn Tx, id: u64) -> Result<(bool, bool), Error> {
     let book = load(tx)?;
     let designer = book
@@ -273,6 +312,64 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn projected_acceptance_guards_reuse_the_original_gate_results() {
+        MemoryLedger::default()
+            .transact(|tx| {
+                let mut original = job();
+                original.state = "acceptance".into();
+                let designer = Job {
+                    id: 43,
+                    state: "acceptance".into(),
+                    ..Job::default()
+                };
+                let ordinary = Job {
+                    id: 44,
+                    state: "acceptance".into(),
+                    ..Job::default()
+                };
+                record(tx, &original, report())?;
+                let mut book = load(tx)?;
+                let case = &mut book.cases[0];
+                case.state = "planning".into();
+                case.plan = Some(plan::Plan {
+                    designer: designer.id,
+                    digest: String::new(),
+                    children: Vec::new(),
+                    design: None,
+                });
+                case.history
+                    .push(json!({"event":"check_parent","passed":false,"run":original.run}));
+                save(tx, &mut book)?;
+                let office = Office {
+                    items: vec![original, designer, ordinary],
+                    ..Office::default()
+                };
+                let guards = acceptance_guards(tx, &office, office.items.iter())?;
+
+                assert_eq!(guards[&43].kind, "design");
+                assert_eq!(
+                    guards[&43].reason,
+                    plan::before_accept(tx, &office, &office.items[1])?.unwrap_err()
+                );
+                assert_eq!(guards[&42].kind, "parent");
+                assert_eq!(guards[&42].action, "沿原父单退回修订，并重新独验及复验");
+                assert_eq!(
+                    guards[&42].reason,
+                    parent::before_accept(tx, &office, &office.items[0])?.unwrap_err()
+                );
+                assert!(!guards.contains_key(&44));
+                assert_eq!(plan::before_accept(tx, &office, &office.items[2])?, Ok(()));
+                assert_eq!(
+                    parent::before_accept(tx, &office, &office.items[2])?,
+                    Ok(())
+                );
+                assert_eq!(load(tx)?.version, book.version);
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

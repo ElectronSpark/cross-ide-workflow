@@ -376,14 +376,46 @@ pub(in crate::bootstrap) fn before_accept(
     s: &Office,
     job: &Job,
 ) -> Result<R<()>, Error> {
-    let book = load(tx)?;
-    let candidate = sha256(job.candidate.as_bytes());
-    if failed(&book.cases, job, &candidate) {
-        return Ok(Err(
-            "父单候选有外部实测失败，请退回修订后重新独验及复验".into()
-        ));
+    Ok(check_acceptance(tx, &load(tx)?.cases, s, job)?.map_err(AcceptanceBlock::reason))
+}
+
+pub(super) enum AcceptanceBlock {
+    Failed,
+    Changed(u64),
+    Missing(u64),
+    Invalid(u64),
+}
+
+impl AcceptanceBlock {
+    pub(super) fn reason(self) -> String {
+        match self {
+            Self::Failed => "父单候选有外部实测失败，请退回修订后重新独验及复验".into(),
+            Self::Changed(id) => format!("上报案 #{id} 的原组合复验或父单候选已变化"),
+            Self::Missing(id) => format!("上报案 #{id} 缺当前父单候选的主控外部复验"),
+            Self::Invalid(id) => format!("上报案 #{id} 的外部复验未通过或未绑定当前父单候选"),
+        }
     }
-    for case in book.cases.iter().filter(|case| case.job == job.id) {
+
+    pub(super) fn action(&self) -> &'static str {
+        match self {
+            Self::Failed => "沿原父单退回修订，并重新独验及复验",
+            Self::Missing(_) => "核对当前父单候选并补充主控外部复验",
+            Self::Changed(_) | Self::Invalid(_) => "保全原件，核对原组合复验与当前父单候选",
+        }
+    }
+}
+
+pub(super) fn check_acceptance(
+    tx: &dyn Tx,
+    cases: &[Case],
+    s: &Office,
+    job: &Job,
+) -> Result<Result<(), AcceptanceBlock>, Error> {
+    let candidate = sha256(job.candidate.as_bytes());
+    if failed(cases, job, &candidate) {
+        return Ok(Err(AcceptanceBlock::Failed));
+    }
+    for case in cases.iter().filter(|case| case.job == job.id) {
         let Some((verified, hash)) = latest(case)? else {
             continue;
         };
@@ -391,10 +423,7 @@ pub(in crate::bootstrap) fn before_accept(
             || !current_parent(job, &verified)
             || !original_intact(tx, s, &verified)?
         {
-            return Ok(Err(format!(
-                "上报案 #{} 的原组合复验或父单候选已变化",
-                case.id
-            )));
+            return Ok(Err(AcceptanceBlock::Changed(case.id)));
         }
         let Some(event) = case
             .history
@@ -402,10 +431,7 @@ pub(in crate::bootstrap) fn before_accept(
             .rev()
             .find(|event| event["event"] == EVENT && event["run"] == job.run)
         else {
-            return Ok(Err(format!(
-                "上报案 #{} 缺当前父单候选的主控外部复验",
-                case.id
-            )));
+            return Ok(Err(AcceptanceBlock::Missing(case.id)));
         };
         let proof: Proof = serde_json::from_value(event.clone()).map_err(|_| Error::InvalidData)?;
         if proof.source != SOURCE
@@ -419,10 +445,7 @@ pub(in crate::bootstrap) fn before_accept(
             || !matches_checks(&verified, &proof.checks, &proof.integration)
             || !results_pass(&proof.checks, &proof.integration)
         {
-            return Ok(Err(format!(
-                "上报案 #{} 的外部复验未通过或未绑定当前父单候选",
-                case.id
-            )));
+            return Ok(Err(AcceptanceBlock::Invalid(case.id)));
         }
     }
     Ok(Ok(()))
