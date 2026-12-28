@@ -18,7 +18,10 @@ MARKER = b'WORKFLOW_S7_SYNTHETIC_EXECUTOR_ONLY_V1'
 SCRIPTS = ('s712_escalation.py', 'batch_resume_pilot.py', 'test_batch_git_resume.py', 'smoke.py', 'remote_events.py')
 CONTINUITY_SCRIPTS = ('s714_handoff.py', 's714_settle.py', 's715_roles.py', 's715_delegate.py',
                       's715_boundary.py', 's715_discover.py', 's77.py')
+RECOVERY_SCRIPTS = ('s714_receipt_actions.py', 's715_scope.py', 's716_inbox.py',
+                    'test_pr_receipt.py', 'test_pr_process.py', 's716_receipt.py')
 PREVIOUS_VERSION = '5.45.0'
+PREVIOUS_PR_VERSION = '5.46.0'
 SYSTEM_ENV = {'PATH', 'SYSTEMROOT', 'WINDIR', 'SYSTEMDRIVE', 'COMSPEC', 'PATHEXT',
               'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMDATA', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA'}
 
@@ -73,12 +76,15 @@ def digest_matches(programs, pinned, names):
         return False
 
 
-def checks_directory(continuity=False):
+def checks_directory(continuity=False, recovery=False):
     checks = Path(__file__).resolve(strict=True).parent
     require(all((checks / script).is_file() for script in SCRIPTS), 'Required sibling backend check scripts are unavailable')
     if continuity:
         require(all((checks / script).is_file() for script in CONTINUITY_SCRIPTS),
                 'Required sibling continuity check scripts are unavailable')
+    if recovery:
+        require(all((checks / script).is_file() for script in RECOVERY_SCRIPTS),
+                'Required sibling recovery check scripts are unavailable')
     return checks
 
 
@@ -131,13 +137,20 @@ class Phase:
     prefixes: tuple = ()
     timeout: int = 300
     records: tuple = ()
+    test_count: int = 0
 
     def verified(self, stdout, stderr):
         lines = stdout.splitlines()
-        if self.unit_tests:
+        if self.unit_tests or self.test_count:
             output = stderr.splitlines()
-            return (sum(re.fullmatch(r'Ran 11 tests in [0-9]+(?:\.[0-9]+)?s', line) is not None
-                        for line in output) == 1 and output.count('OK') == 1)
+            count = self.test_count or 11
+            pattern = rf'Ran {count} tests in [0-9]+(?:\.[0-9]+)?s'
+            runs = [(i, line) for i, line in enumerate(output) if re.match(r'Ran(?:\s|$)', line)]
+            endings = [(i, line) for i, line in enumerate(output)
+                       if re.match(r'(?:OK|FAILED)(?:\s|\(|$)', line)]
+            return (len(runs) == len(endings) == 1
+                    and re.fullmatch(pattern, runs[0][1]) is not None
+                    and endings[0][1] == 'OK' and runs[0][0] < endings[0][0])
         return (all(lines.count(marker) == 1 for marker in self.markers)
                 and all(sum(line.startswith(prefix) for line in lines) == 1 for prefix in self.prefixes)
                 and (not self.records or records_match(lines, self.records)))
@@ -253,6 +266,43 @@ def continuity_phases(checks, programs, pinned, version):
     )
 
 
+def recovery_phases(checks, programs, version):
+    python = (sys.executable, '-I', '-B', '-X', 'utf8')
+    host, fixture = programs['host'], programs['fixture']
+    inbox_args = ()
+    inbox_inputs = ('host', 'batch')
+    inbox_markers = (
+        'S7.16a 通过 · 合成 PR 原号绑定、乱序查回、冷重开与 CLI 对照，无派发',
+        'S7.16a selfhost 通过 · 合格原报告仍拒收两种 Pilot 观察操作',
+    )
+    if 'previous_pr' in programs:
+        inbox_args = ('--previous', programs['previous_pr'])
+        inbox_inputs += ('previous_pr',)
+        inbox_markers += ('S7.16a 跨版本通过 · 5.46.0 只读探测拒绝新版账本',)
+    return (
+        Phase('s714-receipt-actions', (*python, checks / RECOVERY_SCRIPTS[0], host, fixture),
+              ('host', 'fixture'), markers=(
+                  'PASS accept: durable successful receipt',
+                  'PASS return: durable successful receipt',
+                  'PASS retry: durable successful receipt',
+                  'PASS split: rejection and absent receipt only',
+              ), prefixes=('PASS accept:', 'PASS return:', 'PASS retry:', 'PASS split:'), timeout=600),
+        Phase('s715-scope', (*python, checks / RECOVERY_SCRIPTS[1], host, '--expected-version', version),
+              ('host',), records=(
+                  dict(synthetic=True, scenario='health_affected_count', jobs=2, affected=1,
+                       observer_read_only=True, channel_used=0, runs=0),
+                  dict(synthetic=True, scenario='parallel_repair_scope', jobs=0, withdrawn=1,
+                       verified=2, channel_used=0, runs=0),
+              )),
+        Phase('s716-inbox', (*python, checks / RECOVERY_SCRIPTS[2], host, *inbox_args),
+              inbox_inputs, markers=inbox_markers, timeout=600),
+        Phase('pr-receipt-tests', (*python, checks / RECOVERY_SCRIPTS[3]), (), test_count=9),
+        Phase('pr-process-tests', (*python, checks / RECOVERY_SCRIPTS[4]), (), test_count=2),
+        Phase('s716-receipt', (*python, checks / RECOVERY_SCRIPTS[5], host), ('host', 'batch'),
+              markers=('S7.16b 通过 · 单次发送、断线后原回执查效与冷重开，无派发',), timeout=600),
+    )
+
+
 def run_phase(phase, directory, programs, pinned):
     start = time.monotonic()
     result = {'phase':phase.name, 'started':False, 'exit_ok':False, 'evidence_ok':False, 'programs_unchanged':False}
@@ -301,10 +351,14 @@ def read_version(program, directory):
 def run(args):
     start = time.monotonic()
     require(sys.version_info >= (3, 12) and __debug__, 'Use Python 3.12 or later with assertions enabled')
-    continuity = args.suite == 'continuity'
+    recovery = args.suite == 'recovery'
+    continuity = args.suite in ('continuity', 'recovery')
     if args.previous is not None:
-        require(continuity and args.previous.is_absolute(), '--previous requires continuity and an absolute path')
-    checks = checks_directory(continuity)
+        require(continuity and args.previous.is_absolute(),
+                '--previous requires continuity or recovery and an absolute path')
+    if args.previous_pr is not None:
+        require(recovery and args.previous_pr.is_absolute(), '--previous-pr requires recovery and an absolute path')
+    checks = checks_directory(continuity, recovery)
     host = isolated(args.host)
     expected = 'workflow.exe' if os.name == 'nt' else 'workflow'
     require(host.name.casefold() == expected, 'Specify the prebuilt workflow executable')
@@ -313,9 +367,13 @@ def run(args):
     if args.previous is not None:
         programs['previous'] = isolated(args.previous)
         require(programs['previous'] != host, 'Specify a distinct trusted 5.45.0 host')
+    if args.previous_pr is not None:
+        programs['previous_pr'] = isolated(args.previous_pr)
+        require(programs['previous_pr'] not in (host, programs.get('previous')),
+                'Specify a distinct trusted 5.46.0 PR host')
     pinned = {name: binary(path, synthetic=name == 'fixture') for name, path in programs.items()}
     require(len(set(pinned.values())) == len(programs),
-            'Supply distinct compiled executables including the previous host' if 'previous' in programs
+            'Supply distinct compiled executables including the previous host' if 'previous' in programs or 'previous_pr' in programs
             else 'Supply four different compiled executables')
     destination = report_destination(args.report, checks) if args.report else None
     temp_root = isolated(Path(tempfile.gettempdir()))
@@ -332,8 +390,16 @@ def run(args):
             require(read_version(programs['previous'], root) == PREVIOUS_VERSION,
                     'Previous host must report version 5.45.0')
             require(digest_matches(programs, pinned, ('previous',)), 'Previous host changed during the version check')
+        if 'previous_pr' in programs:
+            require(version != PREVIOUS_PR_VERSION, 'Previous PR and candidate host versions must differ')
+            require(digest_matches(programs, pinned, ('previous_pr',)), 'Previous PR host changed before the version check')
+            require(read_version(programs['previous_pr'], root) == PREVIOUS_PR_VERSION,
+                    'Previous PR host must report version 5.46.0')
+            require(digest_matches(programs, pinned, ('previous_pr',)), 'Previous PR host changed during the version check')
         if continuity:
             phases_to_run += continuity_phases(checks, programs, pinned, version)
+        if recovery:
+            phases_to_run += recovery_phases(checks, programs, version)
         results = []
         for index, phase in enumerate(phases_to_run, 1):
             if continuity:
@@ -357,13 +423,20 @@ def run(args):
     result = {'version':version, 'sha256':pinned, 'phases':results, 'programs_unchanged':stable,
               'passed':stable and all(row['passed'] for row in results), 'seconds':round(time.monotonic()-start, 3)}
     if continuity:
-        result.update(suite='continuity', cross_version='skipped')
+        result.update(suite=args.suite, cross_version='skipped')
         if 'previous' in programs:
             cross_phases = {row['phase']: row['passed'] for row in results}
             cross_ok = (cross_phases['s714-handoff'] and cross_phases['s715-delegate']
                         and digest_matches(programs, pinned, ('host', 'previous')))
             result.update(cross_version='passed' if cross_ok else 'failed', previous_version=PREVIOUS_VERSION)
             result['passed'] = result['passed'] and cross_ok
+    if recovery:
+        result['pr_cross_version'] = 'skipped'
+        if 'previous_pr' in programs:
+            inbox_ok = next(row['passed'] for row in results if row['phase'] == 's716-inbox')
+            pr_cross_ok = inbox_ok and digest_matches(programs, pinned, ('host', 'previous_pr'))
+            result['pr_cross_version'] = 'passed' if pr_cross_ok else 'failed'
+            result['passed'] = result['passed'] and pr_cross_ok
     if destination is not None:
         with report_destination(destination, checks).open('x', encoding='ascii', newline='\n') as report:
             json.dump(result, report, ensure_ascii=True, indent=2)
@@ -377,8 +450,9 @@ def main():
     parser.add_argument('host', metavar='WORKFLOW', type=Path, help='prebuilt host beside workflow-batch and workflow-lab')
     parser.add_argument('fixture', metavar='FIXTURE', type=Path, help='prebuilt executor compiled from checks/s7_fixture.rs')
     parser.add_argument('--report', type=Path, help='new path for a redacted JSON summary')
-    parser.add_argument('--suite', choices=('s713', 'continuity'), default='s713')
+    parser.add_argument('--suite', choices=('s713', 'continuity', 'recovery'), default='s713')
     parser.add_argument('--previous', type=Path, help='absolute path to a trusted 5.45.0 host for continuity checks')
+    parser.add_argument('--previous-pr', type=Path, help='absolute path to a trusted 5.46.0 host for recovery checks')
     args = parser.parse_args()
     try:
         return run(args)

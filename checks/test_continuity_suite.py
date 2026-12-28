@@ -20,9 +20,12 @@ LEGACY = ('s712-escalation', 'batch-resume-pilot', 'batch-resume-tests',
           'smoke', 'remote-events', 's5b')
 CONTINUITY = LEGACY + ('s714-handoff', 's714-settle', 's715-roles', 's715-delegate',
                        's715-boundary', 's715-discover', 's77')
+RECOVERY = CONTINUITY + ('s714-receipt-actions', 's715-scope', 's716-inbox',
+                         'pr-receipt-tests', 'pr-process-tests', 's716-receipt')
 MARKER = b'WORKFLOW_S7_SYNTHETIC_EXECUTOR_ONLY_V1'
 PRIVATE = 'private-child-output-must-not-leak'
 OLD_VERSION = '5.45.0'
+OLD_PR_VERSION = '5.46.0'
 NEW_VERSION = '5.46.2'
 
 
@@ -34,14 +37,16 @@ class ContinuitySuite(unittest.TestCase):
         self.bin = self.root / 'private-bin'
         self.bin.mkdir()
         (self.bin / 'old').mkdir()
+        (self.bin / 'old-pr').mkdir()
         self.checks = self.root / 'checkout' / 'checks'
         self.checks.mkdir(parents=True)
         ext = '.exe' if os.name == 'nt' else ''
         self.host = self.bin / ('workflow' + ext)
         self.fixture = self.bin / ('executor' + ext)
         self.previous = self.bin / 'old' / ('workflow' + ext)
+        self.previous_pr = self.bin / 'old-pr' / ('workflow' + ext)
         self.signature = b'MZ\0\0' if ext else b'\x7fELF'
-        for index, path in enumerate((self.host, self.fixture, self.previous,
+        for index, path in enumerate((self.host, self.fixture, self.previous, self.previous_pr,
                                      self.bin / ('workflow-batch' + ext),
                                      self.bin / ('workflow-lab' + ext))):
             tag = MARKER if path == self.fixture else b'ordinary'
@@ -55,8 +60,9 @@ class ContinuitySuite(unittest.TestCase):
         self.current = None
 
     def produce(self, phase):
-        if phase.unit_tests:
-            return ('', 'Ran 11 tests in 0.230s\nOK\n')
+        if phase.unit_tests or phase.test_count:
+            count = {'batch-resume-tests': 11, 'pr-receipt-tests': 9, 'pr-process-tests': 2}[phase.name]
+            return ('', f'Ran {count} tests in 0.230s\nOK\n')
         rows = []
         if phase.name == 's714-settle':
             rows.append(dict(synthetic=True, job=1, run=17, attempt=1,
@@ -81,12 +87,20 @@ class ContinuitySuite(unittest.TestCase):
                              jobs=0, channel_used=0, runs=0))
             rows.append(dict(synthetic=True, scenario='repair_assignment_hidden_with_job',
                              jobs=1, channel_used=0, runs=0))
+        elif phase.name == 's715-scope':
+            rows.extend((
+                dict(synthetic=True, scenario='health_affected_count', jobs=2, affected=1,
+                     observer_read_only=True, channel_used=0, runs=0),
+                dict(synthetic=True, scenario='parallel_repair_scope', jobs=0, withdrawn=1,
+                     verified=2, channel_used=0, runs=0),
+            ))
         markers = list(phase.markers)
         for row in rows:
             # Some markers are exact JSON lines; others have content-based validators.
             if not any(self.same_json(marker, row) for marker in markers):
                 markers.append(json.dumps(row))
-        return ('\n'.join((*markers, *phase.prefixes)) + '\n', '')
+        prefixes = [prefix for prefix in phase.prefixes if not any(line.startswith(prefix) for line in markers)]
+        return ('\n'.join((*markers, *prefixes)) + '\n', '')
 
     @staticmethod
     def same_json(line, row):
@@ -111,7 +125,10 @@ class ContinuitySuite(unittest.TestCase):
             if command[-1] == '--version':
                 executable = Path(command[0])
                 self.versions.append(executable)
-                version = OLD_VERSION if executable == self.previous else NEW_VERSION
+                version = {self.previous: OLD_VERSION, self.previous_pr: OLD_PR_VERSION}.get(
+                    executable, NEW_VERSION)
+                if self.mode == 'wrong-previous-pr' and executable == self.previous_pr:
+                    version = OLD_VERSION
                 if self.mode == 'wrong-previous' and executable == self.previous:
                     version = '5.44.0'
                 return 0, f'KMOrchestrator（KanaMemoryOrchestrator） {version}\n', PRIVATE
@@ -153,16 +170,16 @@ class ContinuitySuite(unittest.TestCase):
         self.assertEqual(len(report['phases']), 6)
         self.assertNotIn('previous', report['sha256'])
 
-    def assert_progress(self, errors, *, failed=()):
+    def assert_progress(self, errors, *, failed=(), phases=CONTINUITY):
         lines = [line for line in errors.splitlines() if line.startswith('[')]
-        self.assertEqual(len(lines), 2 * len(CONTINUITY))
-        for index, phase in enumerate(CONTINUITY, 1):
-            head = f'[{index}/{len(CONTINUITY)}] {phase}'
+        self.assertEqual(len(lines), 2 * len(phases))
+        for index, phase in enumerate(phases, 1):
+            head = f'[{index}/{len(phases)}] {phase}'
             self.assertEqual(lines[2 * index - 2], head + ' started')
             outcome = 'failed' if phase in failed else 'passed'
             self.assertRegex(
                 lines[2 * index - 1],
-                rf'^\[{index}/{len(CONTINUITY)}\] {phase} {outcome} in [0-9]+\.[0-9]{{3}}s$',
+                rf'^\[{index}/{len(phases)}\] {phase} {outcome} in [0-9]+\.[0-9]{{3}}s$',
             )
 
     def test_continuity_with_no_previous_runs_thirteen_and_reports_skip(self):
@@ -309,6 +326,116 @@ class ContinuitySuite(unittest.TestCase):
                 self.assertEqual(report['cross_version'], 'failed')
                 failed = [row['phase'] for row in report['phases'] if not row['passed']]
                 self.assertEqual(failed, ['s714-handoff'])
+
+    def test_recovery_runs_nineteen_and_leaves_both_optional_comparisons_skipped(self):
+        result, output, errors = self.cli('--suite', 'recovery')
+        self.assertEqual(result, 0)
+        self.assertEqual(tuple(phase.name for phase in self.commands), RECOVERY)
+        self.assert_progress(errors, phases=RECOVERY)
+        report = json.loads(output)
+        self.assertEqual((report['suite'], report['cross_version'], report['pr_cross_version']),
+                         ('recovery', 'skipped', 'skipped'))
+        scope = next(phase for phase in self.commands if phase.name == 's715-scope')
+        self.assertEqual(scope.command[-2:], ('--expected-version', NEW_VERSION))
+        self.assertEqual(self.versions, [self.host])
+
+    def test_recovery_pins_two_distinct_old_programs_and_passes_each_to_its_own_phases(self):
+        result, output, _ = self.cli('--suite', 'recovery', '--previous', self.previous,
+                                     '--previous-pr', self.previous_pr)
+        self.assertEqual(result, 0)
+        self.assertEqual(self.versions, [self.host, self.previous, self.previous_pr])
+        recipients = {phase.name: phase.command[-1] for phase in self.commands
+                      if '--previous' in phase.command}
+        self.assertEqual(recipients, {'s714-handoff': self.previous, 's715-delegate': self.previous,
+                                      's716-inbox': self.previous_pr})
+        report = json.loads(output)
+        self.assertEqual((report['cross_version'], report['pr_cross_version']), ('passed', 'passed'))
+        self.assertEqual(report['sha256']['previous_pr'],
+                         hashlib.sha256(self.previous_pr.read_bytes()).hexdigest())
+
+    def test_previous_pr_rejects_wrong_suite_relative_path_alias_and_wrong_version(self):
+        for args in [
+            ('--suite', 'continuity', '--previous-pr', self.previous_pr),
+            ('--suite', 'recovery', '--previous-pr', 'relative/old'),
+            ('--suite', 'recovery', '--previous-pr', self.host),
+            ('--suite', 'recovery', '--previous', self.previous, '--previous-pr', self.previous),
+        ]:
+            with self.subTest(args=args):
+                result, output, _ = self.cli(*args)
+                self.assertEqual(result, 2)
+                self.assertFalse(output or self.commands or self.versions)
+        self.mode = 'wrong-previous-pr'
+        result, output, _ = self.cli('--suite', 'recovery', '--previous-pr', self.previous_pr)
+        self.assertEqual(result, 2)
+        self.assertFalse(output or self.commands)
+        self.assertIn(self.previous_pr, self.versions)
+
+    def test_recovery_distinguishes_split_rejection_and_requires_all_evidence(self):
+        def invalid_evidence(phase, stdout, stderr):
+            replacements = {
+                's714-receipt-actions': ('rejection and absent receipt only', 'durable successful receipt'),
+                'pr-process-tests': ('Ran 2 tests', 'Ran 1 test'),
+                's716-inbox': ('S7.16a 跨版本通过 ·', 'S7.16a 缺跨版本 ·'),
+            }
+            if phase.name in replacements:
+                source, target = replacements[phase.name]
+                stdout, stderr = stdout.replace(source, target), stderr.replace(source, target)
+            return stdout, stderr
+
+        self.alter = invalid_evidence
+        result, output, errors = self.cli('--suite', 'recovery', '--previous-pr', self.previous_pr)
+        self.assertEqual(result, 1)
+        self.assertEqual(tuple(phase.name for phase in self.commands), RECOVERY)
+        report = json.loads(output)
+        self.assertEqual((report['cross_version'], report['pr_cross_version']), ('skipped', 'failed'))
+        failed = [row['phase'] for row in report['phases'] if not row['passed']]
+        self.assertEqual(failed, ['s714-receipt-actions', 's716-inbox', 'pr-process-tests'])
+        self.assert_progress(errors, failed=failed, phases=RECOVERY)
+
+    def test_recovery_rejects_an_additional_contradictory_action_result(self):
+        def append_result(phase, stdout, stderr):
+            if phase.name == 's714-receipt-actions':
+                stdout += 'PASS split: durable successful receipt\n'
+            return stdout, stderr
+
+        self.alter = append_result
+        result, output, _ = self.cli('--suite', 'recovery')
+        self.assertEqual(result, 1)
+        failed = [row for row in json.loads(output)['phases'] if not row['passed']]
+        self.assertEqual([row['phase'] for row in failed], ['s714-receipt-actions'])
+        self.assertTrue(failed[0]['exit_ok'])
+        self.assertFalse(failed[0]['evidence_ok'])
+
+    def test_recovery_rejects_additional_unittest_summary_or_ending(self):
+        for contradicts in ('Ran 1 test in 0.001s', 'OK (skipped=1)', 'FAILED (failures=1)'):
+            with self.subTest(line=contradicts):
+                def append_unittest_result(phase, stdout, stderr):
+                    if phase.name == 'pr-process-tests':
+                        stderr += contradicts + '\n'
+                    return stdout, stderr
+
+                self.alter = append_unittest_result
+                result, output, _ = self.cli('--suite', 'recovery')
+                self.assertEqual(result, 1)
+                failed = [row for row in json.loads(output)['phases'] if not row['passed']]
+                self.assertEqual([row['phase'] for row in failed], ['pr-process-tests'])
+                self.assertTrue(failed[0]['exit_ok'])
+                self.assertFalse(failed[0]['evidence_ok'])
+
+    def test_previous_pr_binary_drift_invalidates_only_its_comparison(self):
+        def change_previous_pr(phase, stdout, stderr):
+            if phase.name == 's716-inbox':
+                self.previous_pr.write_bytes(self.signature + b'replaced')
+            return stdout, stderr
+
+        self.alter = change_previous_pr
+        result, output, _ = self.cli('--suite', 'recovery', '--previous', self.previous,
+                                     '--previous-pr', self.previous_pr)
+        self.assertEqual(result, 1)
+        report = json.loads(output)
+        self.assertEqual((report['cross_version'], report['pr_cross_version']), ('passed', 'failed'))
+        self.assertFalse(report['programs_unchanged'])
+
 
 
 if __name__ == '__main__':
