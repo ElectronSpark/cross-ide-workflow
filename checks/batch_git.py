@@ -781,6 +781,9 @@ def watch(args):
     end = time.monotonic() + args.seconds
     states = {}
     permanent_digests = {}
+    heartbeat_enabled = getattr(args, 'heartbeat', False)
+    seq = 0
+    last_sent_monotonic = None
     while time.monotonic() < end:
         for path in sorted(args.input.glob('*.json')):
             if time.monotonic() >= end:
@@ -827,6 +830,15 @@ def watch(args):
                     permanent_digests[path] = digest
                 else:
                     permanent_digests.pop(path, None)
+        if heartbeat_enabled:
+            seq += 1
+            now_monotonic = time.monotonic()
+            if now_monotonic < end and (
+                last_sent_monotonic is None
+                or now_monotonic - last_sent_monotonic >= 30
+            ):
+                print('heartbeat', int(time.time()), seq, flush=True)
+                last_sent_monotonic = now_monotonic
         time.sleep(min(1, max(0, end - time.monotonic())))
     return any(value[1] != 'done' for value in states.values())
 
@@ -855,6 +867,7 @@ def main():
         run.add_argument('--project',type=Path)
         if op=='watch':
             run.add_argument('--seconds',type=int,required=True)
+            run.add_argument('--heartbeat',action='store_true')
     args=parser.parse_args()
     if args.op=='branches':
         provision(args.source.resolve(),args.destination.resolve(),args.base,args.jobs)
