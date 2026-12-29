@@ -261,8 +261,224 @@ pub(super) fn runtime() -> R<(PathBuf, String)> {
     }
     Ok((exe, format!("{:x}", fingerprint.finalize())))
 }
+// A diagnostic is never a receipt, an outbox, or permission to run again.
+// Persist only closed categories and digests of the exact wrapper inputs.
+const DIAGNOSTIC: &str = "maker-fault.json";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Cause {
+    Setup,
+    Spawn,
+    PreflightExpired,
+    PreflightSignIn,
+    PreflightModel,
+    PreflightRejected,
+    Pipe,
+    WorkerExit,
+    NoReply,
+    Protocol,
+    Timeout,
+    Runtime,
+    StreamExpired,
+    StreamDenied,
+    RateLimited,
+    TokenLimit,
+    TextLimit,
+    InvalidText,
+    InvalidUsage,
+    MissingUsage,
+    MissingRequestId,
+    UnexpectedEvent,
+    StreamOrder,
+    TruncatedStream,
+    FinishRejected,
+    StreamError,
+    InvalidHandoff,
+    HandoffWrite,
+}
+
+impl Cause {
+    fn before_generation(self) -> bool {
+        matches!(
+            self,
+            Self::Setup
+                | Self::Spawn
+                | Self::PreflightExpired
+                | Self::PreflightSignIn
+                | Self::PreflightModel
+                | Self::PreflightRejected
+        )
+    }
+    fn message(self) -> &'static str {
+        match self {
+            Self::Setup => "Harness 本机预检失败，未发起制作",
+            Self::Spawn => "Harness 未启动，未发起制作",
+            Self::PreflightExpired => "DeepSeek 许可已过期，未发起制作",
+            Self::PreflightSignIn => "请核对 DeepSeek 账户授权，未发起制作",
+            Self::PreflightModel => "DeepSeek 模型不可用，未发起制作",
+            Self::PreflightRejected => "DeepSeek 模型发现失败，未发起制作",
+            _ => UNCONFIRMED,
+        }
+    }
+}
+
 #[derive(Deserialize)]
-#[serde(untagged)]
+#[serde(deny_unknown_fields)]
+struct Detail {
+    stage: String,
+    reason: String,
+    operation_sha256: String,
+    input_sha256: String,
+}
+impl Detail {
+    fn matches(&self, t: &Ticket, req: &codex::Request) -> bool {
+        self.operation_sha256 == sha(t.operation.as_bytes())
+            && self.input_sha256 == sha(req.prompt.as_bytes())
+    }
+}
+
+fn cause(error: &str, detail: Option<&Detail>, t: &Ticket, req: &codex::Request) -> Cause {
+    let Some(d) = detail else {
+        return match error {
+            "timeout" => Cause::Timeout,
+            "runtime" => Cause::Runtime,
+            _ => Cause::Protocol,
+        };
+    };
+    if !d.matches(t, req) {
+        return Cause::Protocol;
+    }
+    match (d.stage.as_str(), error, d.reason.as_str()) {
+        ("preflight", "expired", "expired") => Cause::PreflightExpired,
+        ("preflight", "sign_in_required", "sign_in_required")
+        | ("preflight", "unauthorized", "unauthorized") => Cause::PreflightSignIn,
+        ("preflight", "model_unavailable", "model_unavailable") => Cause::PreflightModel,
+        ("preflight", "rate_limited", "rate_limited")
+        | ("preflight", "unconfirmed", "sdk_error") => Cause::PreflightRejected,
+        ("stream", "expired", "expired") => Cause::StreamExpired,
+        ("stream", "unauthorized", "unauthorized") => Cause::StreamDenied,
+        ("stream", "rate_limited", "rate_limited") => Cause::RateLimited,
+        ("stream", "unconfirmed", reason) => match reason {
+            "token_limit" => Cause::TokenLimit,
+            "text_limit" => Cause::TextLimit,
+            "invalid_text" => Cause::InvalidText,
+            "invalid_usage" => Cause::InvalidUsage,
+            "missing_usage" => Cause::MissingUsage,
+            "missing_request_id" => Cause::MissingRequestId,
+            "unexpected_event" => Cause::UnexpectedEvent,
+            "stream_order" => Cause::StreamOrder,
+            "truncated_stream" => Cause::TruncatedStream,
+            "finish_rejected" => Cause::FinishRejected,
+            "sdk_error" => Cause::StreamError,
+            _ => Cause::Protocol,
+        },
+        _ => Cause::Protocol,
+    }
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Diagnostic {
+    job: u64,
+    run: u64,
+    input_sha256: String,
+    started_sha256: String,
+    cause: Cause,
+}
+
+impl Diagnostic {
+    fn bound(dir: &Path, req: &codex::Request, cause: Cause) -> Option<Self> {
+        regular_root(dir).ok()?;
+        let t = req.maker.as_ref()?;
+        if !t.valid(t.route.job, req.run) || !req.resume.is_empty() {
+            return None;
+        }
+        Some(Self {
+            job: t.route.job,
+            run: req.run,
+            input_sha256: sha(&serde_json::to_vec(req).ok()?),
+            started_sha256: sha(&codex::read_regular(&dir.join("started"), 32)?),
+            cause,
+        })
+    }
+}
+
+fn rejected(dir: &Path, req: &codex::Request, cause: Cause) -> String {
+    let saved = || -> Option<()> {
+        let note = Diagnostic::bound(dir, req, cause)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir).ok()?;
+        tmp.write_all(&serde_json::to_vec(&note).ok()?).ok()?;
+        tmp.as_file().sync_all().ok()?;
+        tmp.persist_noclobber(dir.join(DIAGNOSTIC)).ok()?;
+        Some(())
+    };
+    if saved().is_some() {
+        cause.message().into()
+    } else {
+        UNCONFIRMED.into()
+    }
+}
+
+fn bound_diagnostic(dir: &Path, req: &codex::Request) -> Option<(Cause, String)> {
+    let bytes = codex::read_regular(&dir.join(DIAGNOSTIC), 1024)?;
+    let note: Diagnostic = serde_json::from_slice(&bytes).ok()?;
+    if note != Diagnostic::bound(dir, req, note.cause)? {
+        return None;
+    }
+    Some((note.cause, sha(&bytes)))
+}
+
+// Only these causes require a bound stage=stream reply and a completed child wait.
+// Bare bridge errors, absent replies and preflight notes retain the normal timeout.
+pub(super) fn terminal_stream(dir: &Path, req: &codex::Request) -> Option<String> {
+    let (cause, digest) = bound_diagnostic(dir, req)?;
+    matches!(
+        cause,
+        Cause::StreamExpired
+            | Cause::StreamDenied
+            | Cause::RateLimited
+            | Cause::TokenLimit
+            | Cause::TextLimit
+            | Cause::InvalidText
+            | Cause::InvalidUsage
+            | Cause::MissingUsage
+            | Cause::MissingRequestId
+            | Cause::UnexpectedEvent
+            | Cause::StreamOrder
+            | Cause::TruncatedStream
+            | Cause::FinishRejected
+            | Cause::StreamError
+    )
+    .then_some(digest)
+}
+
+pub(super) fn diagnostic(
+    dir: &Path,
+    req: &codex::Request,
+    failure: Option<&codex::ResultFile>,
+) -> Option<Value> {
+    let (cause, digest) = bound_diagnostic(dir, req)?;
+    let generation = if let Some(f) = failure {
+        if !cause.before_generation()
+            || f.run != req.run
+            || !f.thread.is_empty()
+            || !f.text.is_empty()
+            || f.meter.is_some()
+            || cause.message() != f.fault
+        {
+            return None;
+        }
+        "not_started"
+    } else {
+        // Even a preflight note alone cannot settle or release an operation.
+        "unconfirmed"
+    };
+    Some(json!({"cause":cause, "generation":generation, "diagnostic_sha256":digest}))
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
 enum Reply {
     Done {
         ok: bool,
@@ -276,20 +492,25 @@ enum Reply {
     Fault {
         ok: bool,
         error: String,
+        diagnostic: Option<Detail>,
     },
 }
-fn invoke(dir: &Path, req: &codex::Request, t: &Ticket) -> R<Reply> {
-    let (exe, digest) = runtime()?;
+fn invoke(dir: &Path, req: &codex::Request, t: &Ticket) -> Result<Reply, Cause> {
+    let (exe, digest) = runtime().map_err(|_| Cause::Setup)?;
     if digest != t.route.runtime_sha256 {
-        return Err("Harness 版本指纹已变，停止外发".into());
+        return Err(Cause::Setup);
     }
     let cwd = dir.join("empty");
-    regular_root(&cwd)?;
-    if fs::read_dir(&cwd).map_err(err)?.next().is_some() {
-        return Err("执行目录非空".into());
+    regular_root(&cwd).map_err(|_| Cause::Setup)?;
+    if fs::read_dir(&cwd)
+        .map_err(|_| Cause::Setup)?
+        .next()
+        .is_some()
+    {
+        return Err(Cause::Setup);
     }
     let script = dir.join("maker.mjs");
-    save(&script, MAKER.as_bytes())?;
+    save(&script, MAKER.as_bytes()).map_err(|_| Cause::Setup)?;
     let mut proc = Command::new(exe);
     hidden(&mut proc);
     proc.env_clear();
@@ -318,9 +539,9 @@ fn invoke(dir: &Path, req: &codex::Request, t: &Ticket) -> R<Reply> {
         "prompt":req.prompt,"input_sha256":sha(req.prompt.as_bytes()),"model":MODEL,
         "until":t.until,"max_tokens":2048});
     if t.until <= now() {
-        return Err("双端许可已过期".into());
+        return Err(Cause::PreflightExpired);
     }
-    let mut child = proc.spawn().map_err(|_| "Harness 未启动")?;
+    let mut child = proc.spawn().map_err(|_| Cause::Spawn)?;
     let Ok(()) = child
         .stdin
         .take()
@@ -329,14 +550,23 @@ fn invoke(dir: &Path, req: &codex::Request, t: &Ticket) -> R<Reply> {
     else {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(UNCONFIRMED.into());
+        return Err(Cause::Pipe);
     };
-    let output = child.wait_with_output().map_err(|_| UNCONFIRMED)?;
-    let response: Reply = serde_json::from_slice(&output.stdout).map_err(|_| UNCONFIRMED)?;
-    if !output.status.success() && matches!(response, Reply::Done { .. }) {
-        return Err(UNCONFIRMED.into());
+    let output = child.wait_with_output().map_err(|_| Cause::WorkerExit)?;
+    decode(&output.stdout, output.status.code())
+}
+
+fn decode(bytes: &[u8], exit: Option<i32>) -> Result<Reply, Cause> {
+    if bytes.is_empty() {
+        return Err(Cause::NoReply);
     }
-    Ok(response)
+    let response: Reply = serde_json::from_slice(bytes).map_err(|_| Cause::Protocol)?;
+    match (&response, exit) {
+        (Reply::Done { ok: true, .. }, Some(0)) | (Reply::Fault { ok: false, .. }, Some(1)) => {
+            Ok(response)
+        }
+        _ => Err(Cause::Protocol),
+    }
 }
 pub(super) fn missing_drill(home: &Path, cfg: &Config, maker: Option<&Ticket>) -> bool {
     cfg.mode == "pilot" && maker.is_some() && home.join("cost-missing").is_file()
@@ -348,8 +578,11 @@ pub(super) fn run(
     req: &codex::Request,
     t: &Ticket,
 ) -> R<codex::ResultFile> {
-    if !t.valid(t.route.job, req.run) || !req.resume.is_empty() || now() >= t.until {
+    if !t.valid(t.route.job, req.run) || !req.resume.is_empty() || req.maker.as_ref() != Some(t) {
         return Err("制作许可不匹配或已过期".into());
+    }
+    if now() >= t.until {
+        return Err(rejected(dir, req, Cause::PreflightExpired));
     }
     let h = if cfg.mode == "pilot" {
         if dir
@@ -370,7 +603,7 @@ pub(super) fn run(
             text_sha256: sha(b"candidate-S7-A1"),
         }
     } else {
-        match invoke(dir, req, t)? {
+        match invoke(dir, req, t).map_err(|fault| rejected(dir, req, fault))? {
             Reply::Done {
                 ok: true,
                 operation,
@@ -392,28 +625,39 @@ pub(super) fn run(
                     text_sha256,
                 }
             }
-            Reply::Fault { ok: false, error } if error == "account_exhausted" => {
+            Reply::Fault {
+                ok: false,
+                error,
+                diagnostic: Some(ref d),
+            } if error == "account_exhausted"
+                && d.reason == error
+                && matches!(d.stage.as_str(), "preflight" | "stream")
+                && d.matches(t, req) =>
+            {
                 return save_exhaustion(dir, t);
             }
-            Reply::Fault { ok: false, error } if error == "rate_limited" => {
-                return Err("DeepSeek 暂时限流，禁止自动重发".into());
+            Reply::Fault {
+                ok: false,
+                error,
+                diagnostic,
+            } => {
+                return Err(rejected(
+                    dir,
+                    req,
+                    cause(&error, diagnostic.as_ref(), t, req),
+                ));
             }
-            Reply::Fault { ok: false, error }
-                if matches!(error.as_str(), "sign_in_required" | "unauthorized") =>
-            {
-                return Err("请核对 DeepSeek 账户授权".into());
-            }
-            _ => return Err(UNCONFIRMED.into()),
+            _ => return Err(rejected(dir, req, Cause::Protocol)),
         }
     };
     if !h.check(t, req) {
-        return Err(UNCONFIRMED.into());
+        return Err(rejected(dir, req, Cause::InvalidHandoff));
     }
     save(
         &dir.join("handoff.json"),
-        &serde_json::to_vec(&h).map_err(|_| UNCONFIRMED)?,
+        &serde_json::to_vec(&h).map_err(|_| rejected(dir, req, Cause::HandoffWrite))?,
     )
-    .map_err(|_| UNCONFIRMED)?;
+    .map_err(|_| rejected(dir, req, Cause::HandoffWrite))?;
     Ok(h.result(t))
 }
 
@@ -456,4 +700,113 @@ pub(super) fn reconnect(dir: &Path, j: &Job, req: &codex::Request) -> R<bool> {
         save(&dir.join("reconnected"), reconnected.as_bytes())?;
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request() -> codex::Request {
+        let route = parse(
+            &json!({"job":12,"maker":"deepseek-harness","review":"codex",
+            "model":MODEL,"paid_calls":1,"max_tokens":2048,"runtime_sha256":"a".repeat(64),
+            "disconnect_after_save":false}),
+        )
+        .unwrap();
+        codex::Request {
+            run: 55,
+            prompt: "private fixture".into(),
+            resume: String::new(),
+            selection: None,
+            maker: Some(Ticket {
+                route,
+                run: 55,
+                until: 10,
+                operation: "bf".repeat(16),
+            }),
+        }
+    }
+
+    #[test]
+    fn faults_require_bound_preflight_before_non_delivery_is_reported() {
+        let request = request();
+        let t = request.maker.as_ref().unwrap();
+        for (stage, error, reason, expected) in [
+            ("preflight", "expired", "expired", Cause::PreflightExpired),
+            ("stream", "expired", "expired", Cause::StreamExpired),
+            (
+                "preflight",
+                "unauthorized",
+                "unauthorized",
+                Cause::PreflightSignIn,
+            ),
+            (
+                "stream",
+                "unauthorized",
+                "unauthorized",
+                Cause::StreamDenied,
+            ),
+            ("stream", "rate_limited", "rate_limited", Cause::RateLimited),
+            (
+                "stream",
+                "unconfirmed",
+                "missing_usage",
+                Cause::MissingUsage,
+            ),
+            ("stream", "unconfirmed", "token_limit", Cause::TokenLimit),
+            ("stream", "unconfirmed", "private fixture", Cause::Protocol),
+            ("preflight", "unconfirmed", "missing_usage", Cause::Protocol),
+        ] {
+            let bytes = serde_json::to_vec(&json!({"ok":false,"error":error,
+                "diagnostic":{"stage":stage,"reason":reason,"input_sha256":sha(request.prompt.as_bytes()),
+                    "operation_sha256":sha(t.operation.as_bytes())}})).unwrap();
+            assert!(decode(&bytes, Some(0)).is_err());
+            let Reply::Fault {
+                diagnostic: Some(mut d),
+                ..
+            } = decode(&bytes, Some(1)).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(cause(error, Some(&d), t, &request), expected);
+            d.operation_sha256 = "0".repeat(64);
+            assert_eq!(cause(error, Some(&d), t, &request), Cause::Protocol);
+            if stage == "stream" {
+                assert_eq!(expected.message(), UNCONFIRMED);
+            }
+        }
+        assert!(matches!(decode(b"", Some(1)), Err(Cause::NoReply)));
+        assert!(matches!(
+            decode(
+                br#"{"ok":false,"error":"expired","extra":"private"}"#,
+                Some(1)
+            ),
+            Err(Cause::Protocol)
+        ));
+        assert_eq!(cause("timeout", None, t, &request).message(), UNCONFIRMED);
+        assert_eq!(cause("expired", None, t, &request).message(), UNCONFIRMED);
+    }
+
+    #[test]
+    fn diagnostics_are_redacted_immutable_and_cannot_replace_a_receipt() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let mut req = request();
+        save(&dir.join("started"), b"137\n").unwrap();
+        assert_eq!(rejected(dir, &req, Cause::TokenLimit), UNCONFIRMED);
+        let bytes = fs::read_to_string(dir.join(DIAGNOSTIC)).unwrap();
+        assert!(!bytes.contains(&req.prompt));
+        assert!(!bytes.contains(&req.maker.as_ref().unwrap().operation));
+        assert_eq!(rejected(dir, &req, Cause::PreflightSignIn), UNCONFIRMED);
+        let note = diagnostic(dir, &req, None).unwrap();
+        assert_eq!(note["cause"], "token_limit");
+        assert_eq!(note["generation"], "unconfirmed");
+        assert!(!outbox_present(dir).unwrap());
+        assert!(!dir.join("result.json").exists());
+        req.prompt.push('x');
+        assert!(diagnostic(dir, &req, None).is_none());
+        req.prompt.pop();
+        save(&dir.join("started"), b"138\n").unwrap();
+        assert!(diagnostic(dir, &req, None).is_none());
+    }
 }

@@ -47,7 +47,7 @@ pub fn controller_digest(team_command: bool, bytes: &[u8]) -> Result<String, Str
 }
 
 const PROJECT: &str = "workflow-35";
-const BUILD: &str = "5.54.0";
+const BUILD: &str = "5.55.0";
 const REPLAY_DISPUTE_REASON: &str = "重测摘要不一致，暂停新领取";
 const REPLAY_DISPUTE_ACTION: &str = "保留原回报和两份报告，先核对差异，禁止重复派发";
 const ORDER_FLOOR: &[u8] = b"1+order";

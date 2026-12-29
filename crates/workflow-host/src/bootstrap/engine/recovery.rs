@@ -203,6 +203,12 @@ fn inspect(home: &Path, tx: &dyn Tx, s: &Office, j: &Job) -> E<Observation> {
                 );
                 return true;
             }
+            if req.maker.is_some()
+                && !f.fault.is_empty()
+                && let Some(note) = deepseek::diagnostic(&dir, req, Some(f))
+            {
+                facts["provider"] = json!({"maker_fault":note});
+            }
             if req.maker.is_none() || !f.fault.is_empty() {
                 return true;
             }
@@ -216,6 +222,15 @@ fn inspect(home: &Path, tx: &dyn Tx, s: &Office, j: &Job) -> E<Observation> {
             );
             true
         });
+    // Diagnostics only annotate an already-bound observation. They are never an outbox.
+    if !present
+        && marker.is_some()
+        && let Some(req) = &req
+        && req.maker.is_some()
+        && let Some(note) = deepseek::diagnostic(&dir, req, None)
+    {
+        facts["maker_fault"] = note;
+    }
     let can_seal = owns
         && launch.is_none()
         && !present
@@ -312,6 +327,76 @@ fn no_delivery(dir: &Path) -> bool {
         ]
         .iter()
         .all(|file| absent(&dir.join(file)))
+}
+
+// The scheduler polls every 500 ms. Do not spawn process-table probes at that rate
+// on a machine with an unavailable CIM service. The detach check remains independent.
+pub(super) fn probe_exit(pid: u32) -> bool {
+    use std::{sync::Mutex, time::Instant};
+    static LAST: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
+    let Ok(mut last) = LAST.lock() else {
+        return false;
+    };
+    if last.is_some_and(|(id, at)| id == pid && at.elapsed().as_secs() < 15) {
+        return false;
+    }
+    *last = Some((pid, Instant::now()));
+    drop(last);
+    exited(pid)
+}
+
+// This can only advance the start of observation. Keep the process check outside
+// the writer transaction and re-read the original evidence before waking reconcile.
+pub(super) fn terminated_maker(
+    home: &Path,
+    db: &SqliteLedger,
+    epoch: &str,
+    j: &Job,
+    probe: impl FnOnce(u32) -> bool,
+) -> bool {
+    let base = home.join("runs");
+    let dir = base.join(j.run.to_string());
+    if j.state != "running"
+        || j.phase != "work"
+        || j.attempt != 1
+        || !j.candidate.is_empty()
+        || !j.maker.as_ref().is_some_and(|t| t.valid(j.id, j.run))
+        || regular_root(&base).is_err()
+        || regular_root(&dir).is_err()
+    {
+        return false;
+    }
+    let Ok(req) = make_request(j) else {
+        return false;
+    };
+    let Some(hash) = deepseek::terminal_stream(&dir, &req) else {
+        return false;
+    };
+    let check = || {
+        if !no_delivery(&dir) {
+            return None;
+        }
+        db.transact(|tx| {
+            let s = Office::get(tx)?;
+            if !s.native.same_epoch(epoch)
+                || s.native.pending() != Some(j.run)
+                || !s.items.contains(j)
+                || !s.issue.is_empty()
+            {
+                return Ok(None);
+            }
+            let seen = inspect(home, tx, &s, j)?;
+            Ok(seen.marker.filter(|_| {
+                seen.facts["legacy"] == false
+                    && seen.facts["present"] == false
+                    && seen.facts["maker_fault"]["diagnostic_sha256"] == hash
+                    && no_delivery(&dir)
+            }))
+        })
+        .ok()
+        .flatten()
+    };
+    check().is_some_and(|pid| probe(pid) && check() == Some(pid))
 }
 
 // Release the local execution fence, never the paid reservation. No receipt is synthesized.

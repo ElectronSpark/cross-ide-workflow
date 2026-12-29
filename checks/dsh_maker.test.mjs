@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { makeCandidate } from '../ops/deepseek/maker.mjs'
+import { makeCandidate, makeReply } from '../ops/deepseek/maker.mjs'
 
 const digest=s=>createHash('sha256').update(s).digest('hex')
 const prompt='离线样本\r\n✏️', requestId='provider-private-id'
@@ -38,10 +38,12 @@ function fake(events=[delta,usage,finish]) {
       return {dispose:async()=>{disposed.push(id)}}
     }
   }
-  f.run=(p=packet)=>makeCandidate(p,async id=>{
+  const load=async id=>{
     loaded.push(id)
     return id==='cordis'?{Context}:{default:id}
-  },()=>f.now)
+  }
+  f.run=(p=packet)=>makeCandidate(p,load,()=>f.now)
+  f.reply=(p=packet)=>makeReply(p,load,()=>f.now)
   return f
 }
 
@@ -193,6 +195,76 @@ test('child decodes escaped prompt punctuation and rejects an expired packet bef
   const input=JSON.stringify({...packet,prompt:s,input_sha256:digest(s),until:1},null,2)
   const result=spawnSync(process.execPath,[file],{input,encoding:'utf8',timeout:5000})
   assert.equal(result.status,1)
-  assert.equal(result.stdout,'{"ok":false,"error":"expired"}\n')
+  assert.equal(result.stdout,JSON.stringify({ok:false,error:'expired',diagnostic:{
+    stage:'preflight',reason:'expired',operation_sha256:digest(packet.operation),input_sha256:digest(s)}})+'\n')
   assert.equal(result.stderr,'')
+})
+
+test('only valid packets expiring at or before startup receive bound preflight evidence',async()=>{
+  const f=fake(), until=f.now/1000
+  for(const end of [until-1,until]) {
+    assert.deepEqual(await f.reply({...packet,until:end}),{ok:false,error:'expired',diagnostic:{
+      stage:'preflight',reason:'expired',operation_sha256:digest(packet.operation),input_sha256:digest(prompt)}})
+  }
+  for(const patch of [{until,input_sha256:'0'.repeat(64)},{until,operation:''},{until:until+86401}]) {
+    assert.deepEqual(await f.reply({...packet,...patch}),{ok:false,error:'invalid_request'})
+  }
+  assert.deepEqual(f.loaded,[])
+  assert.equal(f.calls.length,0)
+})
+
+test('diagnostics bind only digests and fixed preflight categories before generation',async()=>{
+  for(const [settings,reason] of [[{status:'missing'},'sign_in_required'],[{catalog:[]},'model_unavailable'],
+    [{onList(){this.now=packet.until*1000}},'expired'],
+    [{onList(){throw Error(prompt)}},'sdk_error']]) {
+    const f=Object.assign(fake(),settings)
+    const result=await f.reply()
+    assert.deepEqual(result,{ok:false,error:reason==='sdk_error'?'unconfirmed':reason,
+      diagnostic:{stage:'preflight',reason,operation_sha256:digest(packet.operation),input_sha256:digest(prompt)}})
+    assert.equal(f.calls.length,0)
+    assert.deepEqual(f.disposed,f.mounted.map(m=>m.id).reverse())
+  }
+  assert.deepEqual(await fake().reply(),await fake().run())
+})
+
+test('a started stream cannot be reported as preflight, including on synchronous refusal',async()=>{
+  const denied=()=>{throw Object.assign(Error(prompt),{status:'403',requestId})}
+  const fail=(reason,failure)=>[delta,{...finish,reason:{kind:reason,failure}}]
+  for(const [events,reason,error='unconfirmed'] of [
+    [denied,'unauthorized','unauthorized'],
+    [()=>{throw Error(requestId)},'sdk_error'],
+    [async function*(){yield delta;throw Error(requestId)},'sdk_error'],
+    [fail('error',{status:429,message:prompt}),'rate_limited','rate_limited'],
+    [fail('error',{status:402,message:prompt}),'account_exhausted','account_exhausted'],
+    [fail(requestId,{message:prompt}),'finish_rejected'],
+    [fail('max-tokens'),'token_limit'],
+    [[delta,usage],'truncated_stream'],
+    [[delta,usage,finish,delta],'stream_order'],
+    [[delta,finish],'missing_usage'],
+    [[delta,{...usage,usage:{inputTokens:1,outputTokens:-1}}],'invalid_usage'],
+    [[delta,{...usage,usage:{inputTokens:1,outputTokens:2049}}],'token_limit'],
+    [[delta,usage,{...finish,requestId:null}],'missing_request_id'],
+    [[{...delta,text:'x'.repeat(32001)}],'text_limit'],
+    [[{...delta,text:requestId+'\0'+prompt},usage,finish],'invalid_text'],
+    [[{type:requestId}],'unexpected_event']
+  ]) {
+    const f=fake(events)
+    assert.deepEqual(await f.reply(),{ok:false,error,diagnostic:{
+      stage:'stream',reason,operation_sha256:digest(packet.operation),input_sha256:digest(prompt)}})
+    assert.equal(f.calls.length,1)
+    assert.deepEqual(f.disposed,[...plugins].reverse())
+  }
+})
+
+test('permit expiry after generation starts is distinguishable from expiry before it',async()=>{
+  const f=fake(async function*(){
+    yield delta
+    f.now=packet.until*1000
+    yield usage
+    yield finish
+  })
+  const response=await f.reply()
+  assert.equal(response.error,'expired')
+  assert.equal(response.diagnostic.stage,'stream')
+  assert.equal(f.calls.length,1)
 })

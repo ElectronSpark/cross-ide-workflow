@@ -659,15 +659,20 @@ pub(super) fn pump_epoch(home: &Path, cfg: &Config, db: &SqliteLedger, epoch: &s
     }
     let mut pending = if matches!(j.state.as_str(), "running" | "reviewing") {
         let present = result_present(home, j)?;
-        if !present
-            && now().saturating_sub(j.updated)
-                <= if deepseek::missing_drill(home, cfg, j.maker.as_ref()) {
-                    2
-                } else {
-                    250
-                }
-        {
-            return Ok(());
+        if !present {
+            let wait = if deepseek::missing_drill(home, cfg, j.maker.as_ref()) {
+                2
+            } else {
+                250
+            };
+            // Only the Windows process probe checks both wrapper and direct children.
+            if now().saturating_sub(j.updated) <= wait
+                && !(cfg!(windows)
+                    && cfg.mode == "selfhost"
+                    && recovery::terminated_maker(home, db, epoch, j, recovery::probe_exit))
+            {
+                return Ok(());
+            }
         }
         recovery::reconcile(home, db, idx, epoch, j, present)?
     } else if !s.paused

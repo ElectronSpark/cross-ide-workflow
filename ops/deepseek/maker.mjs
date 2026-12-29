@@ -7,7 +7,7 @@ import { basename,dirname,join,relative,sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const provider='deepseek-account', model='deepseek-v4-pro', maxTokens=2048
-const maxBytes=64*1024, maxPacket=400*1024, timeout=120000
+const maxBytes=64*1024, maxOutputBytes=32000, maxPacket=400*1024, timeout=120000
 const fields=['protocol','job','run','operation','prompt','input_sha256','model','until','max_tokens']
 const digest=s=>createHash('sha256').update(s,'utf8').digest('hex')
 const positive=n=>Number.isSafeInteger(n) && n>0
@@ -28,62 +28,76 @@ function failure(e) {
   const has=(...known)=>known.some(code=>codes.includes(code))
   if (has(402,'402','ACCOUNT_QUOTA_EXCEEDED','INSUFFICIENT_BALANCE')) return fail('account_exhausted')
   if (has(429,'429','RATE_LIMIT')) return fail('rate_limited')
-  if (has(401,403,'ACCOUNT_SIGN_IN_REQUIRED','ACCOUNT_TOKEN_INVALID','INVALID_CREDENTIAL'))
+  if (has(401,403,'401','403','ACCOUNT_SIGN_IN_REQUIRED','ACCOUNT_TOKEN_INVALID','INVALID_CREDENTIAL'))
     return fail('unauthorized')
   return fail('unconfirmed')
 }
 
-async function generate(llm,p,signal,expired) {
+async function generate(llm,p,signal,expired,trace) {
   let bytes=0,text='',usage,request
+  const reject=reason=>{
+    trace.reason=reason
+    return fail('unconfirmed')
+  }
   if (expired()) return fail('expired')
+  // Even a synchronous exception from stream() cannot prove non-delivery.
+  trace.stage='stream'
   for await (const e of llm.stream({
     provider,model,maxTokens,reasoningEffort:'off',signal,
     messages:[{role:'user',content:[{type:'text',text:p.prompt}]}]
   })) {
-    if (request || (usage && e.type!=='finish')) return fail('unconfirmed')
+    if (request || (usage && e.type!=='finish')) return reject('stream_order')
     if (e.type==='finish' && e.reason?.kind!=='stop') {
       const fault=failure(e.reason?.failure)
+      if (fault.error==='unconfirmed') {
+        trace.reason=['max-tokens','max_tokens','length'].includes(e.reason?.kind)?
+          'token_limit':'finish_rejected'
+      }
       return expired() && fault.error!=='account_exhausted'?fail('expired'):fault
     }
     if (expired()) return fail('expired')
     switch (e.type) {
       case 'block-start':
-        if (e.blockType!=='text') return fail('unconfirmed')
+        if (e.blockType!=='text') return reject('unexpected_event')
         break
       case 'block-end':
-        if (e.block?.type!=='text') return fail('unconfirmed')
+        if (e.block?.type!=='text') return reject('unexpected_event')
         break
       case 'text-delta':
-        if (typeof e.text!=='string' || (bytes+=Buffer.byteLength(e.text))>maxBytes)
-          return fail('unconfirmed')
+        if (typeof e.text!=='string') return reject('invalid_text')
+        if ((bytes+=Buffer.byteLength(e.text))>maxOutputBytes) return reject('text_limit')
         text+=e.text
         break
       case 'usage':
         if (!Number.isSafeInteger(e.usage?.inputTokens) || e.usage.inputTokens<0 ||
-            !positive(e.usage.outputTokens) || e.usage.outputTokens>maxTokens) return fail('unconfirmed')
+            !positive(e.usage.outputTokens)) return reject('invalid_usage')
+        if (e.usage.outputTokens>maxTokens) return reject('token_limit')
         usage={inputTokens:e.usage.inputTokens,outputTokens:e.usage.outputTokens}
         break
       case 'finish':
-        if (!usage || !content(e.requestId)) return fail('unconfirmed')
+        if (!usage) return reject('missing_usage')
+        if (!content(e.requestId)) return reject('missing_request_id')
         request=digest(e.requestId)
         break
-      default: return fail('unconfirmed')
+      default: return reject('unexpected_event')
     }
   }
   if (expired()) return fail('expired')
-  if (!request || !content(text)) return fail('unconfirmed')
+  if (!request) return reject('truncated_stream')
+  if (!content(text)) return reject('invalid_text')
   return {ok:true,operation:p.operation,input_sha256:p.input_sha256,text,request_sha256:request,
     input_tokens:usage.inputTokens,output_tokens:usage.outputTokens}
 }
 
 // The injected module loader is for offline tests. The process protocol never selects one.
-export async function makeCandidate(p,load,now=Date.now) {
+export async function makeCandidate(p,load,now=Date.now,trace={}) {
   if (!valid(p)) return fail('invalid_request')
   p={...p}
   const remaining=p.until*1000-now()
-  if (remaining<=0) return fail('expired')
   // Host permits last at most one day. A millisecond timestamp here would fail open.
   if (remaining>86400000) return fail('invalid_request')
+  trace.stage='preflight'
+  if (remaining<=0) return fail('expired')
   const signal=AbortSignal.timeout(Math.min(remaining,timeout))
   const expired=()=>signal.aborted || p.until*1000<=now()
   const mounted=[]
@@ -105,7 +119,7 @@ export async function makeCandidate(p,load,now=Date.now) {
     await mount('llm-deepseek-account',{reasoningEffort:'off',maxTokens,retryPolicy:{mode:'normal',maxRetries:0}})
     if (expired()) return fail('expired')
     if (!(await ctx.llm.listModels(provider)).some(x=>x.id===model)) return fail('model_unavailable')
-    return await generate(ctx.llm,p,signal,expired)
+    return await generate(ctx.llm,p,signal,expired,trace)
   } catch (e) {
     const fault=failure(e)
     return expired() && fault.error!=='account_exhausted'?fail('expired'):fault
@@ -114,6 +128,17 @@ export async function makeCandidate(p,load,now=Date.now) {
       try { await f.dispose() } catch { /* The child exits after the one receipt. */ }
     }
   }
+}
+
+// The host can correlate a failure without receiving SDK errors, IDs or partial text.
+// A process-level timeout or crash has no stage attestation.
+export async function makeReply(p,load,now=Date.now) {
+  const trace={}
+  const result=await makeCandidate(p,load,now,trace)
+  if (result.ok || !trace.stage) return result
+  const reason=result.error==='unconfirmed' ? trace.reason??'sdk_error' : result.error
+  return {...result,diagnostic:{stage:trace.stage,reason,
+    operation_sha256:digest(p.operation),input_sha256:p.input_sha256}}
 }
 
 function installed() {
@@ -148,7 +173,7 @@ async function main() {
       return fail('invalid_request')
   } catch { return fail('invalid_request') }
   let load
-  return makeCandidate(p,id=>(load??=installed())(id))
+  return makeReply(p,id=>(load??=installed())(id))
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href===import.meta.url) {

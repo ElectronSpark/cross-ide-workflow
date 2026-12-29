@@ -184,6 +184,127 @@ fn account_view(db: &SqliteLedger) -> Value {
 }
 
 #[test]
+fn early_stream_observation_needs_the_original_ticket_and_exited_processes() {
+    let (temp, cfg, db) = setup();
+    let home = temp.path().join("pilot");
+    register_paid_fixture(&home, &cfg, &db, 1);
+    let req = reserve_paid_fixture(&db, 0, 1);
+    let dir = simulated_worker(&home, &db, &req);
+    let job = &Office::snapshot(&db).unwrap().items[0];
+    let mut note = json!({"job":1,"run":req.run,"cause":"missing_usage",
+        "input_sha256":recovery::digest(&serde_json::to_vec(&req).unwrap()),
+        "started_sha256":recovery::digest(b"137\n")});
+    let write = |note: &Value| {
+        fs::write(
+            dir.join("maker-fault.json"),
+            serde_json::to_vec(note).unwrap(),
+        )
+        .unwrap();
+    };
+    let never: fn(u32) -> bool = |_| panic!("cannot probe an unbound or non-stream failure");
+    let early = |probe: fn(u32) -> bool| recovery::terminated_maker(&home, &db, "test", job, probe);
+    assert!(!early(never));
+    for cause in [
+        "preflight_expired",
+        "no_reply",
+        "protocol",
+        "timeout",
+        "private",
+    ] {
+        note["cause"] = json!(cause);
+        write(&note);
+        assert!(!early(never));
+    }
+    note["cause"] = json!("missing_usage");
+    for key in ["input_sha256", "started_sha256"] {
+        let mut wrong = note.clone();
+        wrong[key] = json!("a".repeat(64));
+        write(&wrong);
+        assert!(!early(never));
+    }
+    write(&note);
+    assert!(!recovery::terminated_maker(&home, &db, "new", job, never));
+    assert!(!early(|_| false));
+    assert!(!result_present(&home, job).unwrap());
+    assert!(early(|pid| pid == 137));
+    let before = now();
+    assert!(
+        recovery::reconcile(&home, &db, 0, "test", job, false)
+            .unwrap()
+            .is_none()
+    );
+    pending(&db, req.run);
+    assert!(watch_until(&db, "test").unwrap().unwrap() >= before + 120);
+    assert_eq!(Office::snapshot(&db).unwrap().native.deepseek_used, 1);
+}
+
+#[test]
+fn maker_diagnostic_does_not_wake_release_or_override_the_original_outbox() {
+    let (temp, cfg, db) = setup();
+    let home = temp.path().join("pilot");
+    register_paid_fixture(&home, &cfg, &db, 1);
+    let req = reserve_paid_fixture(&db, 0, 1);
+    let dir = simulated_worker(&home, &db, &req);
+    let note = json!({"job":1,"run":req.run,"cause":"missing_usage",
+        "input_sha256":recovery::digest(&serde_json::to_vec(&req).unwrap()),
+        "started_sha256":recovery::digest(b"137\n")});
+    save(
+        &dir.join("maker-fault.json"),
+        &serde_json::to_vec(&note).unwrap(),
+    )
+    .unwrap();
+    pump(&home, &cfg, &db).unwrap();
+    assert_eq!(Office::snapshot(&db).unwrap().items[0].state, "running");
+    expire_operation(&db);
+    pump(&home, &cfg, &db).unwrap();
+    pending(&db, req.run);
+    let events = audit_run(&db, req.run);
+    let facts = &events.last().unwrap()["facts"];
+    assert_eq!(facts["present"], false);
+    assert_eq!(facts["maker_fault"]["cause"], "missing_usage");
+    assert_eq!(facts["maker_fault"]["generation"], "unconfirmed");
+    assert!(watch_until(&db, "test").unwrap().is_some());
+    deepseek::run(&cfg, &dir, &req, req.maker.as_ref().unwrap()).unwrap();
+    pump(&home, &cfg, &db).unwrap();
+    let s = Office::snapshot(&db).unwrap();
+    assert_eq!(s.items[0].candidate, "candidate-S7-A1");
+    assert_eq!(s.native.deepseek_used, 1);
+    assert!(audit_run(&db, req.run).last().unwrap()["facts"]["provider"]["maker_fault"].is_null());
+}
+
+#[test]
+fn outbox_arriving_during_the_exit_probe_wins_over_early_observation() {
+    let (temp, cfg, db) = setup();
+    let home = temp.path().join("pilot");
+    register_paid_fixture(&home, &cfg, &db, 1);
+    let req = reserve_paid_fixture(&db, 0, 1);
+    let dir = simulated_worker(&home, &db, &req);
+    let job = &Office::snapshot(&db).unwrap().items[0];
+    let note = json!({"job":1,"run":req.run,"cause":"stream_expired",
+        "input_sha256":recovery::digest(&serde_json::to_vec(&req).unwrap()),
+        "started_sha256":recovery::digest(b"137\n")});
+    save(
+        &dir.join("maker-fault.json"),
+        &serde_json::to_vec(&note).unwrap(),
+    )
+    .unwrap();
+    assert!(!recovery::terminated_maker(&home, &db, "test", job, |_| {
+        deepseek::run(&cfg, &dir, &req, req.maker.as_ref().unwrap()).unwrap();
+        true
+    }));
+    assert!(result_present(&home, job).unwrap());
+    pump(&home, &cfg, &db).unwrap();
+    let s = Office::snapshot(&db).unwrap();
+    assert_eq!(s.items[0].candidate, "candidate-S7-A1");
+    assert_eq!(s.native.deepseek_used, 1);
+    assert!(
+        audit_run(&db, req.run)
+            .iter()
+            .all(|v| v["event"] != "uncertain")
+    );
+}
+
+#[test]
 fn independent_jobs_can_each_reserve_once_until_account_exhaustion() {
     let (temp, cfg, db) = setup();
     let home = temp.path().join("pilot");
