@@ -257,6 +257,10 @@ pub(super) fn key(j: &Value) -> Option<&str> {
     .then_some(key)
 }
 
+pub(super) fn invalid_slots(card: &Value) -> bool {
+    context::slot_check(card) == Some(false)
+}
+
 fn contract(c: &Value, id: u64, j: &Value) -> bool {
     let (Some(k), Some(t), Some(d)) = (key(c), c["title"].as_str(), c["detail"].as_str()) else {
         return false;
@@ -727,6 +731,64 @@ mod tests {
         grant["template"] = json!(2);
         grant["sha256"] = json!(sha(src));
         (d, s, p, cov)
+    }
+
+    #[test]
+    fn slots_require_explicit_preview_digest_and_cannot_replace_v2() {
+        let (d, mut s, mut p, cov) = heartbeat_case();
+        let view =
+            |s: &Value, p: &Value| inspect(s, p, d.path(), &cov).unwrap()["discovery"][1].clone();
+        let v2 = view(&s, &p);
+        let original = p.clone();
+        p["supply"]["discovery"]["grants"][0]["template"] = json!(3);
+        let proposal = view(&s, &p);
+        assert_eq!(proposal["child"], v2["child"]);
+        assert_eq!(proposal["state"], "proposal");
+        let digest = sha(proposal["preview_v3"].as_str().unwrap());
+        assert_eq!(proposal["slots_sha256"], digest);
+        p["supply"]["discovery"]["grants"][0]["slots_sha256"] = json!(sha("stale"));
+        assert_eq!(view(&s, &p)["authorized"], false);
+        p["supply"]["discovery"]["grants"][0]["slots_sha256"] = json!(digest);
+        let v3 = view(&s, &p);
+        assert_eq!(v3["state"], "ready");
+        assert_eq!(v3["child"]["title"], v2["child"]["title"]);
+        assert_eq!(v3["child"]["detail"], proposal["preview_v3"]);
+        let detail = &v3["child"]["detail"];
+        s["items"].as_array_mut().unwrap().push(json!({
+            "id":4,"group":4,"origin":"Web · 目标 4","split":false,
+            "plan":{"held":false,"cancelled":false},"state":"returned",
+            "title":v3["child"]["title"],"detail":detail,"candidate":"bad"
+        }));
+        s["team"]["command_center"]["turns"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "id":2,"kind":"task","job":1,"linked":4,"text":detail,"office_version":2
+            }));
+        assert_eq!(view(&s, &p)["slot_check"], "invalid");
+        assert!(allows(&s, &p, &s["items"][3]));
+        assert!(invalid_slots(&s["items"][3]));
+        assert!(!allows(&s, &original, &s["items"][3]));
+        assert_eq!(view(&s, &original)["collision"], 4);
+        let mut revoked = p.clone();
+        for grants in [
+            json!([]),
+            json!([{"job":1,"template":3,"slots_sha256":"stale"}]),
+        ] {
+            revoked["supply"]["discovery"]["grants"] = grants;
+            let held = view(&s, &revoked);
+            assert_eq!(held["state"], "proposal");
+            assert_eq!(held["authorized"], false);
+            assert_eq!(held["existing"], 4);
+            assert_eq!(held["slot_check"], "invalid");
+            assert_eq!(held["preview_v3"], proposal["preview_v3"]);
+            assert_eq!(held["slots_sha256"], digest);
+            assert!(!allows(&s, &revoked, &s["items"][3]));
+            assert!(next(&s, &revoked, d.path(), &cov).unwrap().is_none());
+        }
+        for policy in [&p, &original] {
+            assert!(next(&s, policy, d.path(), &cov).unwrap().is_none());
+        }
     }
 
     #[test]

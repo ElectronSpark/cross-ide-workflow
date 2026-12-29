@@ -419,16 +419,48 @@ pub(super) fn inspect(s: &Value, p: &Value, base: &Value) -> Vec<Value> {
             }
             _ => continue,
         };
-        let Some(child) = context::child(id, feature, FILE, &digest, &source) else {
+        let Some(mut child) = context::child(id, feature, FILE, &digest, &source) else {
             continue;
         };
-        let grant = json!({"job":id,"feature":feature,"fingerprint":r["fingerprint"],
+        let mut grant = json!({"job":id,"feature":feature,"fingerprint":r["fingerprint"],
                 "sha256":digest,"template":template});
+        let supplied = unique(&config["grants"], "job", id);
+        if template == 2 && supplied != Some(&grant) {
+            grant["template"] = json!(3);
+            let Some(v3) = context::preview_v3(&child) else {
+                continue;
+            };
+            grant["slots_sha256"] = json!(sha(&v3));
+            // A withdrawn or malformed grant cannot change a recorded
+            // original into a different proposal. An explicit v2 grant still
+            // reaches bind with v2 text and conflicts with an existing v3.
+            if supplied == Some(&grant)
+                || rows(&s["items"]).iter().any(|x| {
+                    x["title"] == child["title"] && x["detail"] == v3 && linked(s, id, x).is_some()
+                })
+            {
+                child["detail"] = json!(v3);
+            }
+            if supplied != Some(&grant) {
+                finding["preview_v3"] = json!(v3);
+                finding["slots_sha256"] = grant["slots_sha256"].clone();
+            }
+        }
         bind(s, p, id, j, finding, child);
-        let authorized = unique(&config["grants"], "job", id) == Some(&grant);
+        let authorized = supplied == Some(&grant);
         finding["authorized"] = json!(authorized);
         if !authorized && matches!(finding["state"].as_str(), Some("ready" | "existing")) {
             finding["state"] = json!("proposal");
+        }
+        if grant["template"] == 3
+            && let Some(existing) = finding["existing"].as_u64()
+            && let Some(card) = unique(&s["items"], "id", existing)
+            && card["candidate"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
+            && let Some(valid) = context::slot_check(card)
+        {
+            finding["slot_check"] = json!(if valid { "valid" } else { "invalid" });
         }
     }
     report

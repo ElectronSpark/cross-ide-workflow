@@ -539,6 +539,11 @@ impl Job<'_> {
         }) {
             return wait("制作、自检与 Astra 标准档独验的原操作和回件未核齐");
         }
+        if super::supply::invalid_slots(self.card) {
+            return wait(
+                "插槽 v3 回件格式不符，保留原件待核对标题、编号、缩进和锚点，暂不自动签收",
+            );
+        }
         let gates = rows(&self.team["validation_gates"]);
         let gate = one(gates.iter().filter(|row| row["job"] == self.card["id"]));
         let evidence = self.rule["accept"] == "evidence";
@@ -1825,6 +1830,31 @@ mod tests {
             assert_eq!(grant["limit"], 3);
             assert!(grant["models"].is_null() && grant["route"].is_null());
         }
+    }
+
+    #[test]
+    fn acceptance_checks_v3_slots_even_after_pass_with_matching_title() {
+        let title = "[KM-SUP-1-WATCH-HEARTBEAT] 监听窗口可选心跳与回执分列";
+        let mut p = policy();
+        p["jobs"][0]["required"] = json!([title]);
+        let decide = |candidate: &str| {
+            let mut s = reviewed();
+            s["items"][0]["title"] = json!(title);
+            s["items"][0]["detail"] = json!(format!("{title}\n插槽 v3。"));
+            s["items"][0]["candidate"] = json!(candidate);
+            s["team"]["command_center"]["audit"]["operations"][2]["facts"]["digest"] =
+                json!(hash(candidate));
+            step(&s, &p, 88, NOW).unwrap()
+        };
+        let valid = format!(
+            "{title}\n@@1\n            first()\n@@2\n    second()\n@@3\n        third()\n@@END"
+        );
+        let invalid = decide(&valid.replace("@@3", "@@2"));
+        assert!(
+            invalid["wait"].as_str().unwrap().contains("插槽 v3"),
+            "{invalid}"
+        );
+        assert_eq!(decide(&valid)["body"]["op"], "accept");
     }
 
     #[test]

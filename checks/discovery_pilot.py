@@ -203,7 +203,7 @@ def configure(p):
     return parents, path, prepare
 
 
-def run_case(p, binary):
+def run_case(p, binary, template=2):
     parents, path, prepare = configure(p)
 
     def probe(until, directory, args, log, guard):
@@ -284,19 +284,18 @@ def run_case(p, binary):
         settled = until(closed, 'close replay task before evaluating the next clause')
         (directory / 'STOP').touch()
         guard.wait(15)
-        heartbeat(p, path, directory, args, settled)
+        heartbeat(p, path, directory, args, settled, template)
 
     watch(p, binary, probe, prepare)
 
 
-def heartbeat(p, path, directory, args, settled):
+def heartbeat(p, path, directory, args, settled, template):
     replay = settled['items'][2]
     assert replay['state'] == 'done'
     policy = json.loads(Path(args[-2]).read_bytes())
     supply = policy['supply']
     rule = supply['rules'][0]
     ref = dict(job=3, scope='isolated', fingerprint=fingerprint(replay), run=replay['run'])
-    approved = dict(grant(rule), feature='idle_heartbeat', template=2, sha256=digest(HISTORICAL))
     archives = set(directory.glob('action-*.json'))
     stop = directory / 'STOP'
 
@@ -319,9 +318,27 @@ def heartbeat(p, path, directory, args, settled):
         return report
 
     stop.unlink()
+    unapproved = withheld(revision('none', []))
+    suggestion, = [r for r in unapproved['discovery'] if r['feature'] == 'idle_heartbeat']
+    assert suggestion['state'] == 'proposal' and suggestion['authorized'] is False
+    preview = suggestion['preview_v3']
+    pin = digest(preview.encode('utf-8'))
+    assert suggestion['slots_sha256'] == pin and '@@1' in preview
+    v2 = dict(grant(rule), feature='idle_heartbeat', template=2, sha256=digest(HISTORICAL))
+    v3 = dict(v2, template=3, slots_sha256=pin)
+    approved, other = (v3, v2) if template == 3 else (v2, v3)
     for name, grants in (
-        ('none', []), ('replay', [grant(rule)]),
+        ('replay', [grant(rule)]),
+        ('missing-pin', [dict(v2, template=3)]),
+        ('wrong-pin', [dict(v3, slots_sha256=digest((preview + '\n').encode('utf-8')))]),
+        ('pin-on-old', [dict(v2, slots_sha256=pin)]),
         ('old-template', [dict(approved, template=1)]),
+        ('unknown-template', [dict(approved, template=4)]),
+        ('string-template', [dict(approved, template=str(template))]),
+        ('missing-template', [{k: v for k, v in approved.items() if k != 'template'}]),
+        ('mixed-templates', [approved, other]),
+        ('extra-field', [dict(approved, paid=True)]),
+        ('wrong-fingerprint', [dict(approved, fingerprint=digest(b'different requirement'))]),
         ('other-feature', [dict(approved, feature='metadata_replay')]),
         ('other-parent', [dict(approved, job=2)]),
         ('old-digest', [dict(approved, sha256=digest(LEGACY))]),
@@ -330,6 +347,8 @@ def heartbeat(p, path, directory, args, settled):
         report = withheld(revision(name, grants))
         row, = [r for r in report['discovery'] if r['feature'] == 'idle_heartbeat']
         assert row['state'] == 'proposal' and not row.get('authorized'), name
+        assert '@@1' not in row['child']['detail'], name
+        assert row['preview_v3'] == preview and row['slots_sha256'] == pin, name
     withheld(revision('no-review', [approved], previous=None))
     withheld(revision('wrong-review', [approved], previous=dict(ref, run=ref['run'] + 1)))
     fixed = withheld(revision('fixed', [dict(approved, sha256=digest(BEATING))], BEATING))
@@ -341,6 +360,17 @@ def heartbeat(p, path, directory, args, settled):
     assert row['key'] == 'KM-SUP-1-WATCH-HEARTBEAT' and row['authorized'] is True
     child = row['child']
     assert child['detail'].splitlines()[0] == child['title']
+    if template == 3:
+        assert child['detail'] == preview
+        assert child['detail'].splitlines()[1].startswith('插槽 v3')
+        lines = preview.splitlines()
+        assert [l for l in lines if l.startswith('@@')] == ['@@1', '@@2', '@@3', '@@END']
+        assert lines[lines.index('@@1') - 1] == "            run.add_argument('--seconds',type=int,required=True)"
+        assert lines[lines.index('@@2') + 1] == '    while time.monotonic() < end:'
+        assert lines[lines.index('@@3') + 1] == '        time.sleep(min(1, max(0, end - time.monotonic())))'
+        assert all(f'缩进{width}空格' in preview for width in (12, 4, 8))
+    else:
+        assert '@@1' not in child['detail'] and '插槽 v3' not in child['detail']
     with (directory / 'heartbeat.log').open('wb') as log:
         worker = subprocess.Popen([*cmd, 'supervise'], stdout=log, stderr=log)
         try:
@@ -363,7 +393,10 @@ def heartbeat(p, path, directory, args, settled):
     assert item['review'].startswith('PASS\n') and item['candidate'] == 'candidate-S7-A1'
     assert all(item[k] == child[k] for k in ('title', 'detail'))
     assert state['items'][2]['run'] == replay['run'] and state['items'][2]['state'] == 'done'
-    audit = state['team']['command_center']['audit']
+    center = state['team']['command_center']
+    turn, = [t for t in center['turns'] if t['linked'] == 4]
+    assert (turn['job'], turn['kind'], turn['text']) == (1, 'task', child['detail'])
+    audit = center['audit']
     assert audit['ok'] and native(state)['deepseek_used'] == 2
     starts = [r for r in audit['operations'] if r['job'] == 4 and r['event'] == 'reserved']
     assert [(r['phase'], r['facts']['selection']['model']) for r in starts] == [
@@ -376,15 +409,57 @@ def heartbeat(p, path, directory, args, settled):
             b'permanent_digests', digest(LEGACY).encode()))
         if start['phase'] == 'work':
             prompt = json.loads(raw)['prompt']
+            assert prompt.count(child['detail']) == 1
             for text in (item['title'], FILE, digest(HISTORICAL), '--heartbeat',
-                         'time.monotonic()', 'int(time.time())', 'flush=True',
-                         '0/30/60', '1/31/61', 'blocked'):
+                         'time.sleep(min(1, max(0, end - time.monotonic())))',
+                         "getattr(args,'heartbeat',False)",
+                         "print('heartbeat', int(time.time()), seq, flush=True)",
+                         '0/30/60', '1/31/61', '0/97/127', '1/2/32', 'blocked'):
                 assert text in prompt, text
-    receipt(p, directory, state, dict(id=1, child=child), item)
+            assert ('@@1' in prompt) == (template == 3)
+    record = receipt(p, directory, state, dict(id=1, child=child), item)
     final = inspect(cmd)
-    assert final['ready'] == 0 and any(
-        r.get('existing') == 4 and r['feature'] == 'idle_heartbeat' for r in final['discovery'])
-    print('PASS: replay accepted, heartbeat grant isolated, repaired source suppressed, scoped inputs')
+    existing, = [r for r in final['discovery'] if r['feature'] == 'idle_heartbeat']
+    assert final['ready'] == 0 and existing['existing'] == 4 and existing['state'] == 'existing'
+    assert existing.get('slot_check') == ('invalid' if template == 3 else None)
+    # Reuse the actual historical receipt. The fixture deliberately cannot
+    # produce a valid insertion response, so leave the item awaiting acceptance.
+    before = record.read_bytes()
+    original = set(directory.glob('action-*.json'))
+
+    def no_reissue(policy_cmd):
+        stop.unlink()
+        try:
+            subprocess.run([*policy_cmd, 'once'], check=True, capture_output=True, timeout=12)
+        finally:
+            stop.touch()
+        after = p.status()
+        assert after['revision'] == state['revision'] and len(calls(p)) == 4
+        assert native(after)['deepseek_used'] == 2 and after['items'][3]['state'] == 'acceptance'
+        assert len(after['items']) == 4 and after['items'][3]['run'] == item['run']
+        assert set(directory.glob('action-*.json')) == original and record.read_bytes() == before
+        assert not (directory / 'pending').exists()
+
+    if template == 3:
+        withdrawn = revision('withdrawn', [])
+        report = inspect(withdrawn)
+        held, = [r for r in report['discovery'] if r['feature'] == 'idle_heartbeat']
+        assert report['ready'] == 0 and held['state'] == 'proposal' and held['authorized'] is False
+        assert held['existing'] == 4 and held['child'] == child and held['slot_check'] == 'invalid'
+        assert held['preview_v3'] == preview and held['slots_sha256'] == pin
+        no_reissue(withdrawn)
+        restored = inspect(cmd)
+        linked, = [r for r in restored['discovery'] if r['feature'] == 'idle_heartbeat']
+        assert restored['ready'] == 0 and linked['authorized'] is True and linked == existing
+        no_reissue(cmd)
+
+    switched = revision('switched', [other])
+    collision = inspect(switched)
+    clash, = [r for r in collision['discovery'] if r['feature'] == 'idle_heartbeat']
+    assert collision['ready'] == 0 and clash['state'] == 'conflict' and clash['collision'] == 4
+    assert clash['child']['key'] == child['key'] and clash['child']['detail'] != child['detail']
+    no_reissue(switched)
+    print(f'PASS: heartbeat v{template}, scoped input, repaired source suppressed, template switch held')
 
 
 def guards(p, binary, register=False):
@@ -509,5 +584,6 @@ if __name__ == '__main__':
     exe, fixture, binary = [Path(arg).resolve(strict=True) for arg in sys.argv[1:]]
     if not __debug__ or MARKER.encode() not in fixture.read_bytes() or exe == fixture:
         raise SystemExit('synthetic worker and assertions required')
-    for case in (run_case, guards, lambda p, binary: guards(p, binary, register=True)):
+    for case in (run_case, lambda p, binary: run_case(p, binary, template=3),
+                 guards, lambda p, binary: guards(p, binary, register=True)):
         trial(exe, fixture, digest(exe.read_bytes()), lambda p: case(p, binary))

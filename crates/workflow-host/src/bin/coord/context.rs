@@ -152,6 +152,10 @@ impl InsertionBrief {
     }
 }
 
+const SECONDS: &str = "            run.add_argument('--seconds',type=int,required=True)";
+const WINDOW: &str = "    while time.monotonic() < end:";
+const SLEEP: &str = "        time.sleep(min(1, max(0, end - time.monotonic())))";
+
 const HEARTBEAT: InsertionBrief = InsertionBrief {
     suffix: "WATCH-HEARTBEAT",
     name: "监听窗口可选心跳与回执分列",
@@ -162,7 +166,7 @@ const HEARTBEAT: InsertionBrief = InsertionBrief {
             "    end = time.monotonic() + args.seconds",
             "    states = {}",
             "    permanent_digests = {}",
-            "    while time.monotonic() < end:",
+            WINDOW,
             "        for path in sorted(args.input.glob('*.json')):",
             "            if time.monotonic() >= end:",
             "                break",
@@ -174,7 +178,7 @@ const HEARTBEAT: InsertionBrief = InsertionBrief {
         ],
         &[
             "                    permanent_digests.pop(path, None)",
-            "        time.sleep(min(1, max(0, end - time.monotonic())))",
+            SLEEP,
             "    return any(value[1] != 'done' for value in states.values())",
         ],
         &[
@@ -201,7 +205,7 @@ const HEARTBEAT: InsertionBrief = InsertionBrief {
             "        run.add_argument('--office',type=Path)",
             "        run.add_argument('--project',type=Path)",
             "        if op=='watch':",
-            "            run.add_argument('--seconds',type=int,required=True)",
+            SECONDS,
             "    args=parser.parse_args()",
         ],
     ],
@@ -216,6 +220,111 @@ const HEARTBEAT: InsertionBrief = InsertionBrief {
 仅开启时，每轮扫描完成（含空轮）seq加一。取当前单调钟，严格小于end且（首次或距上次≥30秒）才输出一行并记录本次单调时间，长停顿不追发。只准 print('heartbeat', int(time.time()), seq, flush=True)，无路径或错误。",
     acceptance: "python -I -B -X utf8 checks/watch_heartbeat.py。默认或缺属性无心跳。空目录逐秒扫65秒，仅0/30/60秒发，序号1/31/61。另测128秒，0跳97秒再逐秒扫，仅0/97/127秒发第1/2/32轮，截止不补发。",
 };
+
+// These are boundaries inside the ordered, unique blocks checked by render.
+// The model supplies bodies only. Never execute or splice them into a file.
+struct Slot {
+    anchor: &'static str,
+    after: bool,
+}
+
+const SLOTS: &[Slot] = &[
+    Slot {
+        anchor: SECONDS,
+        after: true,
+    },
+    Slot {
+        anchor: WINDOW,
+        after: false,
+    },
+    Slot {
+        anchor: SLEEP,
+        after: false,
+    },
+];
+const V3: &str = "插槽 v3";
+
+// Called only with the already verified heartbeat child. Keep its identity,
+// digest, acceptance examples and scope. Render no new source material.
+pub(super) fn preview_v3(task: &Value) -> Option<String> {
+    let title = task["title"].as_str()?;
+    let reference = task["detail"].as_str()?.lines().nth(2)?;
+    let mut detail = format!(
+        "{title}\n{V3}。禁工具、编造实测、新导入、后台、联网、写文件和Web。\n{reference}\n\
+         首行照抄标题。各@@编号顶格独占一行，后接新增代码，嵌套加4空格。禁复述或移动锚点、说明、空行、注释、围栏、制表符。独验违例须RETURN，另核行为。\n"
+    );
+    for (i, slot) in SLOTS.iter().enumerate() {
+        let anchor = slot.anchor;
+        let width = anchor.len() - anchor.trim_start().len();
+        let marker = format!("@@{}", i + 1);
+        let (a, b) = if slot.after {
+            (anchor, marker.as_str())
+        } else {
+            (marker.as_str(), anchor)
+        };
+        detail.push_str(&format!("代码缩进{width}空格\n{a}\n{b}\n"));
+    }
+    detail.push_str(
+        "@@END\n末行也顶格照抄。\n① main 中 if op=='watch' 内加 run.add_argument('--heartbeat',action='store_true')，run 子命令拒绝 --heartbeat。\n\
+         ② watch初始化开关 getattr(args,'heartbeat',False)、seq=0、上次发送None。\n\
+         ③ while内文件for外，含空轮，扫描后休眠前。放在sleep后首睡97秒将漏第0秒。仅开启时seq加一，取单调钟，严格小于end且（首次或已隔30秒）才 print('heartbeat', int(time.time()), seq, flush=True) 并记本次单调时间，不补发。只输出这一行，禁路径和错误。只用已有time和内置函数，保留提前退出、blocked、指纹、退避、回执、返回和休眠。\n验收 "
+    );
+    detail.push_str(HEARTBEAT.acceptance);
+    (detail.chars().count() <= 1000).then_some(detail)
+}
+
+// Pure text envelope, not Python syntax checking or proof of behavior.
+fn valid_slots(title: &str, text: &str, slots: &[Slot]) -> bool {
+    let compact = |line: &str| line.split_whitespace().collect::<String>();
+    let anchors: Vec<_> = slots.iter().map(|s| compact(s.anchor)).collect();
+    let mut lines = text.lines().peekable();
+    if lines.next() != Some(title) {
+        return false;
+    }
+    for (i, slot) in slots.iter().enumerate() {
+        let marker = format!("@@{}", i + 1);
+        if lines.next() != Some(marker.as_str()) {
+            return false;
+        }
+        let depth = slot.anchor.len() - slot.anchor.trim_start().len();
+        let mut first = true;
+        while let Some(line) = lines.next_if(|l| !l.starts_with("@@")) {
+            let body = line.trim_start_matches(' ');
+            let indent = line.len() - body.len();
+            let flat = compact(body);
+            if body.is_empty()
+                || body.starts_with(char::is_whitespace)
+                || line.chars().any(char::is_control)
+                || body.contains('#')
+                || body.contains("@@")
+                || body.contains('`')
+                || indent < depth
+                || (first && indent != depth)
+                || !(indent - depth).is_multiple_of(4)
+                || anchors.iter().any(|anchor| flat.contains(anchor))
+            {
+                return false;
+            }
+            first = false;
+        }
+        if first {
+            return false;
+        }
+    }
+    lines.next() == Some("@@END") && lines.next().is_none()
+}
+
+pub(super) fn slot_check(card: &Value) -> Option<bool> {
+    let title = card["title"].as_str()?;
+    let mut detail = card["detail"].as_str()?.lines();
+    if !super::key(card)?.ends_with(HEARTBEAT.suffix)
+        || detail.next()? != title
+        || !detail.next()?.starts_with(V3)
+    {
+        return None;
+    }
+    Some(valid_slots(title, card["candidate"].as_str()?, SLOTS))
+}
 
 pub(super) fn child(
     id: u64,
@@ -305,6 +414,48 @@ mod tests {
         assert!(make(&format!("{source}\n# --heartbeat")).is_none());
         assert!(child(104, "idle_heartbeat", FILE, "", &source).is_none());
         assert!(child(104, FEATURE, FILE, &sha(&source), &source).is_none());
+    }
+
+    #[test]
+    fn slot_envelope_pins_boundaries_without_running_bodies() {
+        let source = HEARTBEAT
+            .anchors
+            .iter()
+            .map(|block| block.join("\n"))
+            .collect::<Vec<_>>()
+            .join("\n# PRIVATE\n");
+        let mut task = child(u64::MAX, "idle_heartbeat", FILE, &sha(&source), &source).unwrap();
+        let title = task["title"].as_str().unwrap().to_owned();
+        let preview = preview_v3(&task).unwrap();
+        assert!(!preview.contains("PRIVATE"));
+        assert!(preview.contains(&format!("{SECONDS}\n@@1\n")));
+        assert!(preview.contains(&format!("@@2\n{WINDOW}\n")));
+        assert!(preview.contains(&format!("@@3\n{SLEEP}\n")));
+        let text = format!(
+            "{title}\n@@1\n            first()\n@@2\n    second()\n@@3\n        if ready:\n            third()\n@@END"
+        );
+        task["candidate"] = json!("old format");
+        assert_eq!(slot_check(&task), None);
+        task["detail"] = json!(preview);
+        assert_eq!(slot_check(&task), Some(false));
+        task["candidate"] = json!(text.replace('\n', "\r\n"));
+        assert_eq!(slot_check(&task), Some(true));
+        for bad in [
+            text.replace(&title, "other"),
+            text.replace("@@2", "@@1"),
+            text.replace("    second()\n", ""),
+            text.replace("@@3", "        @@3"),
+            text.replace("        if", "            if"),
+            text.replace("            third()", "    third()"),
+            text.replace("    second()", "\tsecond()"),
+            text.replace("    second()", "    # omitted"),
+            text.replace("        if ready:", SLEEP),
+            text.replace("        if ready:", &SLEEP.replace(", ", ",")),
+            text.replace("@@END", "@@4"),
+            format!("{text}\nextra"),
+        ] {
+            assert!(!valid_slots(&title, &bad, SLOTS), "{bad}");
+        }
     }
 
     fn fixture() -> String {
