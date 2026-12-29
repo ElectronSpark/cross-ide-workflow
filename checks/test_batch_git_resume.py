@@ -382,6 +382,60 @@ class ResumeTest(unittest.TestCase):
         self.assertEqual(stdout.getvalue(), 'blocked "batch.json" invalid manifest\n')
         self.assertEqual(run.call_count, 1)
 
+        with self.subTest('watch replacement after size change'):
+            self._assert_watch_replacement()
+
+    def _assert_watch_replacement(self):
+        self.args.seconds = 4
+        inbox = Path(self.args.input)
+        batch_path = inbox / 'batch.json'
+        peer_path = inbox / 'peer.json'
+        original = b'{"items":["a"]}'
+        replacement = b'{"items":["a","b","c"]}'
+        batch_path.write_bytes(original)
+        peer_path.write_bytes(b'{"items":["peer"]}')
+
+        now = 0
+        calls = []
+        output = io.StringIO()
+
+        def fake_monotonic():
+            return now
+
+        def fake_sleep(seconds):
+            nonlocal now
+            now += seconds
+            if now == 2:
+                batch_path.write_bytes(replacement)
+
+        def fake_process(args, path, deadline=None):
+            calls.append((now, path.name))
+            if path == batch_path and path.read_bytes() != replacement:
+                raise ValueError('permanent input failure')
+            return {'report': {'excluded': []}}
+
+        with (
+            patch.object(runner.time, 'monotonic', side_effect=fake_monotonic),
+            patch.object(runner.time, 'sleep', side_effect=fake_sleep),
+            patch.object(runner, 'process', side_effect=fake_process),
+            redirect_stdout(output),
+        ):
+            result = runner.watch(self.args)
+
+        self.assertIs(result, False)
+        self.assertEqual(
+            calls,
+            [(0, 'batch.json'), (0, 'peer.json'), (2, 'batch.json')],
+        )
+        blocked_lines = [
+            line for line in output.getvalue().splitlines() if 'blocked' in line
+        ]
+        self.assertEqual(
+            blocked_lines,
+            ['blocked "batch.json" permanent input failure'],
+            output.getvalue(),
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

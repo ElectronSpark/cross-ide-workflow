@@ -93,6 +93,59 @@ class Window(unittest.TestCase):
         self.assertRaises(c.Blocked, w.measure, run, work, dict(stages=stages))
         self.assertRaises(c.Blocked, w.measure, run, work, dict(stages=builds * 2))
 
+    def test_explain_zero_overlap_reasons_and_exclusions(self):
+        def stage(kind, start, end, start_ns, end_ns):
+            return dict(stage=kind, start_ms=start, end_ms=end,
+                        start_monotonic_ns=start_ns, end_monotonic_ns=end_ns)
+
+        samples = dict(start_ms=10, end_ms=30, samples=[
+            dict(response_ms=10, response_monotonic_ns=10_000_000),
+            dict(request_ms=30, request_monotonic_ns=30_000_000),
+        ])
+        stages = [
+            {'stage': 'compiler'},
+            stage('build-cli', 10, 14, 10_000_000, 14_000_000),
+            stage('unit', 10, 20, 10_000_000, 20_000_000),
+            stage('boundary', 20, 30, 20_000_000, 30_000_000),
+            stage('boundary', 30, 40, 15_000_000, 25_000_000),
+            stage('unit', 20, 30, 30_000_000, 40_000_000),
+            stage('boundary', 25, 35, 29_500_000, 39_500_000),
+            stage('unit', 30, 40, 30_000_000, 40_000_000),
+            stage('unit', 20, 20, 20_000_000, 20_000_000),
+        ]
+        report = dict(stages=stages)
+        base = w.intersections(samples, report)
+        explained = w.intersections(samples, report, explain=True)
+
+        # Lock the serialized result from the pre-diagnostic implementation.
+        legacy = (
+            b'{"builds": {"build-cli": {"monotonic_ns": 4000000, "observed_ms": 4, '
+            b'"stage": "build-cli", "stage_index": 1, "utc_ms": 4}}, '
+            b'"monotonic_ns": 10000000, "observed_ms": 10, "positive_test_stages": 2, '
+            b'"stage": "unit", "stage_index": 2, "test_stages": 7, "utc_ms": 10}'
+        )
+        self.assertEqual(w.encode(base), legacy)
+        self.assertNotIn('zero_tests', base)
+        zero_tests = explained.pop('zero_tests')
+        self.assertEqual(zero_tests, [
+            dict(stage_index=4, stage='boundary', reason='utc_zero'),
+            dict(stage_index=5, stage='unit', reason='monotonic_zero'),
+            dict(stage_index=6, stage='boundary', reason='sub_ms'),
+            dict(stage_index=7, stage='unit', reason='both_zero'),
+            dict(stage_index=8, stage='unit', reason='both_zero'),
+        ])
+        self.assertEqual(len(zero_tests) + base['positive_test_stages'], base['test_stages'])
+        self.assertEqual(w.encode(explained), legacy)
+
+        for value in (False, 1, 'yes'):
+            with self.subTest(explain=value):
+                self.assertEqual(w.encode(w.intersections(samples, report, explain=value)), legacy)
+
+        positive_report = dict(stages=stages[:4])
+        positive_explained = w.intersections(samples, positive_report, explain=True)
+        self.assertEqual(positive_explained.pop('zero_tests'), [])
+        self.assertEqual(positive_explained, w.intersections(samples, positive_report))
+
     def test_window_cases(self):
         cases = list(w.cases())
         self.assertEqual(len(cases), len({tuple(args) for args, _, _ in cases}))

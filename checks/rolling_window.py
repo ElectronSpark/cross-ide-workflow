@@ -255,7 +255,7 @@ def cases():
         yield args, 2, 'INVALID'
 
 
-def intersections(samples, report):
+def intersections(samples, report, *, explain=False):
     """Compute per-process evidence without running candidates or writing reports."""
     left, right = samples['start_ms'], samples['end_ms']
     first, last = samples['samples'][0], samples['samples'][-1]
@@ -265,6 +265,7 @@ def intersections(samples, report):
     builds = {}
     tests = positive = 0
     winner = None
+    zero_tests = []
     for i, event in enumerate(report['stages']):
         kind = event['stage']
         if kind not in ('unit', 'boundary', 'build-tests', 'build-cli'):
@@ -282,6 +283,16 @@ def intersections(samples, report):
         if kind in ('unit', 'boundary'):
             tests += 1
             positive += int(hit['observed_ms'] > 0)
+            if explain is True and hit['observed_ms'] == 0:
+                if hit['utc_ms'] == 0 and hit['monotonic_ns'] == 0:
+                    reason = 'both_zero'
+                elif hit['utc_ms'] == 0:
+                    reason = 'utc_zero'
+                elif hit['monotonic_ns'] == 0:
+                    reason = 'monotonic_zero'
+                else:
+                    reason = 'sub_ms'
+                zero_tests.append({'stage_index': i, 'stage': kind, 'reason': reason})
             # A very short test can fit in one coarse Windows clock tick.
             # Never feed a zero-length interval to the overlap executable.
             if x < y and a < b and (winner is None or hit['observed_ms'] > winner['observed_ms']):
@@ -289,8 +300,11 @@ def intersections(samples, report):
         else:
             need(kind not in builds, 'duplicate build stage')
             builds[kind] = hit
-    return dict(winner or dict(reason='no positive test stage', observed_ms=0),
-                builds=builds, test_stages=tests, positive_test_stages=positive)
+    result = dict(winner or dict(reason='no positive test stage', observed_ms=0),
+                  builds=builds, test_stages=tests, positive_test_stages=positive)
+    if explain is True:
+        result['zero_tests'] = zero_tests
+    return result
 
 
 def measure(run, samples, report):
