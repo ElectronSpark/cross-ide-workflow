@@ -61,6 +61,115 @@ fn session(value: &Value) -> Option<String> {
     .then(|| id.to_ascii_lowercase())
 }
 
+struct FirstMaker {
+    version: u64,
+    paid: bool,
+    allow_failover: bool,
+    standardize: bool,
+    force_codex: bool,
+}
+
+// The queue and the voter must agree before either moves a new original.
+// No grant is created here. The host still binds the roles and checks the
+// actual executables at reservation time.
+fn first_maker(
+    models: &Value,
+    policy: &Value,
+    rule: &Value,
+    complexity: Complexity,
+) -> Result<FirstMaker, &'static str> {
+    let version = models["version"].as_u64().ok_or("缺少模型策略版本")?;
+    let model = one(rows(&models["jobs"])
+        .iter()
+        .filter(|r| r["job"] == rule["id"]))
+    .ok_or("缺少该工单的模型策略")?;
+    let mut effective: Effective =
+        serde_json::from_value(model["effective"].clone()).map_err(|_| "工单模型策略尚未解析")?;
+    let eligible = rule["paid"] == true
+        && complexity == Complexity::Simple
+        && effective.allow_deepseek
+        && effective.max_paid_calls > 0
+        && effective.prefer != model_policy::Preference::Codex;
+    let exhausted = if eligible {
+        match (
+            models["account_status"].as_str(),
+            models.get("account_exhaustion"),
+        ) {
+            (Some("unknown"), Some(Value::Null)) => false,
+            (Some("exhausted"), Some(proof)) if proof["run"].as_u64().is_some_and(|n| n > 0) => {
+                true
+            }
+            _ => return Err("DeepSeek 账户状态与耗尽依据不一致，请核对原回件"),
+        }
+    } else {
+        false
+    };
+    // Auto would otherwise silently pick Sol on zero paid calls. An exhausted
+    // account is evidence to stop paid starts, not consent to switch providers.
+    if exhausted && rule["allow_failover"] != true {
+        return Err("DeepSeek 账户已耗尽，原单未授权 Codex 后备，请沿原号核对");
+    }
+    let paid = eligible && !exhausted;
+    if paid && !digest(&policy["runtime_sha256"]) {
+        return Err("获准的 Harness 单次制作缺少运行程序 SHA-256");
+    }
+    let allow_failover = paid && rule["allow_failover"] == true;
+    let force_codex = exhausted && effective.prefer == model_policy::Preference::Deepseek;
+    let standardize = effective.tier != "standard";
+    if force_codex {
+        effective.prefer = model_policy::Preference::Codex;
+    }
+    effective.tier = "standard".into();
+    model_policy::select(
+        &effective,
+        Conditions {
+            role: Role::Make,
+            complexity,
+            paid_left: u64::from(paid),
+            deepseek_ready: true,
+            codex_ready: true,
+            allow_failover,
+            uncertain: false,
+        },
+    )?;
+    Ok(FirstMaker {
+        version,
+        paid,
+        allow_failover,
+        standardize,
+        force_codex,
+    })
+}
+
+pub(super) fn new_model_wait(s: &Value, policy: &Value, rule: &Value) -> Option<&'static str> {
+    let center = &s["team"]["command_center"];
+    let id = &rule["id"];
+    // Prior decisions, operations and permits follow the full original-only
+    // reconciliation path, including a separately pinned preflight recovery.
+    if rows(&center["audit"]["operations"])
+        .iter()
+        .any(|r| r["job"] == *id)
+        || rows(&center["permits"])
+            .iter()
+            .any(|p| rows(&p["groups"]).contains(id))
+        || rows(&center["answers"]).iter().any(|a| a["group"] == *id)
+    {
+        return None;
+    }
+    let complexity = match rule["complexity"].as_str() {
+        Some("simple") => Complexity::Simple,
+        Some("complex") => Complexity::Complex,
+        _ => return Some("核对日常原单复杂度"),
+    };
+    first_maker(
+        &s["team"]["resource_center"]["models"],
+        policy,
+        rule,
+        complexity,
+    )
+    .err()
+}
+
 struct Job<'a> {
     card: &'a Value,
     rule: &'a Value,
@@ -738,26 +847,17 @@ impl Job<'_> {
             {
                 return Ok(wait("制作或退修已有原操作，禁止另批或再次付费"));
             }
-            let Some(model_version) = models["version"].as_u64() else {
-                return Ok(wait("缺少模型策略版本"));
+            let FirstMaker {
+                version: model_version,
+                paid,
+                allow_failover,
+                standardize,
+                force_codex,
+            } = match first_maker(models, policy, self.rule, self.complexity) {
+                Ok(maker) => maker,
+                Err(reason) => return Ok(wait(reason)),
             };
-            let Some(model) = one(rows(&models["jobs"]).iter().filter(|r| r["job"] == *id)) else {
-                return Ok(wait("缺少该工单的模型策略"));
-            };
-            let Ok(mut effective) = serde_json::from_value::<Effective>(model["effective"].clone())
-            else {
-                return Ok(wait("工单模型策略尚未解析"));
-            };
-            let exhausted =
-                models["account_status"] == "exhausted" && models["account_exhaustion"].is_object();
-            let paid = self.rule["paid"] == true
-                && self.complexity == Complexity::Simple
-                && !exhausted
-                && effective.allow_deepseek
-                && effective.max_paid_calls > 0
-                && effective.prefer != model_policy::Preference::Codex;
-            let force_codex = exhausted && effective.prefer == model_policy::Preference::Deepseek;
-            if effective.tier != "standard" || force_codex {
+            if standardize || force_codex {
                 if previously_answered {
                     return Ok(wait("已有答复，原模型策略无法按标准档及现有许可重配"));
                 }
@@ -766,8 +866,7 @@ impl Job<'_> {
                     .cloned()
                     .unwrap_or_default();
                 if force_codex {
-                    effective.prefer = model_policy::Preference::Codex;
-                    layer.insert("prefer".into(), json!(effective.prefer));
+                    layer.insert("prefer".into(), json!(model_policy::Preference::Codex));
                 }
                 layer.insert("tier".into(), json!("standard"));
                 return Ok(team(
@@ -776,27 +875,7 @@ impl Job<'_> {
                     "version":model_version,"reason":self.evidence,"layer":layer}),
                 ));
             }
-            if paid && !digest(&policy["runtime_sha256"]) {
-                return Err("获准的 Harness 单次制作缺少运行程序 SHA-256".into());
-            }
             let allow_revision = self.rule["allow_revision"] == true;
-            let allow_failover = paid && self.rule["allow_failover"] == true;
-            if model_policy::select(
-                &effective,
-                Conditions {
-                    role: Role::Make,
-                    complexity: self.complexity,
-                    paid_left: u64::from(paid),
-                    deepseek_ready: true,
-                    codex_ready: true,
-                    allow_failover,
-                    uncertain: false,
-                },
-            )
-            .is_err()
-            {
-                return Ok(wait("当前模型策略无法选出授权的标准档制作模型"));
-            }
             (
                 json!({"job":id,"version":model_version,"complexity":self.complexity,"paid_calls":u64::from(paid),
                 "allow_failover":allow_failover,"allow_revision":allow_revision,
@@ -834,11 +913,16 @@ impl Job<'_> {
         if preflight && (limit != 3 || self.gate["models"]["grant"] != grant) {
             return Ok(wait("预检续办与原单模型、额度或策略版本不一致"));
         }
+        let deadline = policy["routine"]["until"].as_u64().unwrap_or(u64::MAX);
+        if deadline <= self.now {
+            return Ok(wait("日常授权已过期，等待核对"));
+        }
         if let Some(answer) = answer {
             let Some(until) = answer["until"].as_u64().filter(|&n| n > self.now) else {
                 return Ok(wait("原答复已拒绝、暂缓或到期"));
             };
-            if row["approval"] != "activate"
+            if until > deadline
+                || row["approval"] != "activate"
                 || answer["choice"] != "approve"
                 || answer["epoch"] != self.team["gateway"]["epoch"]
                 || answer["request"] != row["id"]
@@ -868,7 +952,10 @@ impl Job<'_> {
         let until = if preflight {
             pin["until"].as_u64().ok_or("预检续办缺少截止时间")?
         } else {
-            self.now.checked_add(3600).ok_or("核准期限超出范围")?
+            self.now
+                .checked_add(3600)
+                .ok_or("核准期限超出范围")?
+                .min(deadline)
         };
         Ok(team(
             "command_center",
@@ -1520,6 +1607,14 @@ mod tests {
         let models = &mut s["team"]["resource_center"]["models"];
         models["account_status"] = json!("exhausted");
         models["account_exhaustion"] = json!({"run":40});
+        assert!(policy["jobs"][0].get("allow_failover").is_none());
+        assert!(new_model_wait(&s, &policy, &policy["jobs"][0]).is_some());
+        waiting(&s, &policy);
+        policy["jobs"][0]["allow_failover"] = json!(false);
+        assert!(new_model_wait(&s, &policy, &policy["jobs"][0]).is_some());
+        waiting(&s, &policy);
+        policy["jobs"][0]["allow_failover"] = json!(true);
+        assert!(new_model_wait(&s, &policy, &policy["jobs"][0]).is_none());
         let body = step(&s, &policy, 88, NOW).unwrap()["body"].clone();
         assert_eq!(body["answers"][0]["models"]["paid_calls"], 0);
         assert_eq!(body["answers"][0]["models"]["runtime_sha256"], "");
@@ -1527,6 +1622,69 @@ mod tests {
         let edit = step(&s, &policy, 88, NOW).unwrap();
         assert_eq!(edit["area"], "resource_center");
         assert_eq!(edit["body"]["layer"]["tier"], "standard");
+    }
+
+    #[test]
+    fn first_maker_preview_and_ballot_respect_each_job_and_prior_charges() {
+        let mut s = snapshot();
+        let mut p = policy();
+        p["jobs"][0]["paid"] = json!(true);
+        p["jobs"][0]["allow_failover"] = json!(true);
+        s["team"]["command_center"]["audit"]["operations"] =
+            json!([{"job":9,"group":9,"run":77,"event":"cost_pending"}]);
+        let ballot = step(&s, &p, 88, NOW).unwrap();
+        assert_eq!(ballot["body"]["answers"][0]["models"]["paid_calls"], 1);
+        assert!(new_model_wait(&s, &p, &p["jobs"][0]).is_none());
+        for (key, value) in [
+            ("prefer", json!("codex")),
+            ("max_paid_calls", json!(0)),
+            ("allow_deepseek", json!(false)),
+        ] {
+            let mut changed = s.clone();
+            changed["team"]["resource_center"]["models"]["jobs"][0]["effective"][key] = value;
+            let ballot = step(&changed, &p, 88, NOW).unwrap();
+            let grant = &ballot["body"]["answers"][0]["models"];
+            assert_eq!(grant["paid_calls"], 0);
+            assert_eq!(grant["allow_failover"], false);
+        }
+        let mut conflicting = s.clone();
+        conflicting["team"]["resource_center"]["models"]["account_status"] = json!("exhausted");
+        assert!(new_model_wait(&conflicting, &p, &p["jobs"][0]).is_some());
+        waiting(&conflicting, &p);
+        conflicting["team"]["resource_center"]["models"]["account_status"] = json!("unknown");
+        conflicting["team"]["resource_center"]["models"]["account_exhaustion"] = json!({"run":77});
+        waiting(&conflicting, &p);
+        p["runtime_sha256"] = json!("");
+        assert!(new_model_wait(&s, &p, &p["jobs"][0]).is_some());
+        waiting(&s, &p);
+        p["jobs"][0]["complexity"] = json!("complex");
+        assert!(new_model_wait(&s, &p, &p["jobs"][0]).is_none());
+        let ballot = step(&s, &p, 88, NOW).unwrap();
+        assert_eq!(ballot["body"]["answers"][0]["models"]["paid_calls"], 0);
+        s["team"]["resource_center"]["models"]["jobs"][0]["effective"]["prefer"] =
+            json!("deepseek");
+        assert!(new_model_wait(&s, &p, &p["jobs"][0]).is_some());
+        waiting(&s, &p);
+        s["team"]["command_center"]["permits"] = json!([{"groups":[88],"op":"withdraw"}]);
+        assert!(new_model_wait(&s, &p, &p["jobs"][0]).is_none());
+        waiting(&s, &p);
+    }
+
+    #[test]
+    fn approval_and_activation_never_outlive_the_bound_routine_policy() {
+        let mut s = snapshot();
+        let mut p = policy();
+        p["routine"] = json!({"until":NOW+120});
+        p["jobs"][0]["fingerprint"] = json!(hash("original"));
+        let ballot = step(&s, &p, 88, NOW).unwrap();
+        assert_eq!(ballot["body"]["answers"][0]["until"], NOW + 120);
+        answered(&mut s, &ballot);
+        let act = step(&s, &p, 88, NOW + 30).unwrap();
+        assert_eq!(act["body"]["until"], NOW + 120);
+        p["routine"]["until"] = json!(NOW + 90);
+        waiting(&s, &p);
+        p["routine"]["until"] = json!(NOW);
+        waiting(&snapshot(), &p);
     }
 
     #[test]

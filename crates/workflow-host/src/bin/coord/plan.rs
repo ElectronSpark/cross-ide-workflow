@@ -419,6 +419,17 @@ fn sprint_step(row: &Value, op: &str) -> Result<Value, String> {
     Ok(team("sprint", body))
 }
 
+pub(super) fn goal_matches(row: &Value, owner: &str, zone: &str, goal: &str) -> bool {
+    row["owner"] == owner
+        && row["goal"] == goal
+        && row["zone"] == zone
+        && row["unit"] == "dispatch"
+        && row["target"] == true
+        && row["mode"] == "goal"
+        && row.get("deadline") == Some(&Value::Null)
+        && row.get("budget") == Some(&Value::Null)
+}
+
 fn sprint_plan<'a>(office: &Office<'_>, policy: &'a Policy) -> Result<SprintPlan<'a>, String> {
     for batch in &policy.batches {
         let remaining: Vec<_> = batch
@@ -458,14 +469,7 @@ fn sprint_plan<'a>(office: &Office<'_>, policy: &'a Policy) -> Result<SprintPlan
             || members != initial
             || !members.iter().all(|id| batch.jobs.contains(id))
             || remaining.iter().any(|id| !members.contains(id))
-            || row["owner"] != policy.owner
-            || row["goal"] != batch.goal
-            || row["zone"] != policy.zone
-            || row["unit"] != "dispatch"
-            || row["target"] != true
-            || row["mode"] != "goal"
-            || row.get("deadline") != Some(&Value::Null)
-            || row.get("budget") != Some(&Value::Null)
+            || !goal_matches(row, &policy.owner, &policy.zone, &batch.goal)
             || !rows(row, "references")?.is_empty()
         {
             return Ok(SprintPlan::Waiting("同名 Sprint 原件与本批范围不符"));
@@ -756,6 +760,78 @@ mod tests {
 
     fn first_batch() -> Value {
         json!({"name":"批次一","goal":"原单条款","jobs":[89]})
+    }
+
+    #[test]
+    fn routine_model_wait_preserves_local_scope_until_the_first_decision() {
+        let mut pinned = policy(&[], json!([]));
+        pinned["observations"] = json!([]);
+        pinned["runtime_sha256"] = json!("a".repeat(64));
+        pinned["routine"] =
+            json!({"version":1,"after":0,"enabled":true,"until":u64::MAX,"harness":true});
+        let derive = |s: &Value| {
+            let mut p = pinned.clone();
+            crate::routine::derive(s, &mut p, std::path::Path::new(".")).unwrap();
+            p
+        };
+        for stage in ["draft", "frozen", "active"] {
+            let mut s = status(&[(89, 89, "queued"), (90, 90, "queued"), (60, 60, "queued")]);
+            for (i, origin) in ["KM-R1/complex/89", "KM-R1/simple/90"].iter().enumerate() {
+                let item = &mut s["items"][i];
+                item["origin"] = json!(origin);
+                item["split"] = json!(false);
+                item["title"] = json!("fixture");
+                item["detail"] = json!("body");
+            }
+            let mut row = sprint(stage, false);
+            row["name"] = json!(format!("R1-89-{}", &crate::sha("fixture\nbody")[..10]));
+            row["goal"] = json!("日常单按原件完成独验和签收");
+            s["team"]["sprint"]["rows"] = json!([row]);
+            if stage != "draft" {
+                s["team"]["sprint"]["mapping"][0] =
+                    json!({"job":89,"line":"member","sprint":2,"renew":false});
+            }
+            let effective = workflow_application::model_policy::resolve(&[]).unwrap();
+            s["team"]["resource_center"]["models"] = json!({"version":1,
+                "account_status":"unknown","account_exhaustion":null,
+                "jobs":[{"job":89,"effective":effective},{"job":90,"effective":effective}]});
+            s["team"]["resource_center"]["models"]["jobs"][0]["effective"]["prefer"] =
+                json!("deepseek");
+            s["team"]["command_center"]["audit"]["operations"] = json!([]);
+            s["team"]["command_center"]["permits"] = json!([]);
+            s["team"]["command_center"]["answers"] = json!([]);
+            let scoped = derive(&s);
+            assert_eq!(scoped["observations"][0]["id"], 89);
+            assert_eq!(scoped["jobs"][0]["id"], 90);
+            let order = plan(&s, &scoped).unwrap();
+            assert_eq!(order["body"]["op"], "order", "{stage}: {order}");
+            assert_eq!(order["body"]["groups"], json!([90, 89, 60]));
+            let mut blocked = s.clone();
+            blocked["team"]["resource_center"]["queue"][1]["sprint_blocked"] = json!(true);
+            assert!(plan(&blocked, &derive(&blocked)).unwrap()["wait"].is_string());
+            for (path, value) in [
+                ("/team/sprint/rows/0/owner", json!("other controller")),
+                ("/team/sprint/rows/0/references", json!([90])),
+                (
+                    "/team/command_center/answers",
+                    json!([{"group":89,"choice":"explain"}]),
+                ),
+                ("/team/command_center/permits", json!([{"groups":[89]}])),
+                ("/team/command_center/audit/operations", json!([{"job":89}])),
+            ] {
+                let mut prior = s.clone();
+                *prior.pointer_mut(path).unwrap() = value;
+                assert_eq!(derive(&prior)["observations"], json!([]), "{stage}: {path}");
+            }
+            s["team"]["resource_center"]["models"]["jobs"][0]["effective"]["prefer"] =
+                json!("auto");
+            let restored = plan(&s, &derive(&s)).unwrap();
+            match stage {
+                "draft" => assert_eq!(restored["body"]["op"], "freeze"),
+                "frozen" => assert_eq!(restored["body"]["op"], "start"),
+                _ => assert_eq!(restored, job_action(89, "dispatch")),
+            }
+        }
     }
 
     #[test]

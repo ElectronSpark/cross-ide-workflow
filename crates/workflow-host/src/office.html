@@ -1676,7 +1676,19 @@ main :is(.panel,summary,[tabindex="-1"]){scroll-margin-block:14px}
         <textarea id="detail" rows="6" placeholder="写明目标、需要的输出和验收标准。&#10;执行方使用空白工作区，请贴入必要材料，勿填写凭据。&#10;- 第一项&#10;- 第二项"></textarea>
         <small id="detailCount"></small>
       </div>
+      <div class="field">
+        <label for="routineMode">办理方式</label>
+        <select id="routineMode">
+          <option value="">仅登记，另行核准</option>
+          <option value="simple">日常简单候选 · 单目标</option>
+          <option value="complex">日常复杂候选 · 单目标</option>
+        </select>
+      </div>
       <p class="notice info" id="registrationOnly">仅登记到本地队列。不向模型发送本次要求，不批准联网、执行或独验。若需执行，请在指挥与审批中另行核准目标和额度。</p>
+      <div id="routineFields" class="stack" hidden>
+        <p class="notice info" id="routineTerms" role="status"></p>
+        <label class="permission"><input type="checkbox" id="routineConsent" disabled aria-describedby="routineTerms"><span>我确认本单的分类和材料范围，同意按项目现有授权自动办理本单，包括联网使用账号额度、自检、独验、许可范围内的修订和候选签收。</span></label>
+      </div>
     </div>
     <div class="field" id="reasonField" hidden>
       <label for="reason" id="reasonLabel">原因</label>
@@ -3589,7 +3601,7 @@ $("reconnect").onclick = readStatus;
 
 // A confirmation is tied to the visible attempt. Never submit a changed candidate from a stale dialog.
 const operations = {
-  new: ["新建工单","登记后进入队列，派发须另行核准并启用通道。首次退回可自动修订一次。多项任务先写共同要求，再用「- 」逐行列出，最多五项。","确认建单"],
+  new: ["新建工单","默认仅登记。多项任务先写共同要求，再用「- 」逐行列出，最多五项。日常候选只接受一个目标。","确认建单"],
   accept: ["接受结果","确认已核对本次候选及独验意见。此操作记录你的验收决定，不会合入或发布。","确认接受"],
   return: ["退回修订","指出未满足的验收标准或具体反例，供修订时核对。","确认退回","退回原因"],
   retry: ["批准重试","请确认原尝试已经结束。重试将按本次修订要求重新调用本机 Codex，可能使用账号额度。","确认重试","核对依据与修订要求"],
@@ -3635,11 +3647,32 @@ function checkFields() {
     text(id+"Count",extra+count+" / "+limit);
     const message = !input.value.trim() ? "请填写此项。" :
       count > limit ? "请将内容缩短到 "+limit+" 字以内。" :
+      id === "detail" && tasks && $("routineMode").value ? "日常候选仅限单目标，请移除以「- 」开头的子项，或选择仅登记。" :
       id === "detail" && tasks > 5 ? "合并重复子项后每次最多五项。" : "";
     input.setCustomValidity(input.required ? message : "");
   }
 }
-for (const id of Object.keys(lengths)) $(id).oninput = checkFields;
+function routineForm() {
+  const mode = $("routineMode").value;
+  const enabled = mode !== "";
+  show("registrationOnly",!enabled);
+  show("routineFields",enabled);
+  const consent = $("routineConsent");
+  consent.checked = false;
+  consent.disabled = !enabled;
+  consent.required = enabled;
+  const route = mode === "simple" ?
+    "首版优先用本机 DeepSeek Harness 的 DeepSeek V4 Pro，可能消耗已绑定账户的付费额度，每单至多一次。额度耗尽或故障核清后可按许可转 Codex Sol，简单修订用 Sol。" :
+    "复杂任务的制作和修订用本机 Codex Astra，不申请 DeepSeek 付费额度。";
+  text("routineTerms",enabled ? route+"自检和独验用 Astra。协调器可按项目授权自动核准并派发，关闭页面后仍可执行。仅交付文本或补丁，不改仓、不发布。缺少授权或协调器时等待核对。" : "");
+  text("confirm",enabled ? "确认登记日常候选" : operations.new[2]);
+  checkFields();
+}
+$("routineMode").onchange = routineForm;
+for (const id of Object.keys(lengths)) $(id).oninput = () => {
+  $("routineConsent").checked = false;
+  checkFields();
+};
 function openCommand(op) {
   if (!online || sending || $("modal").open) return;
   const item = ["accept","return","retry","recover","split"].includes(op) ? state.items.find(row => row.id === selected) : null;
@@ -3647,6 +3680,7 @@ function openCommand(op) {
   pending = {op,item,token};
   const [title,description,label,reason] = operations[op];
   $("command").reset();
+  routineForm();
   text("dialogTitle",title);
   const ref = item ? "#"+item.id+" · "+item.title+" · 第 "+item.attempt+" 次执行\n" : "";
   const extra = op === "return" ? (item.checks ? "本次退回后等待你批准重试。" : "首次退回会自动修订并再次独验，可能使用账号额度。") : "";
@@ -3702,6 +3736,7 @@ const receipts = {
 };
 $("command").onsubmit = async event => {
   event.preventDefault();
+  checkFields();
   if (sending || !online || !pending || !$("command").reportValidity()) return;
   if (!stillCurrent(pending)) {
     notice("commandError","本机状态已变化。请取消后核对最新状态，再重新确认。");
@@ -3712,6 +3747,15 @@ $("command").onsubmit = async event => {
     op, id:item?.id || 0, attempt:item?.attempt || 0, run:item?.run || 0, request:crypto.randomUUID(),
     title:$("title").value.trim(), detail:$("detail").value.trim(), reason:$("reason").value.trim()
   };
+  if (op === "new" && $("routineMode").value) {
+    const mode = $("routineMode").value;
+    if (!["simple","complex"].includes(mode) || !$("routineConsent").checked || $("routineConsent").disabled ||
+        previewParts(body.detail).items.length) {
+      notice("commandError","请核对单一目标、日常分类和自动办理授权。");
+      return;
+    }
+    body.routine = mode;
+  }
   const priorIds = new Set(state.items.map(row => row.id));
   sending = true;
   clearTimeout(timer);
@@ -3746,7 +3790,7 @@ $("command").onsubmit = async event => {
       restarting = op === "restart";
       disconnected(stopped ? "服务正在停止。请从原启动入口重新启动，再点击重连。" : "等待本机服务重新启动。");
     }
-    result(receipts[op]);
+    result(body.routine ? "日常候选已登记。请按原单核对协调器授权、实际派发和回件。" : receipts[op]);
   } catch {
     $("modal").close();
     const next = op === "backup" ?
@@ -3758,7 +3802,8 @@ $("command").onsubmit = async event => {
   } finally {
     clearTimeout(timeout);
     sending = false;
-    text("confirm",operations[op][2]);
+    if (op === "new" && $("modal").open) routineForm();
+    else text("confirm",operations[op][2]);
     if (stopped || restarting || denied) { connection(); schedule(); }
     else {
       await readStatus();

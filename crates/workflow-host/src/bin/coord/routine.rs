@@ -3,6 +3,37 @@
 use super::*;
 use std::collections::BTreeSet;
 
+const GOAL: &str = "日常单按原件完成独验和签收";
+
+// Only the controller's own single-original Sprint may move into a transient
+// model wait. A matching name alone is insufficient to claim a batch.
+fn local_scope(p: &Value, id: u64, sprint: Option<&Value>, mapping: &Value) -> bool {
+    let unbound = mapping.get("sprint") == Some(&Value::Null)
+        && mapping["renew"] == false
+        && matches!(
+            mapping["line"].as_str(),
+            Some("unmapped" | "continuous" | "backlog")
+        );
+    let Some(row) = sprint else {
+        return unbound;
+    };
+    let (Some(owner), Some(zone)) = (p["owner"].as_str(), p["zone"].as_str()) else {
+        return false;
+    };
+    plan::goal_matches(row, owner, zone, GOAL)
+        && row["references"].as_array().is_some_and(Vec::is_empty)
+        && row["jobs"] == json!([id])
+        && row["initial"] == row["jobs"]
+        && row["id"].as_u64().is_some_and(|sid| sid > 0)
+        && match row["state"].as_str() {
+            Some("draft") => unbound && mapping["line"] != "continuous",
+            Some("frozen" | "active") => {
+                mapping["line"] == "member" && mapping["sprint"] == row["id"]
+            }
+            _ => false,
+        }
+}
+
 fn ids(p: &Value, field: &str) -> BTreeSet<u64> {
     p[field]
         .as_array()
@@ -94,7 +125,8 @@ pub fn derive(s: &Value, p: &mut Value, dir: &Path) -> Result<(), String> {
             .into_iter()
             .find(|level| j["origin"] == format!("KM-R1/{level}/{id}"));
         let label = format!("R1-{id}-{}", &fp[..10]);
-        let sprint = rows.iter().find(|row| row["name"] == label);
+        let mut named = rows.iter().filter(|row| row["name"] == label);
+        let sprint = named.next();
         if j["state"] == "done" && sprint.is_none_or(|row| row["state"] == "closed") {
             continue;
         }
@@ -130,14 +162,30 @@ pub fn derive(s: &Value, p: &mut Value, dir: &Path) -> Result<(), String> {
             }
             continue;
         };
-        local.retain(|x| *x != id);
-        p["jobs"].as_array_mut().unwrap().push(rule);
         let mapping = sp["mapping"]
             .as_array()
             .and_then(|m| m.iter().find(|v| v["job"] == id))
             .ok_or("mapping")?;
         let fresh = j["state"] == "queued" && j["run"] == 0 && j["attempt"] == 0;
-        let batch = json!({"name":label,"goal":"日常单按原件完成独验和签收","jobs":[id]});
+        // Recheck until the first decision, including the gap between drafting,
+        // starting and voting. Never write the observation or alter the Sprint.
+        if fresh
+            && j["phase"] == "work"
+            && j["task"] == 0
+            && predefined.is_none()
+            && named.next().is_none()
+            && local_scope(p, id, sprint, mapping)
+            && let Some(reason) = execution::new_model_wait(s, p, &rule)
+        {
+            p["observations"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"id":id,"group":id,"fingerprint":fp,"needs":reason}));
+            continue;
+        }
+        local.retain(|x| *x != id);
+        p["jobs"].as_array_mut().unwrap().push(rule);
+        let batch = json!({"name":label,"goal":GOAL,"jobs":[id]});
         if sprint.is_some_and(|row| row["state"] != "closed") {
             p["batches"].as_array_mut().unwrap().push(batch);
         } else if !has_live

@@ -186,6 +186,72 @@ def local_wait(p, binary):
     watch(p, binary, probe, prepare)
 
 
+def active_model_wait(p, binary):
+    model_wait(p, binary, active=True)
+
+
+def model_wait(p, binary, active=False):
+    from s4b_web import request
+
+    def prefer(value):
+        version = p.status()['team']['resource_center']['models']['version']
+        p.call('team', request(p, 'resource_center', 'model_layer', level='job', id=1,
+                               version=version, layer=dict(prefer=value), reason='fixture restriction'))
+
+    p.action('new', title='S7-B1', detail='S7-B1', routine='complex')
+    if active:
+        from s79_sprint import draft, step
+        digest = sha256(b'S7-B1\nS7-B1').hexdigest()
+        draft(p, [1], name=f'R1-1-{digest[:10]}', goal='日常单按原件完成独验和签收',
+              owner='pilot', zone='-05:00', target=True)
+        step(p, 'freeze')
+        step(p, 'start')
+        original, = p.status()['team']['sprint']['rows']
+        assert original['state'] == 'active' and original['jobs'] == [1]
+    prefer('deepseek')  # This explicit choice cannot satisfy a mandatory Astra role.
+    p.action('new', title='S7-A1', detail='S7-A1', routine='simple')
+    p.action('new', title='S7-A1', detail='S7-A1 independent', routine='simple')
+
+    def probe(until, d, args, log, guard):
+        def settled(s, count):
+            entries = s['team']['sprint']['rows']
+            return (len(entries) == count and all(r['state'] == 'closed' for r in entries)
+                    and not (d / 'pending').exists())
+
+        if active:
+            first = until(lambda s: all(j['state'] == 'done' for j in s['items'][1:])
+                          and not (d / 'pending').exists(), 'independent paid jobs during Sprint')
+            row, = first['team']['sprint']['rows']
+            assert all(row[k] == original[k] for k in
+                       ('id', 'version', 'owner', 'jobs', 'initial', 'state', 'pending'))
+            assert not any(1 in grant['groups'] for grant in first['team']['command_center']['permits'])
+        else:
+            first = until(lambda s: settled(s, 2), 'two separate eligible paid jobs')
+        assert [j['state'] for j in first['items']] == ['queued', 'done', 'done']
+        assert first['items'][0]['attempt'] == first['items'][0]['run'] == 0
+        assert native(first)['deepseek_used'] == 2 and len(calls(p)) == 4
+        assert first['team']['resource_center']['models']['layers']['job:1']['prefer'] == 'deepseek'
+        assert not any(a['group'] == 1 for a in first['team']['command_center']['answers'])
+        prefer('auto')  # Only the controller removes the contradictory local preference.
+        final = until(lambda s: settled(s, 1 if active else 3), 'original complex job after policy correction')
+        assert all(j['state'] == 'done' and j['attempt'] == 1 for j in final['items'])
+        assert native(final)['deepseek_used'] == 2 and len(calls(p)) == 7
+        assert [r['jobs'] for r in final['team']['sprint']['rows']] == ([[1]] if active else [[2], [3], [1]])
+        center = final['team']['command_center']
+        permits = [v for v in center['permits'] if v['op'] == 'activate']
+        assert [(p['groups'], p['models']['paid_calls']) for p in permits] == [
+            ([2], 1), ([3], 1), ([1], 0)]
+        assert center['audit']['ok']
+        starts = [r for r in center['audit']['operations'] if r['event'] == 'reserved']
+        astra = 'gpt-6.3-astra'
+        assert [(r['job'], r['phase'], r['facts']['selection']['model']) for r in starts] == [
+            (job, phase, 'deepseek-v4-pro' if job != 1 and phase == 'work' else astra)
+            for job in (2, 3, 1) for phase in ('work', 'check', 'review')]
+        print(f'PASS: incompatible job left untouched (active Sprint={active}), two separate paid first passes, '
+              'original complex job recovered with Astra')
+    watch(p, binary, probe)
+
+
 def proof_wait(p, binary):
     p.action('new', title='S7-B1', detail='not authorized')
     p.action('new', title='S7-A2', detail='S7-A2')
@@ -298,5 +364,5 @@ if __name__ == '__main__':
     exe, fixture, binary = [Path(f).resolve(strict=True) for f in sys.argv[1:4]]
     if not __debug__ or MARKER.encode() not in fixture.read_bytes() or exe == fixture:
         raise SystemExit('synthetic worker and assertions required')
-    for case in [supplement, exhausted, pending, proof_wait, local_wait, scenario]:
+    for case in [active_model_wait, model_wait, supplement, exhausted, pending, proof_wait, local_wait, scenario]:
         trial(exe, fixture, sha256(exe.read_bytes()).hexdigest(), lambda p: case(p, binary))

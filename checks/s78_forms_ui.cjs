@@ -66,6 +66,7 @@ async function submit(page, op, status = 200) {
   assert.equal(reply.status(), status);
   if (status === 200)
     await page.locator(team ? '#teamDialog' : '#modal').waitFor({state:'hidden'});
+  return data;
 }
 
 async function snapshot(page, inspect) {
@@ -110,7 +111,8 @@ async function create(page, inspect, first, parts) {
   assert(count.includes('预计 ' + unique.length + ' 项') && count.includes('合并'));
   await inspect(first - 1);
   await page.locator('#registrationOnly').waitFor();
-  await submit(page, 'new');
+  assert.equal(await page.locator('#routineMode').inputValue(), '');
+  assert.equal('routine' in await submit(page, 'new'), false);
   const total = first - 1 + unique.length;
   await page.locator('#workList button').nth(total - 1).waitFor();
   const state = await inspect(total);
@@ -145,6 +147,58 @@ async function transfer(page, inspect) {
   assert.deepEqual(repeat.team.command_center.turns, first.team.command_center.turns);
 }
 
+async function routine(page, inspect) {
+  const mode = page.locator('#routineMode'), consent = page.locator('#routineConsent');
+  const detail = page.locator('#detail'), terms = page.locator('#routineTerms');
+  const open = async () => {
+    await page.locator('#work [data-op="new"]').click();
+    assert.equal(await mode.inputValue(), '');
+    assert(await consent.isDisabled() && !await consent.isChecked());
+    await page.locator('#title').fill('单目标候选');
+    await detail.fill('只交付文本说明');
+  };
+  await open();
+  await mode.selectOption('simple');
+  assert.match(await terms.innerText(), /DeepSeek V4 Pro.*付费.*Codex Sol/);
+  assert(await consent.evaluate(el => el.required));
+  await page.locator('#confirm').click();
+  assert(await page.locator('#modal').isVisible());
+  await consent.check();
+  await mode.selectOption('complex');
+  assert(!await consent.isChecked());
+  assert.match(await terms.innerText(), /Codex Astra.*不申请 DeepSeek/);
+  await consent.check();
+  await detail.fill('仅一项\n- 子项');
+  assert(!await consent.isChecked());
+  assert.match(await detail.evaluate(el => el.validationMessage), /单目标/);
+  await consent.check();
+  await page.locator('#confirm').click();
+  assert(await page.locator('#modal').isVisible());
+  await inspect(8);
+  await detail.fill('仅一项');
+  await consent.check();
+  await page.locator('#title').fill('更新标题');
+  assert(!await consent.isChecked());
+  await consent.check();
+  await page.locator('#cancel').click();
+  for (const [i, level] of ['simple','complex',''].entries()) {
+    await open();
+    await mode.selectOption(level || 'simple');
+    await consent.check();
+    if (!level) {
+      await mode.selectOption('');
+      assert(await consent.isDisabled() && !await consent.isChecked());
+      await page.locator('#registrationOnly').waitFor();
+    }
+    const body = await submit(page, 'new');
+    assert.equal(body.routine, level || undefined);
+    const s = await inspect(9+i);
+    const j = s.items.at(-1);
+    assert.equal(j.origin, level ? 'KM-R1/'+level+'/'+j.id : 'Web · 目标 '+j.id);
+    assert.deepEqual(s.team.command_center.answers, []);
+  }
+}
+
 async function pause(page, other, inspect) {
   await page.locator('#commandTab').click();
   await page.locator('#commandQuery').fill('#1');
@@ -162,7 +216,7 @@ async function pause(page, other, inspect) {
   await page.locator('#team-text').fill('现在进展如何？');
   await submit(page, 'ask');
   await page.locator('#commandTurns [data-command-turn]').nth(1).waitFor();
-  const after = await inspect(8);
+  const after = await inspect(11);
   assert.equal(after.paused, true);
   assert.deepEqual(after.team.command_center.turns.map(t => [t.kind,t.job,t.linked]),
     [['task',1,3],['ask',1,null]]);
@@ -227,6 +281,7 @@ async function main() {
     await create(page, inspect, 1, ['A','A','B']);
     await transfer(page, inspect);
     await create(page, inspect, 4, ['A','A','B','C','D','E']);
+    await routine(page, inspect);
     await pause(page, await client(browser, origin, call, faults), inspect);
     assert.deepEqual(faults, []);
   } finally {
@@ -250,7 +305,7 @@ async function main() {
       }
     }
   }
-  console.log('S78d forms passed. Snapshot cancel/import 40, 2 + 5 jobs, duplicate #3, paused draft and query, zero dispatches.');
+  console.log('S78d forms passed. Snapshot, 11 jobs, explicit routine consent, duplicate #3, paused draft and query, zero dispatches.');
 }
 
 main().catch(error => {
