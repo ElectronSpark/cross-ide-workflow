@@ -3,7 +3,15 @@
 use super::*;
 
 const FILE: &str = "checks/batch_git.py";
-pub(super) const SUFFIX: &str = "-WATCH-CONTENT";
+const CONTENT: &str = "-WATCH-CONTENT";
+const HEARTBEAT: &str = "-WATCH-HEARTBEAT";
+const SILENT: &str = "4da9be02fbdd9d5edbdfa223692c24ae084833e8becbc9387edb3034b43a8705";
+
+pub(super) fn suffix(k: &str) -> Option<&'static str> {
+    [CONTENT, HEARTBEAT]
+        .into_iter()
+        .find(|suffix| k.ends_with(suffix))
+}
 // Template 1's field reproduction covers these exact bytes. A change
 // outside watch can also alter its behavior, even if the loop still matches.
 const REPRODUCED: &str = "246dc107f527911af8b1f1669baddc5a4d298b292217642db78cc9642a89a303";
@@ -17,16 +25,20 @@ fn clause<'a>(text: &'a str, terms: &[&str]) -> Option<&'a str> {
 // together. Without all three, the same stat projection is insufficient to
 // infer a dropped event. The witness is a counterexample to the projection,
 // not a claim that the listener ran or that an external receipt is missing.
-fn replay(source: &str) -> Option<Value> {
+fn loop_digest(source: &str) -> Option<String> {
     let mut sections = source.split("\ndef watch(args):");
     sections.next()?;
     let body = sections.next()?.split_once("\ndef main(")?.0;
     // This version of the projection has been reproduced only for this
     // complete loop. Extra guards or resets invalidate the witness.
-    if sections.next().is_some()
-        || sha(body.replace("\r\n", "\n").trim())
-            != "73202ad3d3c6824999b808fe04fcfc4910be846ef6bef88e76d637e3e7a392d2"
-    {
+    sections
+        .next()
+        .is_none()
+        .then(|| sha(body.replace("\r\n", "\n").trim()))
+}
+
+fn replay(source: &str) -> Option<Value> {
+    if loop_digest(source)? != "73202ad3d3c6824999b808fe04fcfc4910be846ef6bef88e76d637e3e7a392d2" {
         return None;
     }
     let first = r#"{"id":0}"#;
@@ -47,11 +59,27 @@ fn replay(source: &str) -> Option<Value> {
     )
 }
 
-pub(super) fn overlaps(job: &Value) -> bool {
+fn mentions_listener(text: &str) -> bool {
+    let path = text.replace('\\', "/").to_ascii_lowercase();
+    let name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    path.match_indices(FILE).any(|(i, _)| {
+        !path[..i].ends_with(name) && !path[i + FILE.len()..].starts_with(|c| name(c) || c == '/')
+    })
+}
+
+pub(super) fn overlaps(job: &Value, marker: &str) -> bool {
     let title = job["title"].as_str().unwrap_or_default();
     let text = job["detail"].as_str().unwrap_or_default();
-    key(job).is_some_and(|k| k.ends_with(SUFFIX)) || {
+    key(job).is_some_and(|k| k.ends_with(marker)) || {
         let t = format!("{title}\n{text}").to_ascii_lowercase();
+        if marker == HEARTBEAT {
+            return t.contains("--heartbeat")
+                || (["心跳", "heartbeat"].iter().any(|term| t.contains(term))
+                    && (mentions_listener(&t)
+                        || ["watch", "监听", "收件", "空目录", "扫描"]
+                            .iter()
+                            .any(|term| t.contains(term))));
+        }
         [
             "同元数据",
             "等元数据",
@@ -76,10 +104,10 @@ pub(super) fn overlaps(job: &Value) -> bool {
 }
 
 fn bind(s: &Value, p: &Value, id: u64, j: &Value, row: &mut Value, c: Value) {
-    if !contract(&c, id, j)
-        || !c["detail"].as_str().is_some_and(|d| d.contains(FILE))
-        || !key(&c).is_some_and(|k| k.ends_with(SUFFIX))
-    {
+    let Some(marker) = key(&c).and_then(suffix) else {
+        return;
+    };
+    if !contract(&c, id, j) || !c["detail"].as_str().is_some_and(|d| d.contains(FILE)) {
         return;
     }
     row["key"] = c["key"].clone();
@@ -87,12 +115,22 @@ fn bind(s: &Value, p: &Value, id: u64, j: &Value, row: &mut Value, c: Value) {
     let c = &row["child"];
     let mut matches = rows(&s["items"])
         .iter()
-        .filter(|x| x["id"] != id && (same(c, x) || overlaps(x)));
+        .filter(|x| x["id"] != id && (same(c, x) || overlaps(x, marker)));
     let prior = matches.next();
     let conflict = matches.next().is_some()
+        || rows(&s["items"]).iter().any(|x| {
+            x["id"] != id
+                && x["state"] != "done"
+                && !same(c, x)
+                && !overlaps(x, marker)
+                && (key(x).and_then(suffix).is_some()
+                    || ["title", "detail"]
+                        .iter()
+                        .any(|field| x[*field].as_str().is_some_and(mentions_listener)))
+        })
         || rows(&p["supply"]["rules"]).iter().any(|other| {
             let child = &other["child"];
-            same(c, child) || overlaps(child)
+            same(c, child) || overlaps(child, marker)
         })
         || (prior.is_none()
             && rows(&s["team"]["command_center"]["turns"])
@@ -218,6 +256,29 @@ fn stages(s: &Value, proofs: &Value) -> Value {
         "scope":"仅本规则已核回件。较晚制作按所列操作号排序，不能证明首次接续或因果关系。"})
 }
 
+// A successor needs the original task link and a fresh, pinned final
+// review receipt. A title, a prior grant or a done flag alone cannot qualify.
+fn completed_replay(s: &Value, base: &Value, id: u64) -> bool {
+    let target = format!("KM-SUP-{id}{CONTENT}");
+    let mut matches = rows(&s["items"])
+        .iter()
+        .filter(|j| key(j) == Some(target.as_str()));
+    let Some(j) = matches.next() else {
+        return false;
+    };
+    matches.next().is_none()
+        && linked(s, id, j).is_some()
+        && j["state"] == "done"
+        && j["plan"]["cancelled"] == false
+        && rows(&base["evidence"]).iter().any(|e| {
+            e["verified"] == true
+                && e["type"] == "review_receipt"
+                && e["job"] == j["id"]
+                && e["run"] == j["run"]
+                && (e["scope"] == "real" || s["mode"] == "pilot")
+        })
+}
+
 pub(super) fn inspect(s: &Value, p: &Value, base: &Value) -> Vec<Value> {
     let config = &p["supply"]["discovery"];
     if config["version"] != 1 || config["enabled"] != true || !enabled(p) {
@@ -228,11 +289,10 @@ pub(super) fn inspect(s: &Value, p: &Value, base: &Value) -> Vec<Value> {
     };
     // Keep task-event ancestry visible on drift or after a fix. History
     // alone never qualifies a child to execute under today's evidence.
-    let target = format!("KM-SUP-{id}{SUFFIX}");
     let history: Vec<_> = rows(&s["items"])
         .iter()
-        .filter(|x| key(x) == Some(target.as_str()) && linked(s, id, x).is_some())
-        .map(|x| json!({"key":target,"job":x["id"],"state":x["state"],"run":x["run"]}))
+        .filter(|x| key(x).and_then(suffix).is_some() && linked(s, id, x).is_some())
+        .map(|x| json!({"key":key(x),"job":x["id"],"state":x["state"],"run":x["run"]}))
         .collect();
     let mut row = json!({"job":id,"state":"observe","feature":"acceptance","history":history,"progress":stages(s,&base["evidence"]),
         "evidence":base["evidence"],"gap":"未发现可独立复现的本地反例，保留原单待核。"});
@@ -326,32 +386,50 @@ pub(super) fn inspect(s: &Value, p: &Value, base: &Value) -> Vec<Value> {
         && (s["mode"] == "pilot" || (s["mode"] == "selfhost" && digest == REPRODUCED))
         && let Some(witness) = replay(&source)
     {
-        let mut finding = json!({"job":id,"feature":"metadata_replay","state":"proposal","evidence":[proof],
+        let finding = json!({"job":id,"feature":"metadata_replay","state":"proposal","evidence":[proof],
         "requirement":"重启、重复投递和环境中断时不漏件、不重派","witness":witness,
         "gap":"永久失败清单原地等长更正且保留修改时间时，旧四元组仍命中无限等待，窗口内不再处理。"});
-        finding["authorized"] = json!(false);
-        if let Some(child) = context::child(id, "metadata_replay", FILE, &digest, &source) {
-            bind(s, p, id, j, &mut finding, child);
-            let grant = json!({"job":id,"feature":"metadata_replay","fingerprint":r["fingerprint"],
-                "sha256":digest,"template":1});
-            let authorized = unique(&config["grants"], "job", id) == Some(&grant);
-            finding["authorized"] = json!(authorized);
-            if !authorized && matches!(finding["state"].as_str(), Some("ready" | "existing")) {
-                finding["state"] = json!("proposal");
-            }
-        }
         report.push(finding);
     }
     if clause(detail, &["回执", "心跳", "环境告警"]).is_some()
         && source.contains("        for path in sorted(args.input.glob('*.json')):")
-        && source.contains(
-            "                    print('blocked', json.dumps(path.name), reason, flush=True)",
-        )
+        && !source.contains("heartbeat")
     {
         report.push(
             json!({"job":id,"feature":"idle_heartbeat","state":"proposal","evidence":[proof],
             "gap":"需另核空目录扫描时的心跳来源，阻塞告警与最近回执均不能证明监听器在线。"}),
         );
+    }
+    for finding in report.iter_mut().skip(1) {
+        finding["authorized"] = json!(false);
+        let (feature, template) = match finding["feature"].as_str() {
+            Some("metadata_replay") => ("metadata_replay", 1),
+            Some("idle_heartbeat")
+                if (s["mode"] == "pilot" || (s["mode"] == "selfhost" && digest == SILENT))
+                    && loop_digest(&source).as_deref()
+                        == Some(
+                            "ad709e2cd273dc58fa7755d93812d7a5d5fe58e44df1c6f2c79e9d0b3ea3768c",
+                        )
+                    && completed_replay(s, base, id) =>
+            {
+                finding["witness"] = json!({"method":"static_projection","seconds":4,"empty_scans":4,"predicted_stdout":"","expected_heartbeat_scans":[1]});
+                finding["gap"] =
+                    json!("空目录扫描没有在线信号，仅为 watch 增加默认关闭的 --heartbeat。");
+                ("idle_heartbeat", 2)
+            }
+            _ => continue,
+        };
+        let Some(child) = context::child(id, feature, FILE, &digest, &source) else {
+            continue;
+        };
+        let grant = json!({"job":id,"feature":feature,"fingerprint":r["fingerprint"],
+                "sha256":digest,"template":template});
+        bind(s, p, id, j, finding, child);
+        let authorized = unique(&config["grants"], "job", id) == Some(&grant);
+        finding["authorized"] = json!(authorized);
+        if !authorized && matches!(finding["state"].as_str(), Some("ready" | "existing")) {
+            finding["state"] = json!("proposal");
+        }
     }
     report
 }

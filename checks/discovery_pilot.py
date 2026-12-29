@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from supply_pilot import MARKER, calls, digest, fingerprint, native, quiet, receipt, trial, watch, write
@@ -54,6 +55,106 @@ def watch(args):
 def main():
     pass
 """
+
+# Frozen, inert listener and CLI from 4da9be02. Never import this text.
+HISTORICAL = rb"""# PRIVATE_SOURCE_CANARY
+import time
+
+def watch(args):
+    require(0 < args.seconds <= 86400 and args.input.is_dir() and args.out.resolve() != args.input.resolve(),
+            'separate trusted inbox and bounded window required')
+    end = time.monotonic() + args.seconds
+    states = {}
+    permanent_digests = {}
+    while time.monotonic() < end:
+        for path in sorted(args.input.glob('*.json')):
+            if time.monotonic() >= end:
+                break
+            stamp = None
+            digest = None
+            prior = states.get(path)
+            try:
+                info = path.lstat()
+                stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+                if prior is not None and stamp == prior[0]:
+                    previous_digest = permanent_digests.get(path)
+                    if (prior[1] == 'blocked' and prior[3] == float('inf')
+                            and previous_digest is not None):
+                        try:
+                            digest = sha(read_regular(path, 65535))
+                        except (OSError, ValueError):
+                            continue
+                        if digest == previous_digest:
+                            continue
+                        prior = None
+                    elif time.monotonic() < prior[3]:
+                        continue
+                physical(path, stat.S_ISREG)
+                if digest is None:
+                    digest = sha(read_regular(path, 65535))
+                if time.monotonic() >= end:
+                    return True
+                excluded = process(args, path, deadline=end)['report']['excluded']
+                permanent_digests.pop(path, None)
+                states[path] = (stamp, 'held' if excluded else 'done', 0, float('inf'))
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError,
+                    subprocess.SubprocessError, http.client.HTTPException) as exc:
+                same = prior is not None and stamp == prior[0] and prior[1] == 'blocked'
+                attempt = prior[2] + 1 if same else 1
+                retry = isinstance(exc, (Retryable, OSError, subprocess.TimeoutExpired, http.client.HTTPException)) \
+                    and not isinstance(exc, PermissionError)
+                if not same:
+                    reason = str(exc) if isinstance(exc, (ValueError, RuntimeError)) else type(exc).__name__
+                    print('blocked', json.dumps(path.name), reason, flush=True)
+                next_at = time.monotonic() + min(30, 2**min(attempt - 1, 5)) if retry else float('inf')
+                states[path] = (stamp, 'blocked', attempt, next_at)
+                if next_at == float('inf') and digest is not None and not isinstance(exc, PermissionError):
+                    permanent_digests[path] = digest
+                else:
+                    permanent_digests.pop(path, None)
+        time.sleep(min(1, max(0, end - time.monotonic())))
+    return any(value[1] != 'done' for value in states.values())
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    sub=parser.add_subparsers(dest='op',required=True)
+    branch=sub.add_parser('branches')
+    branch.add_argument('source',type=Path)
+    branch.add_argument('destination',type=Path)
+    branch.add_argument('base')
+    branch.add_argument('jobs',nargs='+',type=int)
+    for op in ('revise', 'inspect-revision'):
+        repair=sub.add_parser(op)
+        repair.add_argument('repo',type=Path)
+        repair.add_argument('report',type=Path)
+        repair.add_argument('pr',type=int)
+        repair.add_argument('destination',type=Path)
+    for op in ['run','watch']:
+        run=sub.add_parser(op)
+        for name in ['repo','engine','checker','input','out']:
+            run.add_argument('--'+name,required=True,type=Path)
+        run.add_argument('--pin',required=True)
+        run.add_argument('--timeout',type=int,default=1200)
+        run.add_argument('--office',type=Path)
+        run.add_argument('--project',type=Path)
+        if op=='watch':
+            run.add_argument('--seconds',type=int,required=True)
+    args=parser.parse_args()
+"""
+BEATING = HISTORICAL.replace(
+    b'    states = {}', b'    states = {}\n    seq, due = 0, time.monotonic()'
+).replace(
+    b'        time.sleep(min(1, max(0, end - time.monotonic())))',
+    b"""        seq += 1
+        now = time.monotonic()
+        if args.heartbeat and due <= now < end:
+            print('heartbeat', int(time.time()), seq, flush=True)
+            due = now + 30
+        time.sleep(min(1, max(0, end - time.monotonic())))"""
+).replace(
+    b'    args=parser.parse_args()',
+    b"            run.add_argument('--heartbeat',action='store_true')\n    args=parser.parse_args()")
 FILE = 'checks/batch_git.py'
 # Inert post-fix shape, with the old stat guard and a content check before
 # skipping a permanent failure. Only watch_replay exercises live Python.
@@ -171,8 +272,119 @@ def run_case(p, binary):
         until(lambda s: record.exists() and not pending.exists(), 'recover original task receipt')
         quiet(p, final, 2)
         print('PASS: discovery, external dependency, scoped prompt, single registration and recovery')
+        p.action('accept', id=3, attempt=job['attempt'], run=job['run'])
+
+        def closed(state):
+            rows = state['team']['sprint']['rows']
+            return (len(rows) == 1 and rows[0]['state'] == 'closed'
+                    and any(json.loads(f.read_bytes())['op'] == 'close'
+                            for f in directory.glob('action-*.json'))
+                    and not pending.exists())
+
+        settled = until(closed, 'close replay task before evaluating the next clause')
+        (directory / 'STOP').touch()
+        guard.wait(15)
+        heartbeat(p, path, directory, args, settled)
 
     watch(p, binary, probe, prepare)
+
+
+def heartbeat(p, path, directory, args, settled):
+    replay = settled['items'][2]
+    assert replay['state'] == 'done'
+    policy = json.loads(Path(args[-2]).read_bytes())
+    supply = policy['supply']
+    rule = supply['rules'][0]
+    ref = dict(job=3, scope='isolated', fingerprint=fingerprint(replay), run=replay['run'])
+    approved = dict(grant(rule), feature='idle_heartbeat', template=2, sha256=digest(HISTORICAL))
+    archives = set(directory.glob('action-*.json'))
+    stop = directory / 'STOP'
+
+    def revision(name, grants, source=HISTORICAL, previous=ref):
+        path.write_bytes(source)
+        for r in supply['rules']:
+            r['evidence'] = [dict(file=FILE, scope='isolated', sha256=digest(source))]
+        if previous:
+            rule['evidence'].append(previous)
+        supply['discovery']['grants'] = grants
+        file = directory / f'heartbeat-{name}.json'
+        return [*args[:-2], file, write(file, policy)]
+
+    def withheld(cmd):
+        report = inspect(cmd)
+        assert report['ready'] == 0
+        subprocess.run([*cmd, 'once'], check=True, capture_output=True, timeout=12)
+        assert p.status()['revision'] == settled['revision'] and len(calls(p)) == 2
+        assert set(directory.glob('action-*.json')) == archives
+        return report
+
+    stop.unlink()
+    for name, grants in (
+        ('none', []), ('replay', [grant(rule)]),
+        ('old-template', [dict(approved, template=1)]),
+        ('other-feature', [dict(approved, feature='metadata_replay')]),
+        ('other-parent', [dict(approved, job=2)]),
+        ('old-digest', [dict(approved, sha256=digest(LEGACY))]),
+        ('duplicate', [approved, approved]),
+    ):
+        report = withheld(revision(name, grants))
+        row, = [r for r in report['discovery'] if r['feature'] == 'idle_heartbeat']
+        assert row['state'] == 'proposal' and not row.get('authorized'), name
+    withheld(revision('no-review', [approved], previous=None))
+    withheld(revision('wrong-review', [approved], previous=dict(ref, run=ref['run'] + 1)))
+    fixed = withheld(revision('fixed', [dict(approved, sha256=digest(BEATING))], BEATING))
+    assert all(r['feature'] != 'idle_heartbeat' for r in fixed['discovery'])
+    cmd = revision('approved', [approved])
+    ready = inspect(cmd)
+    assert ready['ready'] == 1
+    row, = [r for r in ready['discovery'] if r['state'] == 'ready']
+    assert row['key'] == 'KM-SUP-1-WATCH-HEARTBEAT' and row['authorized'] is True
+    child = row['child']
+    assert child['detail'].splitlines()[0] == child['title']
+    with (directory / 'heartbeat.log').open('wb') as log:
+        worker = subprocess.Popen([*cmd, 'supervise'], stdout=log, stderr=log)
+        try:
+            end = time.monotonic() + 65
+            while time.monotonic() < end:
+                state = p.status()
+                assert worker.poll() is None and len(state['items']) <= 4 and not state['issue']
+                item = state['items'][-1]
+                assert item['state'] not in ('blocked', 'uncertain', 'returned')
+                if item['state'] == 'acceptance' and not (directory / 'pending').exists():
+                    break
+                time.sleep(.25)
+            else:
+                raise TimeoutError('heartbeat independent review')
+            quiet(p, state, 4)
+        finally:
+            stop.touch()
+            worker.wait(30)
+    assert item['id'] == item['group'] == 4 and item['attempt'] == 1
+    assert item['review'].startswith('PASS\n') and item['candidate'] == 'candidate-S7-A1'
+    assert all(item[k] == child[k] for k in ('title', 'detail'))
+    assert state['items'][2]['run'] == replay['run'] and state['items'][2]['state'] == 'done'
+    audit = state['team']['command_center']['audit']
+    assert audit['ok'] and native(state)['deepseek_used'] == 2
+    starts = [r for r in audit['operations'] if r['job'] == 4 and r['event'] == 'reserved']
+    assert [(r['phase'], r['facts']['selection']['model']) for r in starts] == [
+        ('work', 'deepseek-v4-pro'), ('check', 'gpt-6.3-astra'), ('review', 'gpt-6.3-astra')]
+    for start in starts:
+        raw = (p.path / 'runs' / str(start['run']) / 'input.json').read_bytes()
+        assert digest(raw) == start['facts']['input_sha256']
+        assert all(marker not in raw for marker in (
+            b'PRIVATE_PARENT_CANARY', b'PRIVATE_SOURCE_CANARY', b'KM-SUP-1-WATCH-CONTENT',
+            b'permanent_digests', digest(LEGACY).encode()))
+        if start['phase'] == 'work':
+            prompt = json.loads(raw)['prompt']
+            for text in (item['title'], FILE, digest(HISTORICAL), '--heartbeat',
+                         'time.monotonic()', 'int(time.time())', 'flush=True',
+                         '0/30/60', '1/31/61', 'blocked'):
+                assert text in prompt, text
+    receipt(p, directory, state, dict(id=1, child=child), item)
+    final = inspect(cmd)
+    assert final['ready'] == 0 and any(
+        r.get('existing') == 4 and r['feature'] == 'idle_heartbeat' for r in final['discovery'])
+    print('PASS: replay accepted, heartbeat grant isolated, repaired source suppressed, scoped inputs')
 
 
 def guards(p, binary, register=False):

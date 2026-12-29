@@ -110,6 +110,113 @@ fn replay_cases() -> String {
     cases
 }
 
+// V2 uses only fixed text and literal, reviewed insert locations. Never
+// interpolate a source line, a parent requirement or a runtime value here.
+struct InsertionBrief {
+    suffix: &'static str,
+    name: &'static str,
+    anchors: &'static [&'static [&'static str]],
+    instructions: &'static str,
+    acceptance: &'static str,
+}
+
+impl InsertionBrief {
+    fn render(&self, id: u64, file: &str, digest: &str, source: &str) -> Option<Value> {
+        // Require each block exactly once, in order, including indentation.
+        let lines: Vec<_> = source.lines().collect();
+        let mut end = 0;
+        for &block in self.anchors {
+            let mut matches = lines
+                .windows(block.len())
+                .enumerate()
+                .filter(|(_, w)| *w == block);
+            let (at, _) = matches.next()?;
+            if at < end || matches.next().is_some() {
+                return None;
+            }
+            end = at + block.len();
+        }
+        let key = format!("KM-SUP-{id}-{}", self.suffix);
+        let title = format!("[{key}] {}", self.name);
+        let detail = format!(
+            "{title}\n答复首行逐字照抄上行（含方括号和键），无前缀或围栏。先推演分支可达性，再按锚点给仅插入的代码和缩进，末尾简述验收预期。禁工具，勿编造上下文、行号或实测。\n\
+             #{id} {file} {digest}\n{}\n验收 {}",
+            self.instructions, self.acceptance
+        );
+        (key.len() <= 48 && title.chars().count() <= 120 && detail.chars().count() <= 1000).then(
+            || {
+                json!({"key":key,"title":title,"detail":detail,"authority":"routine-v1",
+                            "independent":true,"enabled":true})
+            },
+        )
+    }
+}
+
+const HEARTBEAT: InsertionBrief = InsertionBrief {
+    suffix: "WATCH-HEARTBEAT",
+    name: "监听窗口可选心跳与回执分列",
+    anchors: &[
+        &["import time"],
+        &[WATCH],
+        &[
+            "    end = time.monotonic() + args.seconds",
+            "    states = {}",
+            "    permanent_digests = {}",
+            "    while time.monotonic() < end:",
+            "        for path in sorted(args.input.glob('*.json')):",
+            "            if time.monotonic() >= end:",
+            "                break",
+        ],
+        &[
+            "                if time.monotonic() >= end:",
+            "                    return True",
+            "                excluded = process(args, path, deadline=end)['report']['excluded']",
+        ],
+        &[
+            "                    permanent_digests.pop(path, None)",
+            "        time.sleep(min(1, max(0, end - time.monotonic())))",
+            "    return any(value[1] != 'done' for value in states.values())",
+        ],
+        &[
+            "def main():",
+            "    parser=argparse.ArgumentParser(description=__doc__)",
+            "    sub=parser.add_subparsers(dest='op',required=True)",
+            "    branch=sub.add_parser('branches')",
+            "    branch.add_argument('source',type=Path)",
+            "    branch.add_argument('destination',type=Path)",
+            "    branch.add_argument('base')",
+            "    branch.add_argument('jobs',nargs='+',type=int)",
+            "    for op in ('revise', 'inspect-revision'):",
+            "        repair=sub.add_parser(op)",
+            "        repair.add_argument('repo',type=Path)",
+            "        repair.add_argument('report',type=Path)",
+            "        repair.add_argument('pr',type=int)",
+            "        repair.add_argument('destination',type=Path)",
+            "    for op in ['run','watch']:",
+            "        run=sub.add_parser(op)",
+            "        for name in ['repo','engine','checker','input','out']:",
+            "            run.add_argument('--'+name,required=True,type=Path)",
+            "        run.add_argument('--pin',required=True)",
+            "        run.add_argument('--timeout',type=int,default=1200)",
+            "        run.add_argument('--office',type=Path)",
+            "        run.add_argument('--project',type=Path)",
+            "        if op=='watch':",
+            "            run.add_argument('--seconds',type=int,required=True)",
+            "    args=parser.parse_args()",
+        ],
+    ],
+    instructions: "只用已有 import time 和内置函数，禁新导入、后台、联网、文件写入和Web。
+① main 共用解析循环中紧随下方末行同级加 run.add_argument('--heartbeat',action='store_true')，run 子命令须拒绝。
+        if op=='watch':
+            run.add_argument('--seconds',type=int,required=True)
+② def watch(args): 在下行前4空格初始化局部开关 getattr(args,'heartbeat',False)、seq=0和上次发送单调时间None。
+    while time.monotonic() < end:
+③ while 内、文件 for 循环外，在下行前8空格插入。空轮也须可达。保留所有提前退出、blocked、指纹、退避、回执、返回和休眠。
+        time.sleep(min(1, max(0, end - time.monotonic())))
+仅开启时，每轮扫描完成（含空轮）seq加一。取当前单调钟，严格小于end且（首次或距上次≥30秒）才输出一行并记录本次单调时间，长停顿不追发。只准 print('heartbeat', int(time.time()), seq, flush=True)，无路径或错误。",
+    acceptance: "python -I -B -X utf8 checks/watch_heartbeat.py。默认或缺属性无心跳。空目录逐秒扫65秒，仅0/30/60秒发，序号1/31/61。另测128秒，0跳97秒再逐秒扫，仅0/97/127秒发第1/2/32轮，截止不补发。",
+};
+
 pub(super) fn child(
     id: u64,
     feature: &str,
@@ -117,6 +224,16 @@ pub(super) fn child(
     digest: &str,
     source: &str,
 ) -> Option<Value> {
+    if feature == "idle_heartbeat" {
+        if id == 0
+            || file != "checks/batch_git.py"
+            || sha(source) != digest
+            || source.contains("heartbeat")
+        {
+            return None;
+        }
+        return HEARTBEAT.render(id, file, digest, source);
+    }
     if id == 0
         || feature != "metadata_replay"
         || file != "checks/batch_git.py"
@@ -144,6 +261,51 @@ mod tests {
     use super::*;
     const FILE: &str = "checks/batch_git.py";
     const FEATURE: &str = "metadata_replay";
+
+    #[test]
+    fn v2_binds_copyable_title_anchors_and_timing_without_forwarding_source() {
+        let source = HEARTBEAT
+            .anchors
+            .iter()
+            .map(|block| block.join("\r\n"))
+            .collect::<Vec<_>>()
+            .join("\r\n# PRIVATE_MARKER\r\n");
+        let make = |s: &str| child(u64::MAX, "idle_heartbeat", FILE, &sha(s), s);
+        let task = make(&source).unwrap();
+        let detail = task["detail"].as_str().unwrap();
+        assert_eq!(detail.lines().next(), task["title"].as_str());
+        assert!(detail.starts_with("[KM-SUP-18446744073709551615-WATCH-HEARTBEAT] "));
+        assert!(!detail.contains("PRIVATE_MARKER") && !detail.contains('\r'));
+        assert!(detail.contains(&sha(&source)));
+        for field in [
+            "--heartbeat",
+            "getattr(args,'heartbeat',False)",
+            "print('heartbeat', int(time.time()), seq, flush=True)",
+            "0/30/60",
+            "1/31/61",
+            "0/97/127",
+            "1/2/32",
+            "blocked",
+            "python -I -B -X utf8 checks/watch_heartbeat.py",
+        ] {
+            assert!(detail.contains(field), "{field}");
+        }
+        for anchor in detail.lines().filter(|line| line.starts_with(' ')) {
+            assert!(source.lines().any(|line| line == anchor));
+        }
+        for block in HEARTBEAT.anchors {
+            for &line in *block {
+                assert!(
+                    make(&source.replace(line, "PRIVATE_MARKER")).is_none(),
+                    "{line}"
+                );
+            }
+        }
+        assert!(make(&format!("{source}\n{WATCH}")).is_none());
+        assert!(make(&format!("{source}\n# --heartbeat")).is_none());
+        assert!(child(104, "idle_heartbeat", FILE, "", &source).is_none());
+        assert!(child(104, FEATURE, FILE, &sha(&source), &source).is_none());
+    }
 
     fn fixture() -> String {
         let body = LOOP

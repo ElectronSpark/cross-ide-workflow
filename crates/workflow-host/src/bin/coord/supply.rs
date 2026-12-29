@@ -349,7 +349,7 @@ fn classify(s: &Value, p: &Value, id: u64) -> Value {
         "references_matched"
     } else if r["kind"] != "implementation"
         // A manual supply rule must not bypass discovery's per-template grant.
-        || key(c).is_some_and(|k| k.ends_with(discovery::SUFFIX))
+        || key(c).and_then(discovery::suffix).is_some()
         || !enabled(p)
         || !contract(c, id, j)
         || !rows(&r["evidence"]).iter().any(|e| {
@@ -363,10 +363,11 @@ fn classify(s: &Value, p: &Value, id: u64) -> Value {
     } else if r.get("protected").is_some_and(|v| v != false) || !available(s, p, id, j) {
         "parent_wait"
     } else if (previous.is_none()
-        && discovery::overlaps(c)
-        && rows(&s["items"])
-            .iter()
-            .any(|x| key(x).is_some_and(|k| k.ends_with(discovery::SUFFIX))))
+        && rows(&s["items"]).iter().any(|x| {
+            key(x)
+                .and_then(discovery::suffix)
+                .is_some_and(|suffix| discovery::overlaps(c, suffix))
+        }))
         || (previous.is_none()
             && rows(&s["team"]["command_center"]["turns"])
                 .iter()
@@ -438,10 +439,10 @@ pub(super) fn allows(s: &Value, p: &Value, j: &Value) -> bool {
     {
         return false;
     }
-    if k.ends_with(discovery::SUFFIX) {
+    if let Some(suffix) = discovery::suffix(k) {
         let Some(parent) = k
             .strip_prefix("KM-SUP-")
-            .and_then(|s| s.strip_suffix(discovery::SUFFIX))
+            .and_then(|s| s.strip_suffix(suffix))
             .and_then(|n| n.parse::<u64>().ok())
         else {
             return false;
@@ -495,18 +496,13 @@ pub(super) fn inspect(s: &Value, p: &Value, dir: &Path, coverage: &Value) -> Res
             row["state"] = json!("registration_rejected");
         }
     }
-    // Template 1 describes one repository-wide counterexample. If more
+    // Both findings touch the same listener. If more
     // than one parent could register it, policy order cannot choose one.
-    if findings
-        .iter()
-        .filter(|r| r["state"] == "ready" && r["feature"] == "metadata_replay")
-        .count()
-        > 1
-    {
+    if findings.iter().filter(|r| r["state"] == "ready").count() > 1 {
         for row in &mut findings {
-            if row["state"] == "ready" && row["feature"] == "metadata_replay" {
+            if row["state"] == "ready" {
                 row["state"] = json!("conflict");
-                row["gap"] = json!("同一反例匹配多张原单，请核对唯一来源。");
+                row["gap"] = json!("多个目标要修改同一监听器，请核对唯一来源。");
             }
         }
     }
@@ -683,35 +679,114 @@ mod tests {
         assert!(!allows(&s, &p, &child));
     }
 
+    fn heartbeat_case() -> (TempDir, Value, Value, Value) {
+        let (d, mut s, mut p, cov) = discovery_case();
+        let action = next(&s, &p, d.path(), &cov).unwrap().unwrap();
+        let title = &action["body"]["title"];
+        let detail = &action["body"]["text"];
+        s["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":3,"group":3,"origin":"Web · 目标 3",
+            "split":false,"plan":{"held":false,"cancelled":false},"state":"done","run":8,
+            "title":title,"detail":detail}));
+        let center = &mut s["team"]["command_center"];
+        center["turns"] =
+            json!([{"id":1,"kind":"task","job":1,"linked":3,"text":detail,"office_version":2}]);
+        let mut receipt = center["audit"]["operations"][1].clone();
+        receipt["run"] = json!(8);
+        receipt["job"] = json!(3);
+        receipt["group"] = json!(3);
+        center["audit"]["operations"]
+            .as_array_mut()
+            .unwrap()
+            .push(receipt);
+        let src = include_str!("../../../../../checks/discovery_pilot.py")
+            .split_once("HISTORICAL = rb\"\"\"")
+            .unwrap()
+            .1
+            .split_once("\"\"\"")
+            .unwrap()
+            .0;
+        fs::write(d.path().join("checks/batch_git.py"), src).unwrap();
+        let rule = &mut p["supply"]["rules"][0];
+        rule["evidence"][0]["sha256"] = json!(sha(src));
+        let fp = sha(format!(
+            "{}\n{}",
+            title.as_str().unwrap(),
+            detail.as_str().unwrap()
+        ));
+        rule["evidence"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"scope":"isolated","job":3,"run":8,"fingerprint":fp}));
+        let request = |s: &Value, p: &Value| next(s, p, d.path(), &cov).unwrap();
+        assert!(request(&s, &p).is_none());
+        let grant = &mut p["supply"]["discovery"]["grants"][0];
+        grant["feature"] = json!("idle_heartbeat");
+        grant["template"] = json!(2);
+        grant["sha256"] = json!(sha(src));
+        (d, s, p, cov)
+    }
+
     #[test]
-    fn one_witness_cannot_choose_between_approved_parents() {
-        let (d, mut s, mut p, _) = discovery_case();
+    fn heartbeat_requires_accepted_predecessor_and_fresh_grant() {
+        let (d, mut s, mut p, cov) = heartbeat_case();
+        let request = |s: &Value, p: &Value| next(s, p, d.path(), &cov).unwrap();
+        assert_eq!(request(&s, &p).unwrap()["key"], "KM-SUP-1-WATCH-HEARTBEAT");
+        let mut busy = s.clone();
+        busy["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":4,"state":"queued","detail":"update checks/batch_git.py"}));
+        assert!(request(&busy, &p).is_none());
+        busy["items"][3]["detail"] = json!("独立修改");
+        busy["items"][3]["title"] = json!(r"检查 C:\repo\CHECKS\Batch_Git.PY:778");
+        assert!(request(&busy, &p).is_none());
+        busy["items"][3]["title"] =
+            json!(r"归档 checks\batch_git.py.bak 和 otherchecks\batch_git.py");
+        assert!(request(&busy, &p).is_some());
+        s["team"]["command_center"]["turns"][0]["job"] = json!(2);
+        assert!(request(&s, &p).is_none());
+        s["team"]["command_center"]["turns"][0]["job"] = json!(1);
+        p["supply"]["rules"][0]["evidence"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        assert!(request(&s, &p).is_none());
+    }
+
+    fn second_parent(s: &mut Value, p: &mut Value) {
         let mut other = s["items"][0].clone();
-        other["id"] = json!(3);
-        other["group"] = json!(3);
+        other["id"] = json!(4);
+        other["group"] = json!(4);
         s["items"].as_array_mut().unwrap().push(other);
         s["team"]["sprint"]["mapping"]
             .as_array_mut()
             .unwrap()
-            .push(json!({"job":3,"line":"unmapped","renew":false,"sprint":null}));
+            .push(json!({"job":4,"line":"unmapped","renew":false,"sprint":null}));
         s["team"]["resource_center"]["queue"]
             .as_array_mut()
             .unwrap()
-            .push(json!({"job":3,"after":[]}));
+            .push(json!({"job":4,"after":[]}));
         for path in ["/observations", "/supply/rules"] {
             let list = p.pointer_mut(path).unwrap().as_array_mut().unwrap();
             let mut rule = list[0].clone();
-            rule["id"] = json!(3);
-            rule["group"] = json!(3);
+            rule["id"] = json!(4);
+            rule["group"] = json!(4);
             list.push(rule);
         }
         let grants = p["supply"]["discovery"]["grants"].as_array_mut().unwrap();
         let mut grant = grants[0].clone();
-        grant["job"] = json!(3);
+        grant["job"] = json!(4);
         grants.push(grant);
-        let cov = crate::coverage::inspect(&s, &p).unwrap();
-        let report = inspect(&s, &p, d.path(), &cov).unwrap();
+    }
+
+    fn assert_conflict(d: &TempDir, s: &Value, p: &mut Value) {
+        let cov = crate::coverage::inspect(s, p).unwrap();
+        let report = inspect(s, p, d.path(), &cov).unwrap();
         assert_eq!(report["ready"], 0);
+        assert!(next(s, p, d.path(), &cov).unwrap().is_none());
         assert_eq!(
             rows(&report["discovery"])
                 .iter()
@@ -723,7 +798,61 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .pop();
-        assert_eq!(next(&s, &p, d.path(), &cov).unwrap().unwrap()["parent"], 1);
+        assert_eq!(next(s, p, d.path(), &cov).unwrap().unwrap()["parent"], 1);
+    }
+
+    #[test]
+    fn one_witness_cannot_choose_between_approved_parents() {
+        let (d, mut s, mut p, _) = discovery_case();
+        second_parent(&mut s, &mut p);
+        assert_conflict(&d, &s, &mut p);
+    }
+
+    #[test]
+    fn two_heartbeat_grants_with_separate_accepted_runs_conflict() {
+        let (d, mut s, mut p, _) = heartbeat_case();
+        second_parent(&mut s, &mut p);
+        let mut previous = s["items"][2].clone();
+        let title = previous["title"]
+            .as_str()
+            .unwrap()
+            .replace("KM-SUP-1-", "KM-SUP-4-");
+        let detail = previous["detail"]
+            .as_str()
+            .unwrap()
+            .replacen("#1 ", "#4 ", 1);
+        previous["title"] = json!(title);
+        previous["detail"] = json!(detail);
+        previous["origin"] = json!("Web · 目标 5");
+        previous["id"] = json!(5);
+        previous["group"] = json!(5);
+        previous["run"] = json!(9);
+        s["items"].as_array_mut().unwrap().push(previous);
+        let center = &mut s["team"]["command_center"];
+        center["turns"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":2,"kind":"task","job":4,
+            "linked":5,"text":detail,"office_version":2}));
+        let ops = center["audit"]["operations"].as_array_mut().unwrap();
+        let mut receipt = ops.last().unwrap().clone();
+        receipt["job"] = json!(5);
+        receipt["group"] = json!(5);
+        receipt["run"] = json!(9);
+        ops.push(receipt);
+        p["supply"]["rules"][1]["evidence"][1] = json!({"scope":"isolated","job":5,
+            "run":9,"fingerprint":sha(format!("{title}\n{detail}"))});
+        let mut only_second = p.clone();
+        only_second["supply"]["discovery"]["grants"]
+            .as_array_mut()
+            .unwrap()
+            .remove(0);
+        let cov = crate::coverage::inspect(&s, &only_second).unwrap();
+        assert_eq!(
+            next(&s, &only_second, d.path(), &cov).unwrap().unwrap()["parent"],
+            4
+        );
+        assert_conflict(&d, &s, &mut p);
     }
 
     #[test]
