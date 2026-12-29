@@ -658,6 +658,7 @@ pub fn plan(s: &Value, policy: &Value) -> Result<Value, String> {
     // Prefer the active scope, and keep disjoint continuous work available when
     // a different target lacks an approved prerequisite or is held.
     let mut gates = Vec::new();
+    let mut eligible = false;
     for active_first in [true, false] {
         for row in office.queue {
             let id = number(row, "job")?;
@@ -675,12 +676,13 @@ pub fn plan(s: &Value, policy: &Value) -> Result<Value, String> {
             if head == Some(id) && row["selected"] == true && scheduler["item"] == id {
                 return Ok(job_action(id, "dispatch"));
             }
+            eligible = true;
             gates.push(json!({"job":id,"reason":"核对队首、排程锁及实际调度选择"}));
         }
     }
     let mut result = match sprint {
         SprintPlan::Waiting(reason) => wait(reason),
-        _ => wait("没有可按原号领取或签收的已核任务"),
+        _ => json!({"wait":"没有可按原号领取或签收的已核任务","idle":!eligible}),
     };
     result["gates"] = Value::Array(gates);
     Ok(result)

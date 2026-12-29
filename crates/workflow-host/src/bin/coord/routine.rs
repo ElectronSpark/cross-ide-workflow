@@ -66,6 +66,10 @@ fn room(s: &Value, id: u64) -> bool {
         .all(|row| row["ready"] == true)
 }
 
+pub(super) fn permitted(s: &Value, p: &Value, dir: &Path, j: &Value) -> bool {
+    supply::allows(s, p, j) && supply::key(j).is_none_or(|key| client::registered(s, dir, key, j))
+}
+
 // Recompute the view at every turn, even when no model can currently run.
 // The pinned file is an authority envelope, never a mutable work queue.
 pub fn derive(s: &Value, p: &mut Value, dir: &Path) -> Result<(), String> {
@@ -116,18 +120,62 @@ pub fn derive(s: &Value, p: &mut Value, dir: &Path) -> Result<(), String> {
         }
         let fp = fingerprint(j)?;
         let observation = ids(p, "observations").contains(&id);
+        let label = format!("R1-{id}-{}", &fp[..10]);
+        let mut named = rows.iter().filter(|row| row["name"] == label);
+        let sprint = named.next();
+        let supplied = supply::key(j);
+        if j["state"] == "done" && sprint.is_none_or(|row| row["state"] == "closed") {
+            continue;
+        }
+        // Execution evidence can expire after acceptance. Admit only the
+        // original stopped singleton for closure, with no execution profile.
+        if j["state"] == "done"
+            && let Some(key) = supplied
+        {
+            if !observation
+                && sprint.is_some_and(|row| {
+                    row["state"] == "stopped"
+                        && row["jobs"] == json!([id])
+                        && row["initial"] == row["jobs"]
+                })
+                && named.next().is_none()
+                && client::registered(s, dir, key, j)
+            {
+                p["jobs"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"id":id,"group":id,"fingerprint":fp,
+                    "brief":"","accept":"manual","supply_close":true,"text_only":true,"required":[j["title"]]}));
+                p["batches"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"name":label,"goal":GOAL,"jobs":[id]}));
+            }
+            continue;
+        }
+        if !permitted(s, p, dir, j) {
+            if !observation && j["state"] != "done" {
+                p["observations"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"id":id,"group":j["group"],
+                    "fingerprint":fp,"auto":true,"needs":"核对补证原单、唯一性、授权范围和本机登记回执"}));
+            }
+            continue;
+        }
         let predefined = r["verification"]
             .as_array()
             .into_iter()
             .flatten()
             .find(|v| v["id"] == id);
-        let level = ["simple", "complex"]
-            .into_iter()
-            .find(|level| j["origin"] == format!("KM-R1/{level}/{id}"));
-        let label = format!("R1-{id}-{}", &fp[..10]);
-        let mut named = rows.iter().filter(|row| row["name"] == label);
-        let sprint = named.next();
-        if j["state"] == "done" && sprint.is_none_or(|row| row["state"] == "closed") {
+        let level = if supplied.is_some() {
+            Some("simple")
+        } else {
+            ["simple", "complex"]
+                .into_iter()
+                .find(|level| j["origin"] == format!("KM-R1/{level}/{id}"))
+        };
+        if supplied.is_some() && predefined.is_some() {
             continue;
         }
         let rule = if let Some(profile) = predefined {
@@ -155,10 +203,10 @@ pub fn derive(s: &Value, p: &mut Value, dir: &Path) -> Result<(), String> {
                 "paid":r["harness"]==true && level=="simple",
                 "allow_failover":level=="simple","repair_return":true,
                 "accept":"text","text_only":true,"required":[j["title"]],
-                "brief":"本机日常开发候选。仅按原单输出可复核的文本或补丁，包含完整标题、修改和验证方法。"})
+                "brief":if supplied.is_some(){""}else{"本机日常开发候选。仅按原单输出可复核的文本或补丁，包含完整标题、修改和验证方法。"}})
         } else {
             if !observation && j["state"] != "done" {
-                p["observations"].as_array_mut().unwrap().push(json!({"id":id,"group":j["group"],"fingerprint":fp,"needs":"未标记日常范围、专项或多条款，保留原单等待分类"}));
+                p["observations"].as_array_mut().unwrap().push(json!({"id":id,"group":j["group"],"fingerprint":fp,"auto":true,"needs":"未标记日常范围、专项或多条款，保留原单等待分类"}));
             }
             continue;
         };
@@ -180,7 +228,7 @@ pub fn derive(s: &Value, p: &mut Value, dir: &Path) -> Result<(), String> {
             p["observations"]
                 .as_array_mut()
                 .unwrap()
-                .push(json!({"id":id,"group":id,"fingerprint":fp,"needs":reason}));
+                .push(json!({"id":id,"group":id,"fingerprint":fp,"auto":true,"needs":reason}));
             continue;
         }
         local.retain(|x| *x != id);

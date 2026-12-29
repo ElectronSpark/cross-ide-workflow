@@ -34,6 +34,7 @@ pub enum Submission {
     Confirmed,
     ChangedBeforeSend,
     StaleClose,
+    RejectedSupply,
 }
 
 pub fn open(home: &Path, root: &Path, mode: &str, port: u16) -> Result<Client, String> {
@@ -77,6 +78,7 @@ impl Client {
         s: &Value,
         action: &Value,
         watch: bool,
+        policy: Option<(&Path, &str, &Value)>,
     ) -> Result<Submission, String> {
         plain_dir(dir)?;
         let pending = dir.join("pending");
@@ -104,7 +106,35 @@ impl Client {
             return Ok(Submission::ChangedBeforeSend);
         }
         let version = preflight(s, &fresh, area, op, &action["body"])?;
-        let request = request_id()?;
+        // Check local authority and evidence independently of the team's CAS.
+        if let Some((manifest, pin, derived)) = policy {
+            let mut checked = super::read(manifest, pin)?;
+            super::scope(&fresh, &mut checked, dir)?;
+            if &checked != derived
+                || (op == "task"
+                    && super::choose_idle(
+                        &fresh,
+                        &checked,
+                        dir,
+                        &super::coverage::inspect(&fresh, &checked)?,
+                    )? != *action)
+            {
+                return Err("供给来源、授权或原单已变化，请重新核对".into());
+            }
+        } else if op == "task" {
+            return Err("缺少日常供给授权".into());
+        }
+        let request = if op == "task" {
+            let key = action["key"].as_str().ok_or(INVALID)?;
+            let id = supply_request(&fresh, key);
+            if supply_rejected(&fresh, dir, key) || !absent(&dir.join(format!("action-{id}.json")))
+            {
+                return Err("供给登记已有回执，核对原件".into());
+            }
+            id
+        } else {
+            request_id()?
+        };
         let envelope = if let Some(area) = area {
             json!({"request": request, "area": area, "expected": version, "body": action["body"]})
         } else {
@@ -116,10 +146,15 @@ impl Client {
         if payload.len() > MAX_BODY {
             return Err("本机动作内容过长".into());
         }
-        let audit = json!({"request": request, "area": area, "op": op, "expected": version,
+        let mut audit = json!({"request": request, "area": area, "op": op, "expected": version,
             "digest":workflow_host::bootstrap::controller_digest(area.is_some(),&payload)?,
             "epoch":fresh["team"]["gateway"]["epoch"],"build":fresh["build"],
             "payload_sha256": format!("{:x}", Sha256::digest(&payload))});
+        if op == "task" {
+            audit["job"] = json!(fresh["items"].as_array().ok_or(INVALID)?.len() + 1);
+            audit["parent"] = action["parent"].clone();
+            audit["key"] = action["key"].clone();
+        }
         let mut file = File::create_new(&pending).map_err(|_| UNCONFIRMED)?;
         let audit = serde_json::to_vec(&audit).map_err(|_| UNCONFIRMED)?;
         file.write_all(&audit)
@@ -135,7 +170,28 @@ impl Client {
             .exchange(path, Some((&token, &payload)))
             .map_err(|_| UNCONFIRMED)?;
         let watch_close = watch && area == Some("sprint") && op == "close";
-        if watch_close {
+        if op == "task" {
+            if let Ok((409, rejection)) = decode_response(&response) {
+                self.archive_stale(dir, &fresh, &envelope, &audit, rejection)
+                    .map_err(|_| UNCONFIRMED)?;
+                return Ok(Submission::RejectedSupply);
+            }
+            let reply = decode_success(&response).map_err(|_| UNCONFIRMED)?;
+            let turn = reply["result"]["id"]
+                .as_u64()
+                .filter(|n| *n > 0)
+                .ok_or(UNCONFIRMED)?;
+            let linked = fresh["items"].as_array().ok_or(UNCONFIRMED)?.len() + 1;
+            let expected =
+                json!({"ok":true,"result":{"id":turn,"job":action["parent"],"linked":linked}});
+            if !exact_success(&response, &expected)
+                || !can_confirm(dir, &request, &audit)
+                || !self.reconcile_turn(dir, Some(turn))?
+            {
+                return Err(UNCONFIRMED.into());
+            }
+            return Ok(Submission::Confirmed);
+        } else if watch_close {
             if fresh["build"] != s["build"]
                 || fresh["baseline"] != s["baseline"]
                 || fresh["pid"] != s["pid"]
@@ -143,7 +199,7 @@ impl Client {
                 return Err(UNCONFIRMED.into());
             }
             if let Ok((409, rejection)) = decode_response(&response) {
-                self.archive_stale_close(dir, &fresh, &envelope, &audit, rejection)
+                self.archive_stale(dir, &fresh, &envelope, &audit, rejection)
                     .map_err(|_| UNCONFIRMED)?;
                 return Ok(Submission::StaleClose);
             }
@@ -190,7 +246,7 @@ impl Client {
 
     // Only the live POST can prove WHY a matching negative receipt exists.
     // A restart, lost response or digest-only lookup cannot supply that proof.
-    fn archive_stale_close(
+    fn archive_stale(
         &self,
         dir: &Path,
         before: &Value,
@@ -198,10 +254,43 @@ impl Client {
         audit: &[u8],
         rejection: &str,
     ) -> Result<(), String> {
-        let (now, token) = self.read_status()?;
-        let current = preflight(&now, &now, Some("sprint"), "close", &envelope["body"])?;
         let expected = envelope["expected"].as_u64().ok_or(UNCONFIRMED)?;
         let request = envelope["request"].as_str().ok_or(UNCONFIRMED)?;
+        let intent: Value = serde_json::from_slice(audit).map_err(|_| UNCONFIRMED)?;
+        let body = &envelope["body"];
+        let area = envelope["area"].as_str().ok_or(UNCONFIRMED)?;
+        let op = body["op"].as_str().ok_or(UNCONFIRMED)?;
+        let (prefix, archived) = match (area, op) {
+            ("sprint", "close")
+                if body["id"].as_u64().is_some_and(|id| id > 0) && body["version"].is_u64() =>
+            {
+                (
+                    "rejected-stale",
+                    json!({"id":body["id"],"version":body["version"]}),
+                )
+            }
+            ("command_center", "task") => {
+                let payload = envelope.to_string();
+                let key = super::supply::key(body).ok_or(UNCONFIRMED)?;
+                if request != supply_request(before, key)
+                    || intent["key"] != key
+                    || intent["parent"] != body["job"]
+                    || intent["request"] != request
+                    || intent["area"] != area
+                    || intent["op"] != op
+                    || intent["expected"] != expected
+                    || intent["payload_sha256"] != super::sha(&payload)
+                    || intent["digest"]
+                        != workflow_host::bootstrap::controller_digest(true, payload.as_bytes())?
+                {
+                    return Err(UNCONFIRMED.into());
+                }
+                ("rejected-supply", envelope.clone())
+            }
+            _ => return Err(UNCONFIRMED.into()),
+        };
+        let (now, token) = self.read_status()?;
+        let current = preflight(&now, &now, Some(area), op, body)?;
         let error =
             json!({"ok":false,"error":format!("版本冲突，当前版本 {current}，请核对最新状态")});
         let wire_error = error.to_string();
@@ -221,8 +310,6 @@ impl Client {
             || now["items"]
                 .as_array()
                 .is_none_or(|items| items.iter().any(|j| j["state"] == "uncertain"))
-            || envelope["body"]["id"].as_u64().is_none_or(|id| id == 0)
-            || !envelope["body"]["version"].is_u64()
             || rejection != wire_error
         {
             return Err(UNCONFIRMED.into());
@@ -238,10 +325,9 @@ impl Client {
         if !exact_success(&bytes, &receipt) {
             return Err(UNCONFIRMED.into());
         }
-        let intent: Value = serde_json::from_slice(audit).map_err(|_| UNCONFIRMED)?;
-        let record = json!({"audit":intent, "envelope":{"id":envelope["body"]["id"],
-            "version":envelope["body"]["version"]}, "rejection":error, "receipt":receipt});
-        let file = dir.join(format!("rejected-stale-{request}.json"));
+        let record =
+            json!({"audit":intent, "envelope":archived, "rejection":error, "receipt":receipt});
+        let file = dir.join(format!("{prefix}-{request}.json"));
         let pending = dir.join("pending");
         let check =
             || unchanged_pending(dir, audit) && absent(&dir.join(format!("action-{request}.json")));
@@ -265,6 +351,10 @@ impl Client {
     // Do not replay a request whose transport outcome is unknown. The
     // lookup route compares the entire original request against the ledger.
     pub fn reconcile(&self, dir: &Path) -> Result<bool, String> {
+        self.reconcile_turn(dir, None)
+    }
+
+    fn reconcile_turn(&self, dir: &Path, turn: Option<u64>) -> Result<bool, String> {
         let file = dir.join("pending");
         let meta = fs::symlink_metadata(&file).map_err(|_| UNCONFIRMED)?;
         if !meta.is_file() || meta.len() > MAX_BODY as u64 + 2048 {
@@ -287,6 +377,25 @@ impl Client {
             || s["team"]["gateway"]["epoch"] != rec["epoch"]
         {
             return Ok(false);
+        }
+        if rec["op"] == "task" || turn.is_some() {
+            let child = super::item(&s, rec["job"].as_u64().ok_or(UNCONFIRMED)?)?;
+            let key = super::supply::key(child).ok_or(UNCONFIRMED)?;
+            if !task_matches(&s, key, child, &rec)
+                || turn.is_some_and(|id| {
+                    !s["team"]["command_center"]["turns"]
+                        .as_array()
+                        .is_some_and(|ts| {
+                            ts.iter().any(|t| {
+                                t["id"] == id
+                                    && t["linked"] == child["id"]
+                                    && t["job"] == rec["parent"]
+                            })
+                        })
+                })
+            {
+                return Ok(false);
+            }
         }
         let ledger = if rec["area"].is_string() {
             "team"
@@ -384,7 +493,9 @@ fn unchanged_pending(dir: &Path, audit: &[u8]) -> bool {
 }
 
 fn can_confirm(dir: &Path, request: &str, audit: &[u8]) -> bool {
-    absent(&dir.join(format!("rejected-stale-{request}.json"))) && unchanged_pending(dir, audit)
+    absent(&dir.join(format!("rejected-stale-{request}.json")))
+        && absent(&dir.join(format!("rejected-supply-{request}.json")))
+        && unchanged_pending(dir, audit)
 }
 
 pub(super) fn metadata(path: &Path) -> Result<fs::Metadata, String> {
@@ -457,7 +568,69 @@ fn valid_secret(value: &str) -> bool {
 fn request_id() -> Result<String, String> {
     let mut random = [0u8; 16];
     getrandom::fill(&mut random).map_err(|_| "无法生成请求号")?;
-    random[6] = (random[6] & 0x0f) | 0x40;
+    Ok(uuid(random, 4))
+}
+
+pub(super) fn supply_rejected(s: &Value, dir: &Path, key: &str) -> bool {
+    let request = supply_request(s, key);
+    !absent(&dir.join(format!("rejected-supply-{request}.json")))
+}
+
+pub(super) fn supply_request(s: &Value, key: &str) -> String {
+    let hash = Sha256::digest(
+        json!(["km-supply-v1", s["project"], s["mode"], s["root"], key]).to_string(),
+    );
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&hash[..16]);
+    uuid(bytes, 8)
+}
+
+// Neither a manually entered look-alike nor a bare task link grants authority.
+pub(super) fn registered(s: &Value, dir: &Path, key: &str, j: &Value) -> bool {
+    if supply_rejected(s, dir, key) {
+        return false;
+    }
+    let request = supply_request(s, key);
+    let path = dir.join(format!("action-{request}.json"));
+    if !metadata(&path).is_ok_and(|m| m.is_file() && m.len() < 4096) {
+        return false;
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let Ok(record) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    task_matches(s, key, j, &record)
+}
+
+fn task_matches(s: &Value, key: &str, j: &Value, record: &Value) -> bool {
+    let Some(parent) = record["parent"].as_u64().filter(|n| *n > 0) else {
+        return false;
+    };
+    let Some(expected) = super::supply::linked(s, parent, j) else {
+        return false;
+    };
+    let request = supply_request(s, key);
+    let payload = json!({"request":request,"area":"command_center","expected":expected,
+        "body":{"op":"task","job":parent,"title":j["title"],"text":j["detail"]}})
+    .to_string();
+    record["request"] == request
+        && record["op"] == "task"
+        && record["area"] == "command_center"
+        && record["expected"] == expected
+        && s["revision"].as_u64().is_some_and(|n| n > expected)
+        && key.starts_with(&format!("KM-SUP-{parent}-"))
+        && super::supply::key(j) == Some(key)
+        && record["key"] == key
+        && record["job"] == j["id"]
+        && record["payload_sha256"] == super::sha(&payload)
+        && workflow_host::bootstrap::controller_digest(true, payload.as_bytes())
+            .is_ok_and(|digest| record["digest"] == digest)
+}
+
+fn uuid(mut random: [u8; 16], version: u8) -> String {
+    random[6] = (random[6] & 0x0f) | (version << 4);
     random[8] = (random[8] & 0x3f) | 0x80;
     let mut result = String::with_capacity(36);
     for (index, byte) in random.iter().enumerate() {
@@ -467,7 +640,7 @@ fn request_id() -> Result<String, String> {
         use std::fmt::Write as _;
         write!(result, "{byte:02x}").expect("writing to String cannot fail");
     }
-    Ok(result)
+    result
 }
 
 fn action_route(action: &Value) -> Result<(&str, Option<&str>, &str), String> {
@@ -481,6 +654,27 @@ fn action_route(action: &Value) -> Result<(&str, Option<&str>, &str), String> {
     let area = action["area"].as_str();
     let op = action["body"]["op"].as_str().ok_or("本机动作缺少操作名")?;
     match (api, area, op) {
+        (Some("team"), Some("command_center"), "task")
+            if body.len() == 4
+                && action["body"]["job"] == action["parent"]
+                && action["parent"].as_u64().is_some_and(|id| {
+                    id > 0
+                        && action["key"]
+                            .as_str()
+                            .is_some_and(|k| k.starts_with(&format!("KM-SUP-{id}-")))
+                })
+                && action["key"].is_string()
+                && super::supply::key(&action["body"]) == action["key"].as_str()
+                && action["body"]["text"].as_str().is_some_and(|v| {
+                    v.trim() == v
+                        && !v.is_empty()
+                        && v.chars().count() <= 1000
+                        && !v.contains(['\r', '\0'])
+                        && !v.lines().any(|line| line.trim().starts_with("- "))
+                }) =>
+        {
+            Ok(("POST /api/team", area, op))
+        }
         (Some("command"), None, "accept" | "retry" | "detach_charge") => {
             Ok(("POST /api/command", None, op))
         }
@@ -530,7 +724,7 @@ fn preflight(
     {
         return Err("本机工作台状态已变化或存在停令、在途、审计异常，请重新核对".into());
     }
-    if area == Some("command_center") {
+    if area == Some("command_center") && op != "task" {
         let requests = center["requests"].as_array().ok_or(INVALID)?;
         let (keys, approval) = if op == "ballot" {
             let answers = body["answers"].as_array().ok_or("缺少要核准的原申请")?;
@@ -580,7 +774,17 @@ fn preflight(
             return Err("原工单已经领取或模型策略版本变化，请重新核对".into());
         }
     }
-    if area.is_none() {
+    if area == Some("command_center") && op == "task" {
+        if !super::unused(fresh)
+            || fresh["issue"] != ""
+            || fresh["revision"] != version
+            || ["items", "pid", "build", "baseline", "revision"]
+                .iter()
+                .any(|k| s[*k] != fresh[*k])
+        {
+            return Err("供给登记前的原件或运行身份变化".into());
+        }
+    } else if area.is_none() {
         let items = fresh["items"].as_array().ok_or(INVALID)?;
         let fallback = op == "retry"
             && items
@@ -746,6 +950,121 @@ mod tests {
             "team": {"version": 20, "gateway": {"epoch": "fixture-epoch", "codex": {"pending": null}},
                 "command_center": {"audit": {"ok": true}, "requests": [
                     {"key": "test-key", "kind": "dispatch", "active": true, "approval": "approval"}]}}})
+    }
+
+    #[test]
+    fn supply_receipt_binds_the_project_key_exact_body_and_original_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = snapshot();
+        let key = "KM-SUP-2-TEST";
+        let request = supply_request(&s, key);
+        let mut action = json!({"api":"team","area":"command_center","parent":2,"key":key,
+            "body":{"op":"task","job":2,"title":"[KM-SUP-2-TEST] case","text":"verify #2"}});
+        assert_eq!(
+            action_route(&action).unwrap(),
+            ("POST /api/team", Some("command_center"), "task")
+        );
+        let envelope =
+            json!({"request":request,"area":"command_center","expected":20,"body":action["body"]});
+        let payload = envelope.to_string();
+        let record = json!({"request":request,"op":"task","area":"command_center","parent":2,"expected":20,"key":key,"job":5,
+            "digest":workflow_host::bootstrap::controller_digest(true,payload.as_bytes()).unwrap(),
+            "payload_sha256":super::super::sha(&payload)});
+        let mut j = json!({"id":5,"group":5,"split":false,"origin":"Web · 目标 5","state":"done",
+            "plan":{"held":false,"cancelled":false,"brief":""},
+            "title":action["body"]["title"],"detail":action["body"]["text"]});
+        s["items"] = json!([{"id":2,"group":2,"state":"done"},j]);
+        s["team"]["command_center"]["turns"] = json!([{"id":1,"kind":"task","job":2,"linked":5,
+            "text":j["detail"],"office_version":20}]);
+        let matches = |s: &Value, j: &Value| registered(s, dir.path(), key, j);
+        assert!(!matches(&s, &j));
+        fs::write(
+            dir.path().join(format!("action-{request}.json")),
+            record.to_string(),
+        )
+        .unwrap();
+        s["revision"] = json!(50);
+        assert!(matches(&s, &j));
+        for (path, value) in [("/parent", 1), ("/expected", 21), ("/job", 6)] {
+            let mut bad = record.clone();
+            *bad.pointer_mut(path).unwrap() = json!(value);
+            assert!(!task_matches(&s, key, &j, &bad));
+        }
+        let mut wrong = s.clone();
+        wrong["team"]["command_center"]["turns"][0]["job"] = json!(1);
+        assert!(!matches(&wrong, &j));
+
+        // Withdrawn evidence must not strand the stopped singleton or confer
+        // any right to dispatch its Web card.
+        let fp = super::super::sha(format!("{}\nverify #2", j["title"].as_str().unwrap()));
+        s["team"]["sprint"]["rows"] = json!([{"name":format!("R1-5-{}",&fp[..10]),
+            "jobs":[5],"initial":[5],"state":"stopped"}]);
+        let mut policy = json!({"routine":{"version":1,"enabled":true,"harness":false,"until":u64::MAX,"after":2},
+            "jobs":[],"observations":[],"batches":[],"deferred":[]});
+        let mut missing = policy.clone();
+        super::super::routine::derive(&s, &mut missing, tempfile::tempdir().unwrap().path())
+            .unwrap();
+        assert_eq!(missing["batches"], json!([]));
+        super::super::routine::derive(&s, &mut policy, dir.path()).unwrap();
+        assert_eq!(policy["batches"][0]["jobs"], json!([5]));
+        assert_eq!(policy["jobs"][0]["accept"], "manual");
+        assert!(policy["jobs"][0]["complexity"].is_null());
+        assert_ne!(request, supply_request(&s, "KM-SUP-OTHER"));
+        j["id"] = json!(6);
+        assert!(!matches(&s, &j));
+        j["id"] = json!(5);
+        j["detail"] = json!("changed");
+        assert!(!matches(&s, &j));
+        j["detail"] = action["body"]["text"].clone();
+        s["root"] = json!("other");
+        assert!(!matches(&s, &j));
+        for (field, value) in [
+            ("job", "1"),
+            ("text", "x\n - split"),
+            ("title", "case"),
+            ("request", "bad"),
+        ] {
+            let old = action["body"][field].clone();
+            action["body"][field] = json!(value);
+            assert!(action_route(&action).is_err());
+            action["body"][field] = old;
+        }
+    }
+
+    #[test]
+    fn supply_rechecks_idle_inventory_and_command_identity() {
+        let mut s = snapshot();
+        s["revision"] = json!(20);
+        s["issue"] = json!("");
+        s["team"]["planning"] = json!({"blocked":""});
+        s["team"]["gateway"]["codex"] = json!({"enabled":false,"remaining":0,"pending":null});
+        let valid = |fresh: &Value| {
+            preflight(&s, fresh, Some("command_center"), "task", &json!({})).is_ok()
+        };
+        assert!(valid(&s));
+        for (pointer, value) in [
+            ("/paused", json!(true)),
+            ("/busy", json!(true)),
+            ("/issue", json!("fault")),
+            ("/team/gateway/codex/enabled", json!(true)),
+            ("/team/gateway/codex/pending", json!(3)),
+            ("/team/gateway/codex/remaining", json!(1)),
+            ("/items/0/state", json!("queued")),
+            ("/team/command_center/audit/ok", json!(false)),
+            ("/revision", json!(21)),
+        ] {
+            let mut changed = s.clone();
+            *changed.pointer_mut(pointer).unwrap() = value;
+            assert!(!valid(&changed), "{pointer}");
+        }
+        let policy = json!({"routine":{"enabled":true,"after":1},"supply":{"enabled":true}});
+        let idle = json!({"idle":true});
+        let empty = json!({"unresolved":[]});
+        let ready = |c: &Value, a: &Value| super::super::idle_supply(&s, &policy, c, a);
+        assert!(ready(&empty, &idle));
+        assert!(!ready(&json!({"unresolved":[{"job":4}]}), &idle));
+        assert!(!ready(&empty, &json!({"wait":"approval"})));
+        assert!(!ready(&empty, &json!({"body":{"op":"ballot"}})));
     }
 
     #[test]
@@ -1029,7 +1348,7 @@ mod tests {
                 "close"
             };
             let action = json!({"api":"team","area":"sprint","body":{"op":op,"id":7,"version":3,"reason":"private-text"}});
-            let result = client.submit(dir.path(), &before, &action, case != "non-watch");
+            let result = client.submit(dir.path(), &before, &action, case != "non-watch", None);
             let request = server.join().unwrap();
             match case {
                 "stale" => assert_eq!(result, Ok(Submission::StaleClose)),
@@ -1055,6 +1374,103 @@ mod tests {
                 assert_eq!(value["audit"]["expected"], 20);
                 assert_eq!(value["envelope"], json!({"id":7,"version":3}));
                 assert_eq!(value["receipt"]["result"]["accepted"], false);
+            }
+        }
+    }
+
+    #[test]
+    fn only_live_supply_conflict_with_exact_negative_receipt_releases_the_global_gate() {
+        for case in [
+            "stale", "other", "epoch", "accepted", "missing", "digest", "stop",
+        ] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let client = Client {
+                config: Config {
+                    format: 1,
+                    root: "fixture".into(),
+                    mode: "pilot".into(),
+                    port: listener.local_addr().unwrap().port(),
+                    access: "a".repeat(64),
+                },
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().to_owned();
+            let mut before = snapshot();
+            before["issue"] = json!("");
+            before["revision"] = json!(20);
+            before["pid"] = json!(1);
+            before["build"] = json!("fixture-build");
+            before["baseline"] = json!("fixture-baseline");
+            before["team"]["gateway"]["codex"] =
+                json!({"pending":null,"enabled":false,"remaining":0});
+            let key = "KM-SUP-4-TEST";
+            let request = supply_request(&before, key);
+            let envelope = json!({"request":request,"expected":20,"area":"command_center",
+                "body":{"op":"task","job":4,"title":"[KM-SUP-4-TEST] check","text":"verify #4"}});
+            let payload = envelope.to_string();
+            let mut intent = json!({"request":request,"area":"command_center","expected":20,"key":key,
+                "op":"task","parent":4,"job":5,"payload_sha256":super::super::sha(&payload),
+                "digest":workflow_host::bootstrap::controller_digest(true,payload.as_bytes()).unwrap()});
+            if case == "digest" {
+                intent["digest"] = json!("0".repeat(64));
+            }
+            let audit = intent.to_string();
+            fs::write(path.join("pending"), &audit).unwrap();
+            let mut now = before.clone();
+            now["token"] = json!("b".repeat(64));
+            now["revision"] = json!(22);
+            now["team"]["version"] = json!(22);
+            if case == "epoch" {
+                now["team"]["gateway"]["epoch"] = json!("another");
+            }
+            let original = envelope.clone();
+            let server = thread::spawn(move || {
+                if case == "digest" {
+                    return;
+                }
+                respond(
+                    &mut listener.accept().unwrap().0,
+                    "GET /api/status",
+                    false,
+                    &now,
+                );
+                if matches!(case, "other" | "epoch") {
+                    return;
+                }
+                let reply = json!({"ok":true,"result":{"request":original["request"],
+                    "found":case!="missing","accepted":case=="accepted"}});
+                if case == "stop" {
+                    fs::write(path.join("STOP"), "").unwrap();
+                }
+                let query = respond(
+                    &mut listener.accept().unwrap().0,
+                    "POST /api/team",
+                    true,
+                    &reply,
+                );
+                assert_eq!(query, json!({"area":"receipt_query","body":original}));
+            });
+            let error = if case == "other" {
+                "请求号冲突"
+            } else {
+                "版本冲突，当前版本 22，请核对最新状态"
+            };
+            let wire = json!({"ok":false,"error":error}).to_string();
+            let result =
+                client.archive_stale(dir.path(), &before, &envelope, audit.as_bytes(), &wire);
+            server.join().unwrap();
+            assert_eq!(result.is_ok(), case == "stale", "{case}");
+            assert_eq!(dir.path().join("pending").exists(), case != "stale");
+            assert_eq!(supply_rejected(&before, dir.path(), key), case == "stale");
+            assert!(!supply_rejected(&before, dir.path(), "KM-SUP-4-OTHER"));
+            if case == "stale" {
+                let archive =
+                    fs::read(dir.path().join(format!("rejected-supply-{request}.json"))).unwrap();
+                let rec: Value = serde_json::from_slice(&archive).unwrap();
+                assert_eq!(rec["envelope"], envelope);
+                assert_eq!(rec["audit"], intent);
+                assert_eq!(rec["receipt"]["result"]["accepted"], false);
+                assert!(super::super::resident::Contention::restore(dir.path()).is_ok());
             }
         }
     }
@@ -1175,7 +1591,7 @@ mod tests {
             let action = json!({"api": "command", "body": {"op":"accept","id":4,"attempt":1,
                 "run":9,"reason":"fixture-reason"}});
             assert_eq!(
-                client.submit(dir.path(), &s, &action, true).is_ok(),
+                client.submit(dir.path(), &s, &action, true, None).is_ok(),
                 confirmed
             );
             let record = server.join().unwrap();
@@ -1183,7 +1599,7 @@ mod tests {
             assert_eq!(dir.path().join("pending").is_file(), !confirmed);
             if !confirmed {
                 assert_eq!(
-                    client.submit(dir.path(), &s, &action, true),
+                    client.submit(dir.path(), &s, &action, true, None),
                     Err(UNCONFIRMED.into())
                 );
             }

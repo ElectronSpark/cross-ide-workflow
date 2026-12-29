@@ -10,6 +10,8 @@ mod plan;
 mod resident;
 #[path = "coord/routine.rs"]
 mod routine;
+#[path = "coord/supply.rs"]
+mod supply;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -55,6 +57,12 @@ fn scope(s: &Value, p: &mut Value, dir: &Path) -> Result<(), String> {
         || !(s["issue"].is_null() || s["issue"] == "")
     {
         return Err("project, epoch, health or stop gate changed".into());
+    }
+    for rule in p["jobs"].as_array().ok_or("missing jobs")? {
+        let j = item(s, rule["id"].as_u64().ok_or("invalid id")?)?;
+        if supply::key(j).is_some() || !routine::permitted(s, p, dir, j) {
+            return Err("supply original or registration receipt changed".into());
+        }
     }
     routine::derive(s, p, dir)?;
     validate_jobs(s, p, dir)
@@ -197,6 +205,34 @@ fn choose(s: &Value, p: &Value) -> Result<Value, String> {
     Ok(a)
 }
 
+fn idle_supply(s: &Value, p: &Value, coverage: &Value, action: &Value) -> bool {
+    action["idle"] == true
+        && p["routine"]["enabled"] == true
+        && p["supply"]["enabled"] == true
+        && coverage["unresolved"].as_array().is_some_and(Vec::is_empty)
+        && unused(s)
+        && s["team"]["planning"]["blocked"] == ""
+        && s["team"]["version"].is_u64()
+        && s["revision"] == s["team"]["version"]
+        && s["items"].as_array().is_some_and(|items| {
+            p["routine"]["after"]
+                .as_u64()
+                .is_some_and(|floor| floor <= items.len() as u64)
+        })
+}
+
+// Called only after the ordinary planner has applied its stop, lease, Sprint
+// and original-operation gates. Never convert an execution wait into new work.
+fn choose_idle(s: &Value, p: &Value, dir: &Path, coverage: &Value) -> Result<Value, String> {
+    let action = choose(s, p)?;
+    if idle_supply(s, p, coverage, &action)
+        && let Some(new) = supply::next(s, p, dir, coverage)?
+    {
+        return Ok(new);
+    }
+    Ok(action)
+}
+
 fn execute_step(s: &Value, p: &Value, id: u64) -> Result<Value, String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -248,7 +284,7 @@ fn bind(c: &client::Client, dir: &Path, s: &Value, p: &Value, id: u64) -> Result
         ));
     }
     clear(dir)?;
-    c.submit(dir,&next,&json!({"api":"team","area":"board","body":{"op":"move","id":id,"version":j["plan"]["version"],"column":"todo","brief":brief}}), false).map(|_| ())
+    c.submit(dir,&next,&json!({"api":"team","area":"board","body":{"op":"move","id":id,"version":j["plan"]["version"],"column":"todo","brief":brief}}), false, None).map(|_| ())
 }
 
 fn consuming(s: &Value, p: &Value) -> bool {
@@ -295,6 +331,7 @@ fn run() -> Result<(), String> {
         let s = c.status()?;
         scope(&s, &mut p, dir)?;
         let mut report = coverage::inspect(&s, &p)?;
+        report["supply"] = supply::inspect(&s, &p, dir, &report)?;
         if let Some(checks) = p.get("proof_checks") {
             report["proof_checks"] = checks.clone()
         }
@@ -392,12 +429,16 @@ fn run() -> Result<(), String> {
         } else if busy {
             json!({"wait":"in flight"})
         } else {
-            choose(&s, &p)?
+            choose_idle(&s, &p, dir, &coverage)?
         };
         let mut status = json!({"area":a["area"],"op":a["body"]["op"],"id":a["body"]["id"],
             "wait":a["wait"],"selected":s["scheduler"]["item"],"run":s["scheduler"]["run"]});
         if let Some(gates) = a.get("gates") {
             status["gates"] = gates.clone();
+        }
+        if a["body"]["op"] == "task" {
+            status["parent"] = a["parent"].clone();
+            status["key"] = a["key"].clone();
         }
         let tag = status.to_string();
         if prev != tag {
@@ -466,8 +507,23 @@ fn run() -> Result<(), String> {
         if read(Path::new(manifest), pin).is_err() {
             return Err("authorization changed".into());
         }
-        match c.submit(dir, &s, &a, resident) {
+        // A stopped supply Sprint may still close after policy withdrawal.
+        // Recheck the bound task receipt even in this close-only case.
+        let policy = (p["supply"]["enabled"] == true
+            || (a["body"]["op"] == "close"
+                && p["jobs"]
+                    .as_array()
+                    .is_some_and(|jobs| jobs.iter().any(|r| r["supply_close"] == true))))
+        .then_some((Path::new(manifest), pin.as_str(), &p));
+        match c.submit(dir, &s, &a, resident, policy) {
             Ok(client::Submission::Confirmed) => contention.confirmed(&a),
+            Ok(client::Submission::RejectedSupply) => {
+                eprintln!("登记版本冲突，已核实拒绝，保留原键等待新决定");
+                if !resident {
+                    return Err("supply registration rejected".into());
+                }
+                continue;
+            }
             Ok(client::Submission::ChangedBeforeSend) => {
                 contention.raced(None);
                 monitor.sleep(dir, mode == "pilot", "changed-before-send", &s);
