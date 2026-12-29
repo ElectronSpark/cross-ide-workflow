@@ -5,6 +5,11 @@ use super::sha;
 use serde_json::{Value, json};
 use std::{fs, io::Read, path::Path};
 
+#[path = "context.rs"]
+mod context;
+#[path = "supply/discovery.rs"]
+mod discovery;
+
 fn rows(v: &Value) -> &[Value] {
     v.as_array().map_or(&[], Vec::as_slice)
 }
@@ -25,6 +30,10 @@ fn bound(j: &Value, rule: &Value) -> bool {
 // Resolve one bounded repository file. In particular, a relative path cannot
 // select a drive, alternate stream, parent directory or a junction.
 fn file_hash(root: &Path, name: &str) -> Option<String> {
+    file_bytes(root, name).map(sha)
+}
+
+fn file_bytes(root: &Path, name: &str) -> Option<Vec<u8>> {
     const MAX: u64 = 2 * 1024 * 1024;
     if !root.is_absolute()
         || !["docs/", "checks/", "crates/"]
@@ -69,7 +78,7 @@ fn file_hash(root: &Path, name: &str) -> Option<String> {
     }
     let mut bytes = Vec::new();
     f.take(MAX + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 == meta.len()).then(|| sha(bytes))
+    (bytes.len() as u64 == meta.len()).then_some(bytes)
 }
 
 fn accepted(s: &Value, e: &Value, id: u64) -> bool {
@@ -225,6 +234,13 @@ fn available(s: &Value, p: &Value, id: u64, j: &Value) -> bool {
         && mapping["renew"] == false
         && matches!(mapping["line"].as_str(), Some("unmapped" | "backlog"))
         && q["scope_conflict"].is_null()
+        && q["replay_state"].is_null()
+        && !rows(&rc["leases"])
+            .iter()
+            .any(|l| l["job"] == id || l["group"] == id)
+        && !rows(&rc["grants"])
+            .iter()
+            .any(|g| rows(&g["scope"]["jobs"]).contains(&json!(id)))
         && q["after"].as_array().is_some_and(Vec::is_empty)
         && rc["dependencies"]["current"]
             .as_array()
@@ -332,6 +348,8 @@ fn classify(s: &Value, p: &Value, id: u64) -> Value {
     } else if r["kind"] == "evidence" {
         "references_matched"
     } else if r["kind"] != "implementation"
+        // A manual supply rule must not bypass discovery's per-template grant.
+        || key(c).is_some_and(|k| k.ends_with(discovery::SUFFIX))
         || !enabled(p)
         || !contract(c, id, j)
         || !rows(&r["evidence"]).iter().any(|e| {
@@ -345,9 +363,14 @@ fn classify(s: &Value, p: &Value, id: u64) -> Value {
     } else if r.get("protected").is_some_and(|v| v != false) || !available(s, p, id, j) {
         "parent_wait"
     } else if (previous.is_none()
-        && rows(&s["team"]["command_center"]["turns"])
+        && discovery::overlaps(c)
+        && rows(&s["items"])
             .iter()
-            .any(|t| t["kind"] == "task" && t["text"] == c["detail"]))
+            .any(|x| key(x).is_some_and(|k| k.ends_with(discovery::SUFFIX))))
+        || (previous.is_none()
+            && rows(&s["team"]["command_center"]["turns"])
+                .iter()
+                .any(|t| t["kind"] == "task" && t["text"] == c["detail"]))
         || rows(rules).iter().any(|other| {
             other["id"] != id && (other["child"]["key"] == c["key"] || same(c, &other["child"]))
         })
@@ -415,6 +438,23 @@ pub(super) fn allows(s: &Value, p: &Value, j: &Value) -> bool {
     {
         return false;
     }
+    if k.ends_with(discovery::SUFFIX) {
+        let Some(parent) = k
+            .strip_prefix("KM-SUP-")
+            .and_then(|s| s.strip_suffix(discovery::SUFFIX))
+            .and_then(|n| n.parse::<u64>().ok())
+        else {
+            return false;
+        };
+        return discovery::inspect(s, p, &classify(s, p, parent))
+            .iter()
+            .any(|r| {
+                r["authorized"] == true
+                    && r["state"] == "existing"
+                    && r["existing"] == id
+                    && r["key"] == k
+            });
+    }
     rows(&p["supply"]["rules"]).iter().any(|r| {
         r["child"]["key"] == k
             && r["id"].as_u64().is_some_and(|parent| {
@@ -443,6 +483,33 @@ pub(super) fn inspect(s: &Value, p: &Value, dir: &Path, coverage: &Value) -> Res
         .filter_map(|r| r["job"].as_u64())
         .map(|id| classify(s, p, id))
         .collect();
+    let mut findings: Vec<_> = report
+        .iter()
+        .flat_map(|r| discovery::inspect(s, p, r))
+        .collect();
+    for row in &mut findings {
+        if row["state"] == "ready"
+            && let Some(key) = row["key"].as_str()
+            && super::client::supply_rejected(s, dir, key)
+        {
+            row["state"] = json!("registration_rejected");
+        }
+    }
+    // Template 1 describes one repository-wide counterexample. If more
+    // than one parent could register it, policy order cannot choose one.
+    if findings
+        .iter()
+        .filter(|r| r["state"] == "ready" && r["feature"] == "metadata_replay")
+        .count()
+        > 1
+    {
+        for row in &mut findings {
+            if row["state"] == "ready" && row["feature"] == "metadata_replay" {
+                row["state"] = json!("conflict");
+                row["gap"] = json!("同一反例匹配多张原单，请核对唯一来源。");
+            }
+        }
+    }
     let mut counts = std::collections::BTreeMap::new();
     for row in &mut report {
         if row["state"] == "ready"
@@ -466,8 +533,14 @@ pub(super) fn inspect(s: &Value, p: &Value, dir: &Path, coverage: &Value) -> Res
         row["classification"] = json!(class);
         *counts.entry(class).or_insert(0usize) += 1;
     }
-    let ready = report.iter().filter(|r| r["state"] == "ready").count();
-    Ok(json!({"enabled":enabled(p),"rows":report,"ready":ready,"counts":counts}))
+    let ready = report
+        .iter()
+        .chain(&findings)
+        .filter(|r| r["state"] == "ready")
+        .count();
+    Ok(
+        json!({"enabled":enabled(p),"rows":report,"ready":ready,"counts":counts,"discovery":findings}),
+    )
 }
 
 pub(super) fn next(
@@ -480,12 +553,18 @@ pub(super) fn next(
         return Ok(None);
     }
     let report = inspect(s, p, dir, coverage)?;
-    for row in rows(&report["rows"]) {
+    for row in rows(&report["rows"])
+        .iter()
+        .chain(rows(&report["discovery"]))
+    {
         if row["state"] != "ready" {
             continue;
         }
         let id = row["job"].as_u64().ok_or("missing parent")?;
-        let c = &unique(&p["supply"]["rules"], "id", id).ok_or("missing rule")?["child"];
+        let c = match row.get("child") {
+            Some(c) => c,
+            None => &unique(&p["supply"]["rules"], "id", id).ok_or("missing rule")?["child"],
+        };
         return Ok(Some(
             json!({"api":"team","area":"command_center","parent":id,"key":c["key"],"revision":s["revision"],
             "body":{"op":"task","job":id,"title":c["title"],"text":c["detail"]}}),
@@ -527,6 +606,217 @@ mod tests {
         ]}});
         let cov = crate::coverage::inspect(&s, &p).unwrap();
         (dir, s, p, cov)
+    }
+
+    fn discovery_case() -> (TempDir, Value, Value, Value) {
+        let (d, mut s, mut p, _) = fixture();
+        let detail = "清单重启、重复投递和环境中断时不漏件、不重派，分别显示回执、心跳和环境告警。";
+        s["items"][0]["detail"] = json!(detail);
+        let fp = sha(format!("parent\n{detail}"));
+        p["observations"][0]["fingerprint"] = json!(fp);
+        let path = "checks/batch_git.py";
+        // Reuse the inert historical input, including the complete watch loop.
+        let src = include_str!("../../../../../checks/discovery_pilot.py")
+            .split_once("LEGACY = rb\"\"\"")
+            .unwrap()
+            .1
+            .split_once("\"\"\"")
+            .unwrap()
+            .0;
+        s["mode"] = json!("pilot");
+        fs::write(d.path().join(path), src).unwrap();
+        p["supply"]["rules"][0] = json!({"kind":"evidence","gap":"待验","id":1,"group":1,"fingerprint":fp,
+            "evidence":[{"scope":"isolated","file":path,"sha256":sha(src)}]});
+        p["supply"]["discovery"] = json!({"version":1,"enabled":true,
+            "grants":[{"job":1,"feature":"metadata_replay","fingerprint":fp,
+                "sha256":sha(src),"template":1}]});
+        let cov = crate::coverage::inspect(&s, &p).unwrap();
+        (d, s, p, cov)
+    }
+
+    #[test]
+    fn discovered_contract_is_pinned_revalidated_and_not_repeated() {
+        let (d, mut s, mut p, cov) = discovery_case();
+        let result = inspect(&s, &p, d.path(), &cov).unwrap();
+        assert_eq!(result["ready"], 1, "{result}");
+        assert_eq!(result["rows"][0]["state"], "references_matched");
+        assert_eq!(result["discovery"][2]["state"], "proposal");
+        let action = next(&s, &p, d.path(), &cov).unwrap().unwrap();
+        assert_eq!(action["key"], "KM-SUP-1-WATCH-CONTENT");
+        let child = json!({"id":3,"group":3,"origin":"Web · 目标 3","split":false,
+            "plan":{"held":false,"cancelled":false},"state":"queued","run":0,
+            "title":action["body"]["title"],"detail":action["body"]["text"]});
+        s["items"].as_array_mut().unwrap().push(child.clone());
+        assert!(!allows(&s, &p, &child));
+        s["team"]["command_center"]["turns"] = json!([{"id":1,"kind":"task","job":1,"linked":3,
+            "text":child["detail"],"office_version":2}]);
+        assert!(allows(&s, &p, &child));
+        assert!(next(&s, &p, d.path(), &cov).unwrap().is_none());
+        let grants = p["supply"]["discovery"]["grants"].take();
+        assert!(!allows(&s, &p, &child));
+        p["supply"]["discovery"]["grants"] = grants;
+        p["supply"]["discovery"]["enabled"] = json!(false);
+        assert!(!allows(&s, &p, &child));
+        p["supply"]["discovery"]["enabled"] = json!(true);
+        let f = d.path().join("checks/batch_git.py");
+        let bytes = fs::read_to_string(&f)
+            .unwrap()
+            .replace("stamp == prior[0]", "stamp == prior[0] and same_bytes");
+        fs::write(&f, &bytes).unwrap();
+        assert!(!allows(&s, &p, &child));
+        p["supply"]["rules"][0]["evidence"][0]["sha256"] = json!(sha(bytes));
+        assert!(!allows(&s, &p, &child));
+        let report = inspect(&s, &p, d.path(), &cov).unwrap();
+        let findings = &report["discovery"];
+        assert_eq!(findings.as_array().unwrap().len(), 2);
+        assert_eq!(findings[0]["history"][0]["job"], 3);
+        assert_eq!(findings[1]["feature"], "idle_heartbeat");
+        let restored = fs::read_to_string(&f)
+            .unwrap()
+            .replace(" and same_bytes", "")
+            + "# regression\n";
+        fs::write(&f, &restored).unwrap();
+        p["supply"]["rules"][0]["evidence"][0]["sha256"] = json!(sha(restored));
+        let report = inspect(&s, &p, d.path(), &cov).unwrap();
+        assert_eq!(report["ready"], 0);
+        assert_eq!(report["discovery"][1]["collision"], 3);
+        assert!(!allows(&s, &p, &child));
+    }
+
+    #[test]
+    fn one_witness_cannot_choose_between_approved_parents() {
+        let (d, mut s, mut p, _) = discovery_case();
+        let mut other = s["items"][0].clone();
+        other["id"] = json!(3);
+        other["group"] = json!(3);
+        s["items"].as_array_mut().unwrap().push(other);
+        s["team"]["sprint"]["mapping"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"job":3,"line":"unmapped","renew":false,"sprint":null}));
+        s["team"]["resource_center"]["queue"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"job":3,"after":[]}));
+        for path in ["/observations", "/supply/rules"] {
+            let list = p.pointer_mut(path).unwrap().as_array_mut().unwrap();
+            let mut rule = list[0].clone();
+            rule["id"] = json!(3);
+            rule["group"] = json!(3);
+            list.push(rule);
+        }
+        let grants = p["supply"]["discovery"]["grants"].as_array_mut().unwrap();
+        let mut grant = grants[0].clone();
+        grant["job"] = json!(3);
+        grants.push(grant);
+        let cov = crate::coverage::inspect(&s, &p).unwrap();
+        let report = inspect(&s, &p, d.path(), &cov).unwrap();
+        assert_eq!(report["ready"], 0);
+        assert_eq!(
+            rows(&report["discovery"])
+                .iter()
+                .filter(|r| r["state"] == "conflict")
+                .count(),
+            2
+        );
+        p["supply"]["discovery"]["grants"]
+            .as_array_mut()
+            .unwrap()
+            .pop();
+        assert_eq!(next(&s, &p, d.path(), &cov).unwrap().unwrap()["parent"], 1);
+    }
+
+    #[test]
+    fn historical_discovery_blocks_an_equivalent_new_manual_rule() {
+        let (d, mut s, mut p, cov) = fixture();
+        let c = &mut p["supply"]["rules"][0]["child"];
+        c["title"] = json!("[KM-SUP-1-REG] 永久失败清单");
+        c["detail"] = json!(
+            "关联 #1 的独立小项，在 checks/t.py 增加同时间戳离线验证。验收要求保留旧断言，禁止外发。"
+        );
+        assert!(next(&s, &p, d.path(), &cov).unwrap().is_some());
+        s["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":3,"title":"[KM-SUP-1-WATCH-CONTENT] corrected","state":"done"}));
+        assert!(next(&s, &p, d.path(), &cov).unwrap().is_none());
+    }
+
+    #[test]
+    fn repaired_loop_and_unreproduced_source_do_not_issue_tasks() {
+        let (d, mut s, mut p, cov) = discovery_case();
+        s["mode"] = json!("selfhost");
+        assert!(next(&s, &p, d.path(), &cov).unwrap().is_none());
+        s["mode"] = json!("pilot");
+        let file = d.path().join("checks/batch_git.py");
+        // Leave the original guard and retry code intact but invalidate
+        // a stale cache entry before either can take effect.
+        let fixed = fs::read_to_string(&file).unwrap().replace(
+            "            prior = states.get(path)",
+            "            if changed(path):\n                states.pop(path, None)\n            prior = states.get(path)",
+        );
+        fs::write(file, &fixed).unwrap();
+        p["supply"]["rules"][0]["evidence"][0]["sha256"] = json!(sha(&fixed));
+        p["supply"]["discovery"]["grants"][0]["sha256"] = json!(sha(&fixed));
+        let report = inspect(&s, &p, d.path(), &cov).unwrap();
+        assert_eq!(report["ready"], 0);
+        assert_eq!(report["discovery"][1]["feature"], "idle_heartbeat");
+        assert_eq!(rows(&report["discovery"]).len(), 2);
+    }
+
+    #[test]
+    fn discovery_requires_positive_proof_and_distinct_scope() {
+        let (d, mut s, mut p, cov) = discovery_case();
+        let none = |s: &Value, p: &Value| assert!(next(s, p, d.path(), &cov).unwrap().is_none());
+        assert!(next(&s, &p, d.path(), &cov).unwrap().is_some());
+        let grant = &p["supply"]["discovery"]["grants"][0];
+        for grants in [Value::Null, json!([]), json!([grant, grant])] {
+            let mut copy = p.clone();
+            copy["supply"]["discovery"]["grants"] = grants;
+            none(&s, &copy);
+        }
+        for (field, value) in [
+            ("job", json!(2)),
+            ("feature", json!("other")),
+            ("fingerprint", json!("other")),
+            ("sha256", json!("other")),
+            ("template", json!(2)),
+            ("extra", json!(false)),
+        ] {
+            let mut copy = p.clone();
+            copy["supply"]["discovery"]["grants"][0][field] = value;
+            none(&s, &copy);
+            let report = inspect(&s, &copy, d.path(), &cov).unwrap();
+            assert_eq!(report["discovery"][1]["state"], "proposal", "{field}");
+            assert_eq!(report["discovery"][1]["authorized"], false);
+        }
+        for (field, value) in [
+            ("grants", json!([{"scope":{"jobs":[1]}}])),
+            ("leases", json!([{"group":1}])),
+            ("dependencies", json!({"current":[{"job":1,"ready":false}]})),
+        ] {
+            let mut copy = s.clone();
+            copy["team"]["resource_center"][field] = value;
+            none(&copy, &p);
+        }
+        let mut copy = s.clone();
+        copy["items"][1]["title"] = json!("永久失败清单");
+        copy["items"][1]["detail"] = json!("同时间戳");
+        none(&copy, &p);
+        p["supply"]["discovery"]["version"] = json!(2);
+        none(&s, &p);
+        p["supply"]["discovery"]["version"] = json!(1);
+        s["items"][0]["plan"]["held"] = json!(true);
+        none(&s, &p);
+        s["items"][0]["plan"]["held"] = json!(false);
+        s["items"][1]["title"] = json!("[KM-SUP-2-WATCH-CONTENT] another");
+        none(&s, &p);
+        s["items"][1]["title"] = json!("prior");
+        p["supply"]["rules"][0]["protected"] = json!(true);
+        none(&s, &p);
+        p["supply"]["rules"][0]["protected"] = json!(false);
+        p["supply"]["rules"][0]["evidence"][0]["scope"] = json!("real");
+        none(&s, &p);
     }
 
     #[test]
