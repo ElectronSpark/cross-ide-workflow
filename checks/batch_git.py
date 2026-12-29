@@ -780,19 +780,37 @@ def watch(args):
             'separate trusted inbox and bounded window required')
     end = time.monotonic() + args.seconds
     states = {}
+    permanent_digests = {}
     while time.monotonic() < end:
         for path in sorted(args.input.glob('*.json')):
             if time.monotonic() >= end:
                 break
             stamp = None
+            digest = None
             prior = states.get(path)
             try:
                 info = path.lstat()
                 stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
-                if prior is not None and stamp == prior[0] and time.monotonic() < prior[3]:
-                    continue
+                if prior is not None and stamp == prior[0]:
+                    previous_digest = permanent_digests.get(path)
+                    if (prior[1] == 'blocked' and prior[3] == float('inf')
+                            and previous_digest is not None):
+                        try:
+                            digest = sha(read_regular(path, 65535))
+                        except (OSError, ValueError):
+                            continue
+                        if digest == previous_digest:
+                            continue
+                        prior = None
+                    elif time.monotonic() < prior[3]:
+                        continue
                 physical(path, stat.S_ISREG)
+                if digest is None:
+                    digest = sha(read_regular(path, 65535))
+                if time.monotonic() >= end:
+                    return True
                 excluded = process(args, path, deadline=end)['report']['excluded']
+                permanent_digests.pop(path, None)
                 states[path] = (stamp, 'held' if excluded else 'done', 0, float('inf'))
             except (OSError, ValueError, RuntimeError, KeyError, TypeError,
                     subprocess.SubprocessError, http.client.HTTPException) as exc:
@@ -805,6 +823,10 @@ def watch(args):
                     print('blocked', json.dumps(path.name), reason, flush=True)
                 next_at = time.monotonic() + min(30, 2**min(attempt - 1, 5)) if retry else float('inf')
                 states[path] = (stamp, 'blocked', attempt, next_at)
+                if next_at == float('inf') and digest is not None and not isinstance(exc, PermissionError):
+                    permanent_digests[path] = digest
+                else:
+                    permanent_digests.pop(path, None)
         time.sleep(min(1, max(0, end - time.monotonic())))
     return any(value[1] != 'done' for value in states.values())
 

@@ -88,11 +88,14 @@ def control(folder, case, expected_calls, blocked):
     now = 0
     calls, reads = [], []
     output = io.StringIO()
-    end = 9
+    end = 4 if case in ('preflight-deadline', 'replacement-retry') else 9
 
     def observe(item, *args, **kwargs):
+        nonlocal now
         assert item == path
         reads.append(now)
+        if case == 'preflight-deadline':
+            now = end
         if case == 'unreadable':
             raise PermissionError('denied')
         if case == 'initial-io' and now < 3:
@@ -102,6 +105,11 @@ def control(folder, case, expected_calls, blocked):
     def process(args, item, *, deadline):
         assert item == path and deadline == end
         calls.append(now)
+        if case == 'replacement-retry':
+            if runner.read_json(read(item, 65535))['id'] == 1:
+                raise ValueError('old content')
+            if now == 2:
+                raise runner.Retryable('new busy')
         if case == 'permission':
             raise PermissionError('denied')
         if case == 'transient' and now < 7:
@@ -110,11 +118,14 @@ def control(folder, case, expected_calls, blocked):
 
     def sleep(delay):
         nonlocal now
+        if case == 'preflight-deadline' and now == end:
+            assert delay == 0
+            return
         assert delay == 1
         now += delay
         # A hidden change must not override the retry schedule, permissions,
         # or the completed/held state. The ordinary replacement path is separate.
-        if now == 2 and case in ('permission', 'transient', 'held', 'done'):
+        if now == 2 and case in ('permission', 'transient', 'held', 'done', 'replacement-retry'):
             path.write_bytes(b'{"id":2}')
             os.utime(path, ns=(path.stat().st_atime_ns, initial[-1]))
             assert stamp(path) == initial, 'mtime/inode control unavailable'
@@ -130,6 +141,12 @@ def control(folder, case, expected_calls, blocked):
     print(case, 'calls', calls, 'read times', sorted(set(reads)), 'blocked', result, flush=True)
     assert now == end and result is blocked and calls == expected_calls, case
     lines = output.getvalue().splitlines()
+    if case == 'preflight-deadline':
+        assert reads == [0], 'first preflight must consume the entire window'
+        return
+    if case == 'replacement-retry':
+        assert lines == ['blocked "item.json" old content', 'blocked "item.json" new busy'], lines
+        return
     if case in ('held', 'done', 'limit'):
         assert not lines, case
     else:
@@ -164,6 +181,8 @@ if __name__ == '__main__':
                 ('unreadable', [], True),
                 ('limit', [0], False),
                 ('oversize', [], True),
+                ('preflight-deadline', [], True),
+                ('replacement-retry', [0, 2, 3], False),
             ):
                 control(Path(tmp), case, calls, blocked)
     print('REPRODUCED: missed equal-size correction' if args.expect_miss else 'PASS: correction and controls')
